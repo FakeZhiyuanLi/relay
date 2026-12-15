@@ -1,0 +1,96 @@
+"""The model as an agent sees it: chat messages in, the answer's text out.
+
+`HubModel` asks through the hub's queue (real runs). `DirectModel` calls the OpenAI-compatible endpoint
+itself and records each call in the store, for simulations that run in one process.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.request
+from typing import Any, Dict, List, Optional
+
+from .store import Store
+
+JSON_FORMAT = {"type": "json_object"}
+
+
+def _content(resp: Dict[str, Any]) -> str:
+    choice = (resp.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    return msg.get("content") or ""
+
+
+class HubModel:
+    def __init__(self, client: Any, max_tokens: int = 1024, temperature: float = 0.2, json_mode: bool = True) -> None:
+        self.client = client
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.json_mode = json_mode
+
+    def __call__(self, messages: List[Dict[str, str]], ctx: Dict[str, Any]) -> str:
+        payload: Dict[str, Any] = {"messages": messages, "max_tokens": self.max_tokens, "temperature": self.temperature}
+        if self.json_mode:
+            payload["response_format"] = JSON_FORMAT
+        return _content(self.client.model(payload)["response"])
+
+
+class DirectModel:
+    def __init__(
+        self,
+        endpoint: str,
+        name: str,
+        agent: str,
+        store: Optional[Store] = None,
+        run: str = "",
+        max_tokens: int = 1024,
+        temperature: float = 0.2,
+        json_mode: bool = True,
+        timeout_s: float = 600.0,
+        api_key: Optional[str] = None,
+    ) -> None:
+        self.endpoint = endpoint.rstrip("/") + "/chat/completions"
+        self.name = name
+        self.agent = agent
+        self.store = store
+        self.run = run
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.json_mode = json_mode
+        self.timeout_s = timeout_s
+        self.api_key = api_key if api_key is not None else os.environ.get("RELAY_MODEL_KEY", "")
+
+    def __call__(self, messages: List[Dict[str, str]], ctx: Dict[str, Any]) -> str:
+        body: Dict[str, Any] = {
+            "model": self.name,
+            "messages": messages,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "stream": False,
+        }
+        if self.json_mode:
+            body["response_format"] = JSON_FORMAT
+        req = urllib.request.Request(self.endpoint, data=json.dumps(body).encode("utf-8"), method="POST")
+        req.add_header("Content-Type", "application/json")
+        if self.api_key:
+            req.add_header("Authorization", "Bearer " + self.api_key)
+        t0 = time.time()
+        call_id = self.store.model_call_start(self.run, self.agent, 1, t0) if self.store else None
+        if call_id is not None:
+            self.store.model_call_update(call_id, started=t0, status="running")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            if call_id is not None:
+                self.store.model_call_update(call_id, ended=time.time(), status="error", error=str(e)[:300])
+            raise
+        usage = data.get("usage") or {}
+        if call_id is not None:
+            self.store.model_call_update(
+                call_id, ended=time.time(), status="ok",
+                prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+            )
+        return _content(data)
