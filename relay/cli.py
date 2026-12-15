@@ -12,7 +12,7 @@ import threading
 from typing import Any, Dict, List, Optional
 
 from . import __version__
-from .channel import Channel, new_run_name
+from .channel import Channel, ConfigMismatch, new_run_name
 from .client import HubClient, HubError
 from .config import ConfigError, expand, load
 from .hub import Hub, Tokens
@@ -43,7 +43,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     with open(expand(args.config), "r", encoding="utf-8") as f:
         config_text = f.read()
     store = Store(args.db or cfg.hub.db)
-    run = args.run or new_run_name()
+    run = pick_run(store, args.run, args.new_run)
     channel = Channel(cfg, store, run, config_text=config_text)
     hub = Hub(cfg, channel, Tokens.load(cfg.hub.tokens))
     host, port = _split_listen(args.listen or cfg.hub.listen)
@@ -53,9 +53,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, lambda *_: done.set())
     signal.signal(signal.SIGINT, lambda *_: done.set())
     done.wait()
-    hub.shutdown()
+    hub.shutdown()  # closes the channel first: a post in progress finishes, new ones get 503
     store.close()
     return 0
+
+
+def pick_run(store: Store, named: Optional[str], new: bool) -> str:
+    """The run to serve: the named one, a new one, or (by default) the latest one, so a restart resumes."""
+    if named:
+        return named
+    if new:
+        return new_run_name()
+    return store.latest_run() or new_run_name()
 
 
 def cmd_tokens(args: argparse.Namespace) -> int:
@@ -69,10 +78,18 @@ def cmd_tokens(args: argparse.Namespace) -> int:
         "person": secrets.token_urlsafe(24),
         "console": secrets.token_urlsafe(24),
     }
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(raw, f, indent=2)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(raw, f, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
     print(f"wrote {path} (mode 0600) with tokens for {', '.join(cfg.names)}, the person and the console")
     return 0
 
@@ -129,6 +146,33 @@ def cmd_post(args: argparse.Namespace) -> int:
     return 0 if out["accepted"] else 1
 
 
+def cmd_sim(args: argparse.Namespace) -> int:
+    from .llm import DirectModel
+    from .scripted import ScriptedModel
+    from .simrun import run_sim
+
+    store = Store(args.db) if args.db else Store(":memory:")
+    results = []
+    for i in range(args.runs):
+        run = f"sim-{args.scenario}-{args.model}-{i + 1}" + (f"-{args.tag}" if args.tag else "")
+        if args.model == "scripted":
+            factory = lambda m: ScriptedModel(args.scenario)  # noqa: E731
+        else:
+            cfg = load(args.config) if os.path.exists(expand(args.config)) else None
+            endpoint = args.endpoint or (cfg.model.endpoint if cfg else "http://127.0.0.1:8000/v1")
+            name = args.model_name or (cfg.model.name if cfg else "")
+            factory = lambda m, run=run: DirectModel(endpoint, name, m, store=store, run=run)  # noqa: E731
+        res = run_sim(args.scenario, factory, store=store, run=run, max_steps=args.max_steps)
+        out = res.to_dict()
+        out.pop("events")
+        results.append(out)
+        print(json.dumps(out) if args.json else
+              f"{run}: {res.outcome} in {res.steps} steps, {res.sim_seconds:.0f} sim-s, {res.messages} messages, "
+              f"order {' > '.join(res.order)}, helps {res.helps}, timeouts {res.timeouts}, rollbacks {res.rollbacks}, "
+              f"interventions {len(res.interventions)}, invalid answers {res.invalid_answers}", flush=True)
+    return 0 if all(r["outcome"] == "done" for r in results) else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="relay", description="Local agents that patch a homelab together.")
     p.add_argument("--version", action="version", version=f"relay {__version__}")
@@ -137,7 +181,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("serve", help="run the hub")
-    s.add_argument("--run", help="run name (default: the current UTC time); an existing run is resumed")
+    s.add_argument("--run", help="serve this run (created if new, resumed if it exists)")
+    s.add_argument("--new-run", action="store_true", help="start a new run (default: resume the latest run)")
     s.add_argument("--listen", help="host:port (default: [hub] listen)")
     s.add_argument("--db", help="SQLite file (default: [hub] db)")
     s.set_defaults(func=cmd_serve)
@@ -169,10 +214,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("message", help="the message as JSON")
     s.set_defaults(func=cmd_post)
 
+    s = sub.add_parser("sim", help="run a simulated patch day")
+    s.add_argument("--scenario", default="clean")
+    s.add_argument("--model", choices=["scripted", "llm"], default="scripted")
+    s.add_argument("--endpoint", help="model endpoint (default: [model] endpoint)")
+    s.add_argument("--model-name", help="model name (default: [model] name)")
+    s.add_argument("--runs", type=int, default=1)
+    s.add_argument("--max-steps", type=int, default=3000)
+    s.add_argument("--db", help="keep the runs in this SQLite file (default: in memory)")
+    s.add_argument("--tag", help="added to each run's name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_sim)
+
     args = p.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ConfigError, FileNotFoundError) as e:
+    except (ConfigError, FileNotFoundError, ConfigMismatch, ValueError) as e:
         print(f"relay: {e}", file=sys.stderr)
         return 2
 

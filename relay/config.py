@@ -44,6 +44,7 @@ class Rules:
     check_within_s: int = 900
     back_within_s: int = 2700
     approve_within_s: int = 3600
+    slot_within_s: int = 1800
 
 
 @dataclass
@@ -154,7 +155,7 @@ def validate(cfg: Config) -> None:
     r = cfg.rules
     if r.max_rounds < 1 or r.message_budget < 1:
         raise ConfigError("[rules] max_rounds and message_budget must be at least 1")
-    for k in ("check_within_s", "back_within_s", "approve_within_s"):
+    for k in ("check_within_s", "back_within_s", "approve_within_s", "slot_within_s"):
         if getattr(r, k) < 5:
             raise ConfigError(f"[rules] {k} must be at least 5 seconds")
     if cfg.console.reasoning not in REASONING_MODES:

@@ -8,6 +8,7 @@ rebuilds the same state.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -16,8 +17,13 @@ from .protocol import AGENT_TYPES, ALL, CHANNEL, PERSON, PERSON_TYPES, InvalidMe
 
 PENDING, DOWN, AWAITING_CHECK, FAILED, DONE = "pending", "down", "awaiting_check", "failed", "done"
 
+# A machine's own lifecycle. These are never refused for the budget or the round limit: a machine that
+# is down must always be able to come back, roll back, and be checked.
+LIFECYCLE = ("going_down", "back", "rollback", "check_result")
+# Negotiation messages a party of an escalated thread may not send until the person answers.
+NEGOTIATION = ("propose", "object", "evidence")
 # Refusals for these rules are not part of a disagreement, so they do not count as rounds.
-_NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender"}
+_NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender", "help_open"}
 
 
 @dataclass
@@ -62,12 +68,17 @@ class State:
         self.phase: Dict[str, str] = {m: PENDING for m in names}
         self.down_reason: Dict[str, Optional[str]] = {m: None for m in names}
         self.check_attempts: Dict[str, int] = {m: 0 for m in names}
+        self.failed_checks: Dict[str, int] = {m: 0 for m in names}
         self.rollbacks: Dict[str, int] = {m: 0 for m in names}
         self.sent: Dict[str, int] = {m: 0 for m in names}
+        self.extra_budget: Dict[str, int] = {m: 0 for m in names}
         self.roots: Dict[int, int] = {}
         self.types: Dict[int, str] = {}
         self.threads: Dict[int, Thread] = {}
-        self.help_threads: Dict[int, int] = {}
+        # help id -> what it is about: {"reason": rounds|budget|failed_checks|agent, "thread"|"agent"|"machine"}
+        self.helps: Dict[int, Dict[str, Any]] = {}
+        self.open_helps: Dict[Tuple[str, str], int] = {}  # (reason, subject) -> help id, until answered
+        self.last_refusal: Dict[Tuple[str, str], int] = {}  # (agent, rule) -> id of the last refusal
         self.expectations: Dict[Tuple[int, str], Expectation] = {}
         self.stopped = False
         self.last_id = 0
@@ -88,15 +99,14 @@ class Referee:
     def root_of(self, msg_id: int) -> int:
         return self.state.roots.get(msg_id, msg_id)
 
+    def budget_of(self, agent: str) -> int:
+        return self.cfg.rules.message_budget + self.state.extra_budget.get(agent, 0)
+
     def is_done(self, machine: str) -> bool:
         phase = self.state.phase[machine]
         if self.cfg.rules.checker_must_pass:
             return phase == DONE
         return phase in (AWAITING_CHECK, DONE)
-
-    def order(self) -> List[str]:
-        """Machines in slot order (only those holding a slot)."""
-        return [m for _, m in sorted(self.state.leases.items())]
 
     def open_slot(self) -> Optional[int]:
         """The slot that may go down now, once the schedule is approved."""
@@ -116,6 +126,12 @@ class Referee:
             c = self.state.claims[m]
             out.append({"slot": slot, "machine": m, "start": c.get("start"), "minutes": c.get("minutes")})
         return out
+
+    def escalated_for(self, agent: str) -> Optional[Thread]:
+        for t in self.state.threads.values():
+            if t.escalated and agent in t.parties:
+                return t
+        return None
 
     @staticmethod
     def _machine_of(msg: Dict[str, Any]) -> str:
@@ -153,19 +169,35 @@ class Referee:
         if is_agent:
             if s.stopped:
                 return Refusal("stopped", "the run was stopped", re_id)
-            if s.sent[sender] >= self.cfg.rules.message_budget:
-                return Refusal("budget", f"you have used your budget of {self.cfg.rules.message_budget} messages", re_id)
-            if re_id is not None:
-                t = s.threads.get(self.root_of(re_id))
-                if t is not None and t.escalated:
-                    return Refusal(
-                        "round_limit",
-                        f"this thread went past {self.cfg.rules.max_rounds} rounds and waits for the person's answer",
-                        t.help_id,
-                    )
+            if mtype == "help":
+                return self._check_agent_help(msg)
+            if mtype not in LIFECYCLE:
+                if s.sent[sender] >= self.budget_of(sender):
+                    return Refusal("budget", f"you have used your budget of {self.budget_of(sender)} messages", re_id)
+                if re_id is not None:
+                    t = s.threads.get(self.root_of(re_id))
+                    if t is not None and t.escalated:
+                        return Refusal(
+                            "round_limit",
+                            f"this thread went past {self.cfg.rules.max_rounds} rounds and waits for the person's answer",
+                            t.help_id,
+                        )
+                if mtype in NEGOTIATION:
+                    t = self.escalated_for(sender)
+                    if t is not None:
+                        return Refusal(
+                            "round_limit", "your disagreement waits for the person's answer; do not reopen it elsewhere", t.help_id
+                        )
 
         handler = getattr(self, "_check_" + mtype, None)
         return handler(msg) if handler else None
+
+    def _check_agent_help(self, msg: Dict[str, Any]) -> Optional[Refusal]:
+        if PERSON not in msg["to"]:
+            return Refusal("cite", "a help message must be addressed to person")
+        if ("agent", msg["from"]) in self.state.open_helps:
+            return Refusal("help_open", "your earlier help message is still waiting for the person", self.state.open_helps[("agent", msg["from"])])
+        return None
 
     def _check_object(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         if msg["re"] is None:
@@ -185,6 +217,8 @@ class Referee:
     def _check_answer(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         if msg["re"] is None or self.state.types.get(msg["re"]) != "help":
             return Refusal("cite", "an answer must reply (re) to a help message", msg["re"])
+        if msg["re"] not in self.state.open_helps.values():
+            return Refusal("cite", f"help {msg['re']} is already answered", msg["re"])
         return None
 
     def _check_propose(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -197,9 +231,7 @@ class Referee:
             claim_id = s.claims[holder]["id"]
             t = s.threads.get(self.root_of(claim_id))
             if t is not None and t.escalated:
-                return Refusal(
-                    "round_limit", f"the clash over slot {slot} waits for the person's answer", t.help_id
-                )
+                return Refusal("round_limit", f"the clash over slot {slot} waits for the person's answer", t.help_id)
             return Refusal("lease", f"slot {slot} is held by {holder}", claim_id)
         return None
 
@@ -228,6 +260,14 @@ class Referee:
             return Refusal("owner_only", f"only {target}'s own agent may send {msg['type']} for it", msg["re"])
         return None
 
+    def _one_down(self, machine: str, re_id: Optional[int]) -> Optional[Refusal]:
+        if not self.cfg.rules.one_machine_down:
+            return None
+        clash = [o for o in self.cfg.related(machine) if self.state.phase[o] == DOWN]
+        if clash:
+            return Refusal("one_machine_down", f"{', '.join(clash)} is down and depends on or is needed by {machine}", re_id)
+        return None
+
     def _check_going_down(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         r = self._owner(msg)
         if r:
@@ -248,13 +288,7 @@ class Referee:
                 f"slot {my_slot} opens after {', '.join(waiting)} pass{'es' if len(waiting) == 1 else ''} its check",
                 msg["re"],
             )
-        if self.cfg.rules.one_machine_down:
-            clash = [o for o in self.cfg.related(m) if s.phase[o] == DOWN]
-            if clash:
-                return Refusal(
-                    "one_machine_down", f"{', '.join(clash)} is down and depends on or is needed by {m}", msg["re"]
-                )
-        return None
+        return self._one_down(m, msg["re"])
 
     def _check_back(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         r = self._owner(msg)
@@ -275,12 +309,8 @@ class Referee:
             return Refusal("bad_phase", f"{m} has not changed anything to roll back", msg["re"])
         # A rollback after a passed check (a neighbour found the breakage later) takes the machine
         # down again, so it obeys the same rule as going_down.
-        if p != DOWN and self.cfg.rules.one_machine_down:
-            clash = [o for o in self.cfg.related(m) if self.state.phase[o] == DOWN]
-            if clash:
-                return Refusal(
-                    "one_machine_down", f"{', '.join(clash)} is down and depends on or is needed by {m}", msg["re"]
-                )
+        if p != DOWN:
+            return self._one_down(m, msg["re"])
         return None
 
     def _check_check_result(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -308,14 +338,15 @@ class Referee:
         root = self.root_of(msg["re"]) if msg["re"] is not None else mid
         s.roots[mid] = root
 
-        # The budget counts every attempt: accepted messages and refused ones, except refusals for
-        # the budget itself or after stop, so a stubborn agent cannot loop for free.
+        # The budget counts every attempt: accepted messages and refused ones (refusals for the budget
+        # itself or after stop are never logged), so a stubborn agent cannot loop for free.
         if sender in self.names:
             s.sent[sender] += 1
-        elif mtype == "refused" and data.get("rule") not in ("budget", "stopped"):
+        elif mtype == "refused":
             for x in msg["to"]:
                 if x in s.sent:
                     s.sent[x] += 1
+                    s.last_refusal[(x, data.get("rule"))] = mid
 
         t = s.threads.get(root)
         if t is None:
@@ -335,19 +366,17 @@ class Referee:
             if old is not None and s.leases.get(old["slot"]) == sender:
                 del s.leases[old["slot"]]
             s.leases[data["slot"]] = sender
-            s.claims[sender] = {
-                "slot": data["slot"],
-                "start": data.get("start"),
-                "minutes": data.get("minutes"),
-                "id": mid,
-            }
+            s.claims[sender] = {"slot": data["slot"], "start": data.get("start"), "minutes": data.get("minutes"), "id": mid}
             s.version += 1
+            # An approval request for an older version can no longer be answered.
+            self._close(lambda e: "approved" in e.types)
         elif mtype == "agree":
             s.agreed[sender] = data["version"]
         elif mtype == "approve_request":
             s.approve_requested = data["version"]
         elif mtype == "approved":
             s.approved = data["version"]
+            self._expect_open_slot(msg)
         elif mtype == "going_down":
             s.phase[sender] = DOWN
             s.down_reason[sender] = "going_down"
@@ -355,43 +384,80 @@ class Referee:
         elif mtype == "back":
             s.phase[sender] = AWAITING_CHECK
             s.down_reason[sender] = None
+            self._close(lambda e: e.machine == sender and "check_result" in e.types)
         elif mtype == "check_request":
             s.check_attempts[data["machine"]] += 1
         elif mtype == "check_result":
             target = data["machine"]
             if data["pass"]:
                 s.phase[target] = DONE
+                self._expect_open_slot(msg)
             else:
                 s.phase[target] = FAILED
+                s.failed_checks[target] += 1
                 self._expect(msg, "failed", {target}, ("rollback",), self.cfg.rules.back_within_s, target)
         elif mtype == "rollback":
             s.phase[sender] = DOWN
             s.down_reason[sender] = "rollback"
             s.rollbacks[sender] += 1
+            # A check of the old change is moot; the next `back` asks for a new one.
+            self._close(lambda e: e.machine == sender and "check_result" in e.types)
+            self._close(lambda e: e.key[1] == "slot")
             self._expect(msg, "rollback", {sender}, ("back",), self.cfg.rules.back_within_s, sender)
         elif mtype == "help":
-            ht = s.threads.get(data["thread"])
-            if ht is not None:
-                ht.help_id = mid
-            s.help_threads[mid] = data["thread"]
+            info = self._help_subject(msg, root)
+            s.helps[mid] = info
+            s.open_helps[(info["reason"], info["subject"])] = mid
+            if info["reason"] in ("rounds", "agent"):
+                ht = s.threads.get(info["thread"])
+                if ht is not None and ht.help_id is None:
+                    ht.help_id = mid
         elif mtype == "answer":
-            ht = s.threads.get(s.help_threads.get(msg["re"], -1))
-            if ht is not None and ht.help_id == msg["re"]:
-                ht.help_id = None
-                ht.rounds = 0
+            info = s.helps.get(msg["re"])
+            if info is not None and s.open_helps.get((info["reason"], info["subject"])) == msg["re"]:
+                del s.open_helps[(info["reason"], info["subject"])]
+                ht = s.threads.get(info.get("thread", -1))
+                if ht is not None and ht.help_id == msg["re"]:
+                    ht.help_id = None
+                    ht.rounds = 0
+                if info["reason"] == "budget":
+                    s.extra_budget[info["subject"]] += self.cfg.rules.message_budget
+                if info["reason"] == "failed_checks":
+                    s.failed_checks[info["subject"]] = 0
         elif mtype == "timeout":
             e = s.expectations.get((data["for"], data["kind"]))
             if e is not None:
                 e.closed = True
         elif mtype == "stop":
             s.stopped = True
-            for e in s.expectations.values():
-                e.closed = True
+            self._close(lambda e: True)
 
         if msg.get("expects"):
             ex = msg["expects"]
             loose = sender == CHANNEL
-            self._expect(msg, "expects", set(ex["from"]), tuple(ex["types"]), ex["within_s"], data.get("machine") if loose else None, loose)
+            machine = data.get("machine") if loose else None
+            self._expect(msg, "expects", set(ex["from"]), tuple(ex["types"]), ex["within_s"], machine, loose)
+
+    def _help_subject(self, msg: Dict[str, Any], root: int) -> Dict[str, Any]:
+        data = msg["data"]
+        if msg["from"] in self.names:
+            return {"reason": "agent", "subject": msg["from"], "thread": root}
+        reason = data.get("reason", "rounds")
+        if reason == "budget":
+            return {"reason": "budget", "subject": data["agent"]}
+        if reason == "failed_checks":
+            return {"reason": "failed_checks", "subject": data["machine"]}
+        return {"reason": "rounds", "subject": str(data["thread"]), "thread": data["thread"]}
+
+    def _expect_open_slot(self, msg: Dict[str, Any]) -> None:
+        """When a slot opens, its holder is expected to start (going_down) in time."""
+        slot = self.open_slot()
+        if slot is None:
+            return
+        holder = self.state.leases[slot]
+        if self.state.phase[holder] == PENDING:
+            self._close(lambda e: e.key[1] == "slot")
+            self._expect(msg, "slot", {holder}, ("going_down",), self.cfg.rules.slot_within_s, holder)
 
     def _expect(
         self,
@@ -407,6 +473,11 @@ class Referee:
             return
         key = (msg["id"], kind)
         self.state.expectations[key] = Expectation(key, set(waiting), types, msg["ts"] + within_s, loose, machine)
+
+    def _close(self, pred: Any) -> None:
+        for e in self.state.expectations.values():
+            if not e.closed and pred(e):
+                e.closed = True
 
     def _satisfy(self, msg: Dict[str, Any]) -> None:
         sender, mtype = msg["from"], msg["type"]
@@ -426,11 +497,15 @@ class Referee:
 
     def refusal_message(self, msg: Dict[str, Any], refusal: Refusal) -> Dict[str, Any]:
         attempt = {"type": msg["type"], "re": msg["re"], "data": msg["data"], "body": msg["body"][:200]}
+        re_id = refusal.re
+        if re_id is None:
+            # Repeated refusals of the same kind form one thread, so a loop reaches the round limit.
+            re_id = self.state.last_refusal.get((msg["from"], refusal.rule))
         return draft(
             "refused",
             [msg["from"]],
             body=f"Refused ({refusal.rule}): {refusal.reason}.",
-            re=refusal.re,
+            re=re_id,
             data={"rule": refusal.rule, "reason": refusal.reason, "attempt": attempt},
         )
 
@@ -467,7 +542,7 @@ class Referee:
                 )
         root = s.roots[msg["id"]]
         t = s.threads.get(root)
-        if t is not None and not t.escalated and t.rounds > self.cfg.rules.max_rounds:
+        if t is not None and not t.escalated and t.rounds > self.cfg.rules.max_rounds and mtype != "help":
             parties = sorted(t.parties)
             out.append(
                 draft(
@@ -475,9 +550,33 @@ class Referee:
                     [PERSON] + parties,
                     body=f"A thread between {', '.join(parties) or 'agents'} is still open after {t.rounds} rounds.",
                     re=root,
-                    data={"thread": root, "rounds": t.rounds, "parties": parties},
+                    data={"reason": "rounds", "thread": root, "rounds": t.rounds, "parties": parties},
                 )
             )
+        # An agent that has used its budget can only make its own lifecycle moves: ask the person.
+        for x in [msg["from"]] + list(msg["to"]):
+            if x in self.names and s.sent[x] >= self.budget_of(x) and ("budget", x) not in s.open_helps:
+                if not any(d["type"] == "help" and d["data"].get("agent") == x for d in out):
+                    out.append(
+                        draft(
+                            "help",
+                            [PERSON, x],
+                            body=f"{x} has used its budget of {self.budget_of(x)} messages. An answer gives it {self.cfg.rules.message_budget} more.",
+                            data={"reason": "budget", "agent": x, "sent": s.sent[x]},
+                        )
+                    )
+        if mtype == "check_result" and not msg["data"].get("pass"):
+            m = msg["data"]["machine"]
+            if s.failed_checks[m] >= self.cfg.rules.max_rounds and ("failed_checks", m) not in s.open_helps:
+                out.append(
+                    draft(
+                        "help",
+                        [PERSON, m, self.cfg.machine(m).checked_by],
+                        body=f"{m} failed its check {s.failed_checks[m]} times.",
+                        re=msg["id"],
+                        data={"reason": "failed_checks", "machine": m, "fails": s.failed_checks[m]},
+                    )
+                )
         return out
 
     def due(self, now: float) -> List[Dict[str, Any]]:
@@ -512,12 +611,15 @@ class Referee:
             "approved": s.approved,
             "open_slot": self.open_slot(),
             "phases": dict(s.phase),
+            "down_reason": dict(s.down_reason),
             "down": self.down(),
             "check_attempts": dict(s.check_attempts),
+            "failed_checks": dict(s.failed_checks),
             "rollbacks": dict(s.rollbacks),
             "sent": dict(s.sent),
             "budget": self.cfg.rules.message_budget,
-            "help_open": sorted(t.help_id for t in s.threads.values() if t.help_id is not None),
+            "budgets": {m: self.budget_of(m) for m in self.names},
+            "help_open": sorted(s.open_helps.values()),
             "expecting": [
                 {"for": e.key[0], "kind": e.key[1], "from": sorted(e.waiting), "types": list(e.types), "deadline": e.deadline}
                 for e in s.expectations.values()
@@ -526,6 +628,25 @@ class Referee:
             "stopped": s.stopped,
             "last_id": s.last_id,
         }
+
+
+def snapshot(referee: Referee) -> Dict[str, Any]:
+    """Every field of the referee's state, as plain data, to compare a live state with a replayed one."""
+    s = referee.state
+    out: Dict[str, Any] = {}
+    for k, v in vars(s).items():
+        if k == "threads":
+            v = {r: {"rounds": t.rounds, "parties": sorted(t.parties), "help_id": t.help_id} for r, t in v.items()}
+        elif k == "expectations":
+            v = {
+                f"{key[0]}:{key[1]}": {"waiting": sorted(e.waiting), "types": list(e.types), "deadline": e.deadline,
+                                       "loose": e.loose, "machine": e.machine, "closed": e.closed}
+                for key, e in v.items()
+            }
+        elif k in ("open_helps", "last_refusal"):
+            v = {f"{a}|{b}": x for (a, b), x in v.items()}
+        out[k] = v
+    return copy.deepcopy(out)
 
 
 def draft(
@@ -550,29 +671,36 @@ def draft(
     }
 
 
-def may_act(referee: Referee, machine: str, action: str, target: Optional[str] = None) -> Tuple[bool, str]:
-    """Whether `machine`'s agent may run `action` now. Agents call this before acting."""
-    s = referee.state
-    if s.stopped:
+def may_act_summary(
+    summary: Dict[str, Any], cfg: Config, machine: str, action: str, target: Optional[str] = None
+) -> Tuple[bool, str]:
+    """Whether `machine`'s agent may run `action` now, judged from the hub's state summary."""
+    if summary.get("stopped"):
         return False, "the run was stopped"
+    phase = summary["phases"].get(machine)
+    reason = summary.get("down_reason", {}).get(machine)
     if action in ("post", "facts", "list_updates", "wait"):
         return True, ""
     if action == "apply_updates":
-        if s.phase.get(machine) == DOWN and s.down_reason.get(machine) == "going_down":
+        if phase == DOWN and reason == "going_down":
             return True, ""
         return False, "apply_updates is allowed only in your own approved slot, after going_down"
     if action == "reboot":
-        if s.phase.get(machine) == DOWN:
+        if phase == DOWN:
             return True, ""
         return False, "reboot is allowed only while your machine is down in its own slot"
     if action == "rollback":
-        if s.phase.get(machine) == DOWN and s.down_reason.get(machine) == "rollback":
+        if phase == DOWN and reason == "rollback":
             return True, ""
         return False, "post rollback on the channel before rolling back"
     if action == "check":
-        if target is None or target not in referee.names:
-            return False, "check needs a target machine"
-        if referee.cfg.machine(target).checked_by != machine:
+        if target is None or target not in cfg.names:
+            return False, "check needs args.target, a machine"
+        if cfg.machine(target).checked_by != machine:
             return False, f"you do not check {target}"
         return True, ""
     return False, f"unknown action {action}"
+
+
+def may_act(referee: Referee, machine: str, action: str, target: Optional[str] = None) -> Tuple[bool, str]:
+    return may_act_summary(referee.summary(), referee.cfg, machine, action, target)

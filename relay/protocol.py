@@ -21,10 +21,11 @@ AGENT_TYPES = (
     "back",
     "check_result",
     "rollback",
+    "help",
 )
 CHANNEL_TYPES = ("check_request", "refused", "timeout", "approve_request", "help")
 PERSON_TYPES = ("approved", "answer", "stop")
-ALL_TYPES = AGENT_TYPES + CHANNEL_TYPES + PERSON_TYPES
+ALL_TYPES = tuple(dict.fromkeys(AGENT_TYPES + CHANNEL_TYPES + PERSON_TYPES))
 
 CHANNEL = "channel"
 PERSON = "person"
@@ -36,6 +37,7 @@ WHY_MAX = 1024
 REASONING_MAX = 16384
 WITHIN_MIN_S = 5
 WITHIN_MAX_S = 86400
+MAX_DEPTH = 8
 
 _HHMM = _re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
@@ -48,8 +50,23 @@ def utc_iso(ts: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
-def _size(value: Any) -> int:
-    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+def _depth(value: Any, level: int = 0) -> int:
+    if level > MAX_DEPTH:
+        return level
+    if isinstance(value, dict):
+        return max([_depth(v, level + 1) for v in value.values()] or [level + 1])
+    if isinstance(value, list):
+        return max([_depth(v, level + 1) for v in value] or [level + 1])
+    return level
+
+
+def _size(name: str, value: Any) -> int:
+    if _depth(value) > MAX_DEPTH:
+        raise InvalidMessage(f"{name} is nested deeper than {MAX_DEPTH} levels")
+    try:
+        return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    except (UnicodeEncodeError, ValueError, TypeError) as e:
+        raise InvalidMessage(f"{name} is not valid JSON text: {type(e).__name__}") from None
 
 
 def _text(name: str, value: Any, limit: int) -> str:
@@ -57,7 +74,11 @@ def _text(name: str, value: Any, limit: int) -> str:
         return ""
     if not isinstance(value, str):
         raise InvalidMessage(f"{name} must be a string")
-    if len(value.encode("utf-8")) > limit:
+    try:
+        n = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise InvalidMessage(f"{name} is not valid Unicode text") from None
+    if n > limit:
         raise InvalidMessage(f"{name} is longer than {limit} bytes")
     return value
 
@@ -81,7 +102,7 @@ def normalize(raw: Any, sender: str, participants: Iterable[str]) -> Dict[str, A
     known = {"to", "type", "re", "body", "data", "why", "expects", "reasoning", "from", "id", "run", "at"}
     extra = sorted(set(raw) - known)
     if extra:
-        raise InvalidMessage("unknown fields: " + ", ".join(extra))
+        raise InvalidMessage("unknown fields: " + ", ".join(repr(x)[:40] for x in extra[:5]))
     if "from" in raw and raw["from"] not in (None, sender):
         raise InvalidMessage(f"from must be your own name ({sender}) or left out")
 
@@ -93,12 +114,12 @@ def normalize(raw: Any, sender: str, participants: Iterable[str]) -> Dict[str, A
     to = raw.get("to", [ALL])
     if isinstance(to, str):
         to = [to]
-    if not isinstance(to, list) or not to or not all(isinstance(t, str) for t in to):
+    if not isinstance(to, list) or not to or len(to) > 16 or not all(isinstance(t, str) for t in to):
         raise InvalidMessage("to must be a non-empty list of names")
     allowed_to = set(machines) | {PERSON, ALL}
     bad = [t for t in to if t not in allowed_to]
     if bad:
-        raise InvalidMessage("unknown recipients: " + ", ".join(bad))
+        raise InvalidMessage("unknown recipients: " + ", ".join(repr(b)[:40] for b in bad[:5]))
     to = sorted(set(to))
 
     re_id = raw.get("re")
@@ -114,7 +135,7 @@ def normalize(raw: Any, sender: str, participants: Iterable[str]) -> Dict[str, A
         data = {}
     if not isinstance(data, dict):
         raise InvalidMessage("data must be an object")
-    if _size(data) > DATA_MAX:
+    if _size("data", data) > DATA_MAX:
         raise InvalidMessage(f"data is larger than {DATA_MAX} bytes")
 
     expects = raw.get("expects")
@@ -139,6 +160,7 @@ def normalize(raw: Any, sender: str, participants: Iterable[str]) -> Dict[str, A
 def _expects(value: Any, machines: List[str]) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise InvalidMessage("expects must be an object")
+    _size("expects", value)
     senders = value.get("from")
     types = value.get("types")
     within = value.get("within_s")

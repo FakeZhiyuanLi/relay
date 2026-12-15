@@ -7,6 +7,8 @@ import hmac
 import itertools
 import json
 import os
+import socket
+import stat
 import subprocess
 import threading
 import time
@@ -16,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .channel import Channel
+from .channel import Channel, ChannelClosed
 from .config import Config, ModelCfg
 from .protocol import PERSON, InvalidMessage, maybe_int, public_view, visible_to
 from .rules import AWAITING_CHECK, DOWN, FAILED
@@ -24,6 +26,9 @@ from .store import Store
 
 MAX_BODY = 64 * 1024
 MAX_WAIT_S = 30.0
+MAX_CONNECTIONS = 64
+MAX_EVENT_STREAMS = 8
+SOCKET_TIMEOUT_S = 20
 
 # ---------------------------------------------------------------------- tokens
 
@@ -57,7 +62,11 @@ class Tokens:
 
     @classmethod
     def load(cls, path: str) -> "Tokens":
-        with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
+        path = os.path.expanduser(path)
+        mode = os.stat(path).st_mode
+        if mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise ValueError(f"{path} is readable by other users; run: chmod 600 {path}")
+        with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
         return cls(raw.get("agents", {}), raw.get("person", ""), raw.get("console", ""))
 
@@ -88,16 +97,27 @@ class ModelQueue:
         self._heap: List[Tuple[int, int]] = []
         self._seq = itertools.count()
         self._active = 0
+        self._per_agent: Dict[str, int] = {}
+        self.max_per_agent = 1
+        self.queue_wait_s = float(cfg.timeout_s)
 
-    def _acquire(self, priority: int) -> None:
+    def _acquire(self, priority: int, wait_s: float) -> bool:
+        deadline = time.monotonic() + wait_s
         with self._cond:
             ticket = (priority, next(self._seq))
             heapq.heappush(self._heap, ticket)
             while not (self._active < self.cfg.concurrency and self._heap[0] == ticket):
-                self._cond.wait()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._heap.remove(ticket)
+                    heapq.heapify(self._heap)
+                    self._cond.notify_all()
+                    return False
+                self._cond.wait(remaining)
             heapq.heappop(self._heap)
             self._active += 1
             self._cond.notify_all()
+            return True
 
     def _release(self) -> None:
         with self._cond:
@@ -114,19 +134,35 @@ class ModelQueue:
         allowed = {"messages", "max_tokens", "temperature", "top_p", "response_format", "stop", "seed"}
         extra = sorted(set(payload) - allowed)
         if extra:
-            return 400, {"error": "unsupported fields: " + ", ".join(extra)}
+            return 400, {"error": "unsupported fields: " + ", ".join(repr(x)[:40] for x in extra[:5])}
+        mt = payload.get("max_tokens", 1024)
+        if not isinstance(mt, int) or isinstance(mt, bool) or not (1 <= mt <= 8192):
+            return 400, {"error": "max_tokens must be an integer from 1 to 8192"}
         body = dict(payload)
         body["model"] = self.cfg.name
         body["stream"] = False
-        body["max_tokens"] = min(int(body.get("max_tokens") or 1024), 8192)
+        body["max_tokens"] = mt
         headers = {"Content-Type": "application/json"}
         key = os.environ.get(self.cfg.api_key_env, "")
         if key:
             headers["Authorization"] = "Bearer " + key
 
+        with self._cond:
+            if self._per_agent.get(agent, 0) >= self.max_per_agent:
+                return 429, {"error": "you already have a model call queued or running"}
+            self._per_agent[agent] = self._per_agent.get(agent, 0) + 1
+        try:
+            return self._call(agent, priority, body, headers)
+        finally:
+            with self._cond:
+                self._per_agent[agent] -= 1
+
+    def _call(self, agent: str, priority: int, body: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
         queued = time.time()
         call_id = self.store.model_call_start(self.run, agent, priority, queued)
-        self._acquire(priority)
+        if not self._acquire(priority, self.queue_wait_s):
+            self.store.model_call_update(call_id, ended=time.time(), status="expired", error="waited too long in the queue")
+            return 503, {"error": "the model queue is full; try again"}
         started = time.time()
         self.store.model_call_update(call_id, started=started, status="running")
         try:
@@ -202,6 +238,7 @@ class LabMonFacts:
         self.runner = runner or self._run
         self._cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._lock = threading.Lock()
+        self._inflight: Dict[str, threading.Lock] = {}
 
     @staticmethod
     def _run(argv: List[str]) -> str:
@@ -210,21 +247,24 @@ class LabMonFacts:
     def __call__(self, machine: str) -> Dict[str, Any]:
         if not self.command:
             return {"available": False, "reason": "no [labmon] command configured"}
-        now = time.time()
         with self._lock:
-            hit = self._cache.get(machine)
-            if hit and now - hit[0] < self.cache_s:
-                return hit[1]
-        try:
-            out = self.runner(self.command + ["node", machine])
-            facts = filter_labmon_node(json.loads(out))
-            facts["available"] = True
-        except Exception as e:
-            facts = {"available": False, "reason": f"LabMon read failed: {type(e).__name__}"}
-        facts["read_at"] = now
-        with self._lock:
-            self._cache[machine] = (now, facts)
-        return facts
+            gate = self._inflight.setdefault(machine, threading.Lock())
+        with gate:  # one LabMon read per machine at a time; others wait and share it
+            now = time.monotonic()
+            with self._lock:
+                hit = self._cache.get(machine)
+                if hit and 0 <= now - hit[0] < self.cache_s:
+                    return hit[1]
+            try:
+                out = self.runner(self.command + ["node", machine])
+                facts = filter_labmon_node(json.loads(out))
+                facts["available"] = True
+            except Exception as e:
+                facts = {"available": False, "reason": f"LabMon read failed: {type(e).__name__}"}
+            facts["read_at"] = time.time()
+            with self._lock:
+                self._cache[machine] = (time.monotonic(), facts)
+            return facts
 
 
 # ------------------------------------------------------------------------- hub
@@ -247,6 +287,7 @@ class Hub:
         self._server: Optional[ThreadingHTTPServer] = None
         self._threads: List[threading.Thread] = []
         self._stop = threading.Event()
+        self._streams = threading.BoundedSemaphore(MAX_EVENT_STREAMS)
 
     # Priority 0 goes to an agent in the middle of a change, or whose check others wait for.
     def priority(self, agent: str) -> int:
@@ -266,7 +307,8 @@ class Hub:
             pass
 
         Handler.hub = hub
-        self._server = ThreadingHTTPServer((host, port), Handler)
+        _raise_nofile()
+        self._server = _CappedServer((host, port), Handler)
         self._server.daemon_threads = True
         t = threading.Thread(target=self._server.serve_forever, name="relay-http", daemon=True)
         t.start()
@@ -291,18 +333,80 @@ class Hub:
             self._server.server_close()
 
 
+class _CappedServer(ThreadingHTTPServer):
+    """Refuses connections beyond MAX_CONNECTIONS instead of starting a thread for each."""
+
+    request_queue_size = 64
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+def _raise_nofile() -> None:
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
 class _Handler(BaseHTTPRequestHandler):
     hub: Hub
     protocol_version = "HTTP/1.1"
     server_version = "relay"
+    timeout = SOCKET_TIMEOUT_S
 
     def log_message(self, fmt: str, *args: Any) -> None:  # quiet; the log is the database
         pass
 
     # ---- helpers
 
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (socket.timeout, ConnectionError):
+            self.close_connection = True
+
+    def _guard(self, fn: Any) -> None:
+        try:
+            fn()
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            self.close_connection = True
+        except ChannelClosed as e:
+            self._try_send(503, {"error": str(e)})
+        except Exception as e:  # never drop the connection without an answer
+            print(f"relay: {self.command} {self.path.split('?')[0]} failed: {type(e).__name__}: {e}", flush=True)
+            self._try_send(500, {"error": "internal error"})
+
+    def _try_send(self, status: int, payload: Any) -> None:
+        try:
+            self._send(status, payload)
+        except Exception:
+            self.close_connection = True
+
     def _send(self, status: int, payload: Any) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -335,6 +439,12 @@ class _Handler(BaseHTTPRequestHandler):
     # ---- routes
 
     def do_GET(self) -> None:  # noqa: N802
+        self._guard(self._get)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._guard(self._post)
+
+    def _get(self) -> None:
         url = urlparse(self.path)
         if url.path == "/healthz":
             body = b"ok\n"
@@ -367,12 +477,23 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": f"unknown machine {machine}"})
                 return
             self._send(200, self.hub.facts(machine))
+        elif url.path == "/actions":
+            self._send(200, {"actions": self.hub.channel.actions(who)})
         elif url.path == "/events":
-            self._events(who)
+            if who not in (PERSON, "console"):
+                self._send(403, {"error": "the event stream is for the person and the console"})
+                return
+            if not self.hub._streams.acquire(blocking=False):
+                self._send(429, {"error": "too many event streams"})
+                return
+            try:
+                self._events(who)
+            finally:
+                self.hub._streams.release()
         else:
             self._send(404, {"error": "not found"})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def _post(self) -> None:
         url = urlparse(self.path)
         who = self._who()
         if who is None:
@@ -414,6 +535,16 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": str(e)})
                 return
             self._send(200 if result["accepted"] else 409, {"accepted": result["accepted"], "message": public_view(result["message"])})
+        elif url.path == "/actions":
+            if who not in self.hub.cfg.names:
+                self._send(403, {"error": "only agents record actions"})
+                return
+            try:
+                out = self.hub.channel.log_action(who, payload)
+            except InvalidMessage as e:
+                self._send(400, {"error": str(e)})
+                return
+            self._send(200, out)
         elif url.path == "/model":
             if who not in self.hub.cfg.names:
                 self._send(403, {"error": "only agents call the model"})
@@ -441,7 +572,10 @@ class _Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b": keep-alive\n\n")
                 for m in msgs:
                     after = m["id"]
-                    data = json.dumps(public_view(m, full), ensure_ascii=False)
+                    try:
+                        data = json.dumps(public_view(m, full), ensure_ascii=True)
+                    except (ValueError, RecursionError):
+                        data = json.dumps({"id": m["id"], "type": m["type"], "error": "unprintable"})
                     self.wfile.write(f"id: {m['id']}\nevent: message\ndata: {data}\n\n".encode("utf-8"))
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

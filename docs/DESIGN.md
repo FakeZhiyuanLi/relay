@@ -45,13 +45,14 @@ message that breaks a rule is answered by a `refused` message in the log.
 | `evidence` | agent | `evidence` (non-empty object) | Needs `re` |
 | `going_down`, `back`, `rollback` | agent | optional `machine` (must be the sender) | |
 | `check_result` | agent | `machine`, `pass` (bool), `evidence` (non-empty object) | Only from that machine's checker |
+| `help` | agent | free | To the person, when the agent is stuck (one open at a time) |
 | `check_request` | channel | `machine`, `attempt` | Sent to the checker after `back` |
 | `refused` | channel | `rule`, `reason`, `attempt` | Sent to the sender |
-| `timeout` | channel | `for`, `missing`, `types` | Sent to all |
+| `timeout` | channel | `for`, `kind`, `missing`, `types` | Sent to all |
 | `approve_request` | channel | `version`, `schedule` | Sent to the person |
-| `help` | channel | `thread`, `rounds`, `parties` | Sent to the person and the parties |
+| `help` | channel | `reason` (`rounds`, `budget`, `failed_checks`) and its subject | Sent to the person and the agents concerned |
 | `approved` | person | `version` | |
-| `answer` | person | free | Needs `re` to a `help` message |
+| `answer` | person | free | Needs `re` to an open `help` message |
 | `stop` | person | free | Halts the run |
 
 ## Schedule
@@ -93,21 +94,38 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | `no_check_pending` | `check_result` for a machine that is not `awaiting_check` |
 | `no_evidence` | `check_result` without evidence (when `checker_must_pass` is on) |
 | `cite` | `object` without a rule or evidence, or `object`/`evidence`/`answer` without `re` |
-| `round_limit` | An agent message in a thread that has been escalated to Help and not yet answered |
-| `budget` | An agent message beyond its message budget for the run. The budget counts accepted messages and refused attempts (but not refusals for the budget itself or after `stop`) |
+| `round_limit` | An agent message in a thread escalated to Help and not yet answered; and `propose`, `object` or `evidence` from any party of such a thread, whatever it replies to |
+| `budget` | An agent message beyond its message budget for the run. The budget counts accepted messages and refused attempts |
 | `stopped` | Any agent message after `stop` |
 | `sender` | A type the sender may not send (agents cannot send channel or person types) |
+| `help_open` | An agent's `help` while its earlier one is unanswered |
+
+**Lifecycle messages are never blocked.** `going_down`, `back`, `rollback` and `check_result` are not
+refused for the budget or the round limit: a machine that is down must always be able to come back, roll
+back and be checked. Their own rules (phases, checker, slot order) still apply.
+
+**Refusals that are not logged.** Refusals for `budget` and `stopped` are answered but not written to the
+log (they go to the rejects table), so a looping agent cannot grow the log or hide other messages.
 
 **Round limit.** A thread is a message and all replies to it, through `re`. Each `object` or `refused`
-in a thread is one round. When a thread passes `max_rounds` (default 3), the channel sends `help`; the
-thread's agents are refused until the person answers that `help`, which resets the count. A `propose`
-for a slot whose clash is waiting for the person is refused the same way, with or without `re`.
+in a thread is one round. A refusal of a message without `re` joins the thread of the sender's last
+refusal by the same rule, so repeating a refused message also counts. When a thread passes `max_rounds`
+(default 3), the channel sends `help`; the thread's parties are refused until the person answers that
+`help`, which resets the count. A `propose` for a slot whose clash is waiting for the person is refused
+the same way, with or without `re`.
+
+**Other Help.** The channel also sends `help` when an agent uses up its budget (an answer gives it another
+`message_budget`), and when a machine fails its check `max_rounds` times (an answer resets the count).
+An agent may send `help` itself, for example after three invalid model answers in a row.
 
 **Deadlines.** A message with `expects` must be answered (with `re` to it) by each listed sender with one
 of the listed types within `within_s` seconds; otherwise the channel sends `timeout` to all. The channel
-adds three expectations of its own, matched by sender and type without `re`: `back` or `rollback` after
-`going_down` (`back_within_s`), `check_result` after `check_request` (`check_within_s`), and `rollback`
-after a failed check (`back_within_s`). An `approve_request` expects `approved` within `approve_within_s`.
+adds expectations of its own, matched by sender and type without `re`: `going_down` from the holder of a
+slot that opens (`slot_within_s`), `back` or `rollback` after `going_down` and `back` after `rollback`
+(`back_within_s`), `check_result` after `check_request` (`check_within_s`), and `rollback` after a failed
+check (`back_within_s`). An `approve_request` expects `approved` within `approve_within_s`. An expectation
+that can no longer be met closes: a rollback cancels the pending check, and a new proposal cancels an
+approval request for the old version.
 
 **Actions.** An agent may run `apply_updates` and `reboot` only while its machine is `down` in its own
 approved slot, and `rollback` only after posting `rollback`. `relay.rules.may_act` is the check; agents
@@ -116,8 +134,12 @@ call it before acting.
 ## Replay
 
 The log is the only state. The rules' state is rebuilt by applying every logged message of the run in
-order; derived messages are in the log, so replay never derives anything. A restarted hub, or an agent
-after its machine reboots, reaches the same state.
+order; derived messages are in the log, so replay never derives anything. A message and the channel's
+reactions to it are written in one transaction, so the log never holds one without the other. A
+restarted hub, or an agent after its machine reboots, reaches the same state.
+
+Each run keeps the config it started with. The hub refuses to resume a run whose machines or rules
+differ from the config it is given. `relay serve` resumes the latest run unless `--new-run` is given.
 
 ## HTTP API
 
@@ -129,7 +151,11 @@ Every request carries `Authorization: Bearer <token>`.
 | `GET /messages?after=ID&wait=S` | any | Messages after ID visible to the caller, waiting up to S seconds (max 30) for one |
 | `GET /state` | any | The derived state: phases, leases, version, approval, open slot |
 | `GET /facts/<machine>` | any | LabMon facts for the machine, cached |
-| `POST /model` | agent | A queued chat completion; agents in a change go first |
+| `POST /model` | agent | A queued chat completion; agents in a change, and their checkers, go first. One call per agent at a time (429); a call that waits longer than `timeout_s` gets 503 |
+| `POST /actions` | agent | Records one of the agent's own actions (list, apply, reboot, rollback, check) and its result |
+| `GET /actions` | any | The caller's action records (the person and the console see all) |
 | `POST /approve` | person | `{"version": N}`; posts `approved` |
-| `GET /events` | console, person | Server-sent events, one per logged message |
+| `GET /events` | console, person | Server-sent events, one per logged message (at most 8 streams) |
 | `GET /healthz` | none | `ok` |
+
+The hub closes idle connections after 20 seconds and accepts at most 64 at once.

@@ -6,7 +6,7 @@ from helpers import ORDER, Clock, Script, channel, config
 
 from relay.channel import Channel, replay_state
 from relay.protocol import InvalidMessage
-from relay.rules import may_act
+from relay.rules import may_act, snapshot
 from relay.store import Store
 
 
@@ -268,7 +268,7 @@ class Senders(unittest.TestCase):
         self.s = Script(self.ch)
 
     def test_agents_cannot_send_channel_or_person_types(self):
-        for t in ("check_request", "refused", "timeout", "approve_request", "help", "approved", "answer", "stop"):
+        for t in ("check_request", "refused", "timeout", "approve_request", "approved", "answer", "stop"):
             self.s.refused("rack2", t, "sender", data={"version": 1})
 
     def test_person_sends_only_person_types(self):
@@ -355,9 +355,13 @@ class Budgets(unittest.TestCase):
         s = Script(ch)
         s.ok("rack2", "survey")
         s.refused("rack2", "agree", "stale_version", data={"version": 7})
-        s.ok("rack2", "survey")
+        out = s.ok("rack2", "survey")
+        self.assertEqual([d["data"]["reason"] for d in out["derived"] if d["type"] == "help"], ["budget"])
+        n = len(ch.store.messages("test"))
         s.refused("rack2", "survey", "budget")
         s.refused("rack2", "survey", "budget")
+        self.assertEqual(len(ch.store.messages("test")), n)  # budget refusals are not logged
+        self.assertEqual(len([r for r in ch.store.rejects("test") if "budget" in r["error"]]), 2)
         self.assertEqual(ch.state()["sent"]["rack2"], 3)
         s.ok("vps1", "survey")
 
@@ -411,8 +415,10 @@ class Deadlines(unittest.TestCase):
         self.s.scheduled_and_approved()
         self.s.patch("rack2")
         self.clock.advance(5000)
-        # The approval request was answered and rack2 is done: nothing is missing.
-        self.assertEqual(self.ch.tick(), [])
+        # The approval request was answered and rack2 is done: only rack-laptop, whose slot is now
+        # open, is late to start.
+        out = self.ch.tick()
+        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out], [("slot", ["rack-laptop"])])
 
     def test_back_deadline_after_going_down(self):
         self.s.scheduled_and_approved()
@@ -484,6 +490,7 @@ class Replay(unittest.TestCase):
 
         again = Channel(ch.cfg, store, "test", clock=clock)
         self.assertEqual(again.state(), before)
+        self.assertEqual(snapshot(again.referee), snapshot(ch.referee))
         self.assertEqual(replay_state(ch.cfg, store.messages("test")), {k: v for k, v in before.items() if k != "run"})
         # The restarted channel keeps enforcing: the replayed lease still holds.
         Script(again).refused("rack2", "going_down", "bad_phase")

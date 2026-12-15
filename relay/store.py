@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional
 
 SCHEMA = """
@@ -46,6 +47,15 @@ CREATE TABLE IF NOT EXISTS model_calls (
   status TEXT NOT NULL,
   error TEXT
 );
+CREATE TABLE IF NOT EXISTS actions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  at TEXT NOT NULL,
+  ts REAL NOT NULL,
+  record TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS actions_run ON actions (run, agent, id);
 CREATE TABLE IF NOT EXISTS runs (
   run TEXT PRIMARY KEY,
   started TEXT NOT NULL,
@@ -60,7 +70,8 @@ class Store:
             path = os.path.expanduser(path)
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self.path = path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._depth = 0
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         if path != ":memory:":
@@ -72,11 +83,64 @@ class Store:
         with self._lock:
             self._db.close()
 
-    def ensure_run(self, run: str, started: str, config_text: str) -> None:
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Group writes: all are kept or none. Holds the store's lock throughout."""
+        with self._lock:
+            if self._depth:
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                return
+            self._db.execute("BEGIN IMMEDIATE")
+            self._depth = 1
+            try:
+                yield
+            except BaseException:
+                self._depth = 0
+                self._db.execute("ROLLBACK")
+                raise
+            self._depth = 0
+            self._db.execute("COMMIT")
+
+    def append_action(self, run: str, agent: str, at: str, ts: float, record: Dict[str, Any]) -> int:
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO actions (run, agent, at, ts, record) VALUES (?, ?, ?, ?, ?)",
+                (run, agent, at, ts, json.dumps(record, ensure_ascii=True, default=str)),
+            )
+            return int(cur.lastrowid)
+
+    def actions(self, run: str, agent: Optional[str] = None) -> List[Dict[str, Any]]:
+        q = "SELECT * FROM actions WHERE run = ?"
+        args: List[Any] = [run]
+        if agent is not None:
+            q += " AND agent = ?"
+            args.append(agent)
+        with self._lock:
+            rows = self._db.execute(q + " ORDER BY id", args).fetchall()
+        out = []
+        for r in rows:
+            rec = json.loads(r["record"])
+            rec.update({"id": r["id"], "agent": r["agent"], "at": r["at"]})
+            out.append(rec)
+        return out
+
+    def ensure_run(self, run: str, started: str, config_text: str) -> str:
+        """Create the run if it is new. Returns the config text the run was started with."""
         with self._lock:
             self._db.execute(
                 "INSERT OR IGNORE INTO runs (run, started, config) VALUES (?, ?, ?)", (run, started, config_text)
             )
+            row = self._db.execute("SELECT config FROM runs WHERE run = ?", (run,)).fetchone()
+            return row["config"] if row else config_text
+
+    def latest_run(self) -> Optional[str]:
+        with self._lock:
+            row = self._db.execute("SELECT run FROM runs ORDER BY started DESC, rowid DESC LIMIT 1").fetchone()
+        return row["run"] if row else None
 
     def append(self, run: str, at: str, ts: float, msg: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -92,7 +156,7 @@ class Store:
                     msg["type"],
                     msg["re"],
                     msg["body"],
-                    json.dumps(msg["data"], ensure_ascii=False),
+                    json.dumps(msg["data"], ensure_ascii=True),
                     msg["why"],
                     json.dumps(msg["expects"]) if msg.get("expects") else None,
                     msg.get("reasoning") or "",
