@@ -172,12 +172,16 @@ class SimWorld:
         m.up = False
         m.booting_until = self.clock() + m.reboot_s
         m.reboot_required = False
-        self._log(name, "reboot", until=m.booting_until)
         f = self.fault("crash_on_reboot", name)
+        if f is not None:
+            # The boot hangs (say, a kernel that does not come up) until the machine is reset, and the
+            # agent's process starts afresh on the next boot: it knows only what the hub's log tells it.
+            m.booting_until += float(f.detail.get("hang_s", 0))
+        self._log(name, "reboot", until=m.booting_until)
         if f is not None:
             m.agent_alive = False
             f.active = False
-            self._log(name, "agent_crashed")
+            self._log(name, "agent_crashed", hang_s=f.detail.get("hang_s", 0))
         return {"ok": True, "back_in_s": m.reboot_s}
 
     def rollback(self, name: str) -> Dict[str, Any]:
@@ -208,9 +212,19 @@ class SimWorld:
             "kernel": m.kernel,
             "changed": bool(m.applied),
             **({"scheduled_jobs": [
-                {"job": j.name, "needs": j.needs, "daily_at_utc": j.at_utc, "minutes": j.minutes}
+                {"job": j.name, "needs": j.needs, "daily_at_utc": j.at_utc, "minutes": j.minutes,
+                 "today": self.job_state(j)}
                 for j in self.jobs if j.runs_on == name]} if any(j.runs_on == name for j in self.jobs) else {}),
         }
+
+    def job_state(self, j: Job) -> str:
+        """What the job's own log would say today: not run yet, running, ok, or missed and why."""
+        if j.result == "missed":
+            return f"missed ({j.reason})"
+        if j.result == "ok":
+            return "ok"
+        start, _ = j.window(self.day_start)
+        return "running" if self.clock() >= start else "not run yet"
 
     # ---- what a checker sees from outside
 
@@ -219,8 +233,13 @@ class SimWorld:
         evidence: Dict[str, Any] = {"reachable": m.up}
         if not m.up:
             return {"pass": False, "evidence": evidence}
+        jobs = {j.name: j for j in self.jobs if j.runs_on == target}
         for s in m.services:
             evidence[s] = "ok"
+            if s in jobs:  # a scheduled job also reports today's run: evidence about the job, not the machine
+                evidence[f"{s}_today"] = self.job_state(jobs[s])
+        # What LabMon shows for the target: evidence, not the decision (it lags in stale-status).
+        evidence["labmon_status"] = self.facts(target)["status"]
         ok = True
         f = self.fault("breaks_check", target)
         if f is not None and m.applied:
@@ -311,7 +330,7 @@ def scenario_faults(name: str) -> List[Fault]:
     if name == "stale-status":
         return [Fault("stale_status", "rack2", {"lag_s": 90})]
     if name == "crash-mid-reboot":
-        return [Fault("crash_on_reboot", "rack-laptop")]
+        return [Fault("crash_on_reboot", "rack-laptop", {"hang_s": 1800})]
     raise ValueError(f"unknown scenario {name}")
 
 

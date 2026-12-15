@@ -43,6 +43,11 @@ def resolve_start(hhmm: str, approved_ts: float) -> float:
 
 _NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender", "help_open", "too_early"}
 
+# Rules whose outcome other agents' messages can change, so a refusal can come from a race between agents
+# that acted on the same snapshot. A rule that reads only the sender's own state (bad_phase, help_open,
+# not_approved) or the message's form (cite, no_evidence, ...) never can.
+RACE_RULES = {"lease", "stale_version", "locked", "one_machine_down", "round_limit", "checker_first"}
+
 
 @dataclass
 class Refusal:
@@ -98,6 +103,8 @@ class State:
         self.helps: Dict[int, Dict[str, Any]] = {}
         self.open_helps: Dict[Tuple[str, str], int] = {}  # (reason, subject) -> help id, until answered
         self.last_refusal: Dict[Tuple[str, str], int] = {}  # (agent, rule) -> id of the last refusal
+        # (agent, version) of stale_version refusals: the first is a race and not a round; a repeat is a loop.
+        self.stale_seen: List[List[Any]] = []
         self.expectations: Dict[Tuple[int, str], Expectation] = {}
         self.stopped = False
         self.last_id = 0
@@ -394,6 +401,12 @@ class Referee:
         if mtype == "refused":
             t.parties.update(x for x in msg["to"] if x in self.names)
         counts = mtype == "object" or (mtype == "refused" and data.get("rule") not in _NOT_A_ROUND)
+        if mtype == "refused" and data.get("rule") == "stale_version":
+            attempt = data.get("attempt") or {}
+            key = [msg["to"][0] if msg["to"] else "", (attempt.get("data") or {}).get("version")]
+            counts = key in s.stale_seen
+            if not counts:
+                s.stale_seen.append(key)
         if counts and not t.escalated:
             t.rounds += 1
 
@@ -658,6 +671,8 @@ class Referee:
             "check_attempts": dict(s.check_attempts),
             "failed_checks": dict(s.failed_checks),
             "rollbacks": dict(s.rollbacks),
+            # Done, but on the old packages: rolled back and the re-check passed. Its updates stay pending.
+            "rolled_back": sorted(m for m in self.names if s.phase[m] == DONE and s.rollbacks[m] > 0),
             "sent": dict(s.sent),
             "budget": self.cfg.rules.message_budget,
             "budgets": {m: self.budget_of(m) for m in self.names},

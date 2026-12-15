@@ -11,11 +11,11 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .config import Config
 from .protocol import AGENT_TYPES, InvalidMessage, normalize
-from .rules import START_GRACE_S, may_act_summary
+from .rules import RACE_RULES, START_GRACE_S, may_act_summary
 
 ACTIONS = ("post", "facts", "list_updates", "apply_updates", "reboot", "rollback", "check", "wait")
 MAX_RETRIES = 2
@@ -88,11 +88,7 @@ def parse_action(text: str) -> Dict[str, Any]:
         raise ActionError(f"the JSON does not parse: {e}") from None
     if not isinstance(obj, dict):
         raise ActionError("the answer must be a JSON object")
-    msg_fields = {"type", "to", "re", "body", "data"}
-    if obj.get("action") == "post" and not obj.get("args") and msg_fields & set(obj):
-        # The one repair: a post whose message fields were written beside "action" instead of in "args".
-        obj = dict(obj)
-        obj["args"] = {k: obj.pop(k) for k in list(obj) if k in msg_fields}
+    obj, repair = _repair(obj)
     extra = sorted(set(obj) - {"action", "args", "why", "reasoning"})
     if extra:
         raise ActionError(
@@ -100,7 +96,10 @@ def parse_action(text: str) -> Dict[str, Any]:
             + '; the answer has only "action", "args", "why" and "reasoning", and a message goes inside "args"'
         )
     if obj.get("action") not in ACTIONS:
-        raise ActionError("action must be one of: " + ", ".join(ACTIONS))
+        hint = ""
+        if obj.get("action") in AGENT_TYPES:
+            hint = f'; {obj["action"]} is a message type: send it with {{"action": "post", "args": {{"type": "{obj["action"]}", ...}}}}'
+        raise ActionError("action must be one of: " + ", ".join(ACTIONS) + hint)
     args = obj.get("args", {})
     if args is None:
         args = {}
@@ -112,7 +111,50 @@ def parse_action(text: str) -> Dict[str, Any]:
     reasoning = obj.get("reasoning") or ""
     if not isinstance(reasoning, str):
         reasoning = json.dumps(reasoning)
-    return {"action": obj["action"], "args": args, "why": why.strip()[:1000], "reasoning": reasoning[:16000]}
+    out = {"action": obj["action"], "args": args, "why": why.strip()[:1000], "reasoning": reasoning[:16000]}
+    if repair:
+        out["repaired"] = repair
+    return out
+
+
+_MSG_FIELDS = {"type", "to", "re", "body", "data"}
+
+
+def _repair(obj: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+    """Repair the post shapes that have exactly one reading. Returns the answer and what was repaired ("" if nothing).
+
+    - "fields beside action": {"action": "post", "type": ..., "body": ...} -> the fields go into args.
+    - "args.message": {"action": "post", "args": {"message": {...}}} -> the inner object is args.
+    - "type as action": {"action": "agree", "args": {...message...}} -> a post of that type.
+    """
+    obj = dict(obj)
+    args = obj.get("args")
+    if args is not None and not isinstance(args, dict):
+        return obj, ""  # args that is text or a list has no single reading; parse_action says why
+    if obj.get("action") == "post" and not args and _MSG_FIELDS & set(obj):
+        obj["args"] = {k: obj.pop(k) for k in list(obj) if k in _MSG_FIELDS}
+        return obj, "fields beside action"
+    if (obj.get("action") == "post" and isinstance(args, dict) and set(args) == {"message"}
+            and isinstance(args["message"], dict) and "type" in args["message"]):
+        obj["args"] = dict(args["message"])
+        return obj, "args.message"
+    act = obj.get("action")
+    if isinstance(act, str) and act in AGENT_TYPES and act not in ACTIONS:
+        inner = args if isinstance(args, dict) else {}
+        if set(inner) == {"message"} and isinstance(inner["message"], dict):
+            inner = inner["message"]
+        beside = {k: obj[k] for k in _MSG_FIELDS if k in obj}
+        merged = {**inner, **beside, "type": act}
+        # An empty message ({"action": "survey", "args": {}}) may mean "do the step", not "post this".
+        said = merged.get("body") or merged.get("data")
+        if said and inner.get("type", act) == act and beside.get("type", act) == act and not (set(inner) & set(beside)):
+            if act == "help":
+                merged.setdefault("to", ["person"])  # help goes to the person
+            for k in beside:
+                obj.pop(k)
+            obj["action"], obj["args"] = "post", merged
+            return obj, "type as action"
+    return obj, ""
 
 
 class Agent:
@@ -141,6 +183,7 @@ class Agent:
         self.skipped = 0
         self.model_calls = 0
         self.stale_refusals: Dict[str, int] = {}
+        self.repairs: Dict[str, int] = {}  # answers accepted after a repair, by kind (see _repair)
         self._held: List[Dict[str, Any]] = []  # messages read while sleeping, not yet shown to the model
         self._wait_key: Optional[str] = None
         self._wait_until = 0.0
@@ -203,6 +246,7 @@ class Agent:
             "your_phase": ctx["my_phase"],
             "your_slot": ctx["my_slot"],
             "your_slot_is_open": self._slot_open(ctx),
+            "you_rolled_back": self.machine in st.get("rolled_back", []),
             "you_agreed_current_version": ctx["agreed_current"],
             "you_posted_survey": ctx["surveyed"],
             "checks_waiting_for_you": ctx["pending_checks"],
@@ -224,7 +268,7 @@ class Agent:
         records = [{k: v for k, v in rec.items() if k in ("action", "args", "ok", "result")} for rec in ctx["records"]]
         return json.dumps([self.view(ctx), [_short(m) for m in ctx["recent"]], records], sort_keys=True, default=str)
 
-    def prompt(self, ctx: Dict[str, Any], error: Optional[str]) -> List[Dict[str, str]]:
+    def prompt(self, ctx: Dict[str, Any], error: Optional[str], rejected: str = "") -> List[Dict[str, str]]:
         r = self.cfg.rules
         others = [m for m in self.cfg.names if m != self.machine]
         system = f"""You are the relay agent for the machine "{self.machine}" on a homelab patch day.
@@ -240,7 +284,9 @@ Goal: every machine gets its updates, one slot at a time, and every check passes
 4. After the person approves, when your_slot_is_open: going_down, apply_updates, reboot if required, then back.
 5. When the channel sends you a check_request, check that machine from outside and post check_result
    with data.machine, data.pass and data.evidence (the check's results).
-6. If your check fails, post rollback, run rollback, reboot if required, then back.
+6. If your check fails, post rollback, run rollback, reboot if required, then back. When the re-check
+   passes, your machine is done for today on its old packages: the person decides about those updates
+   later. Do not apply them again.
 
 The channel enforces: one machine per slot; your slot opens only after the earlier slots pass their
 checks, and not before its agreed start time (if you gave one); dependent machines are never down together; objections must cite a rule or evidence; a thread
@@ -264,6 +310,8 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
         )
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if error:
+            if rejected:
+                msgs.append({"role": "assistant", "content": rejected[:1500]})
             msgs.append({"role": "user", "content": f"Your last answer was not accepted: {error}. Answer again with one valid JSON object."})
         return msgs
 
@@ -279,6 +327,12 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
             raw.setdefault("to", ["all"])
             raw["why"] = act["why"]
             raw["reasoning"] = act["reasoning"]
+            if "type" not in raw:
+                raise ActionError(
+                    "the message has no type: for post, args is the message itself, "
+                    '{"type", "to", "re", "body", "data"}, with no wrapper object around it'
+                    + (f" (found only: {', '.join(sorted(k for k in raw if k not in ('to', 'why', 'reasoning')))[:80]})"
+                       if any(k not in ("to", "why", "reasoning") for k in raw) else ""))
             if raw.get("type") not in AGENT_TYPES:
                 raise ActionError(f"message type {str(raw.get('type'))[:40]!r} does not exist; you may post only: {', '.join(AGENT_TYPES)}")
             try:
@@ -316,19 +370,23 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
     def decide(self, prep: Prepared) -> Decision:
         """Ask the model for one action and check it. Reads nothing new and changes nothing outside the agent."""
         error: Optional[str] = None
+        rejected = ""
         invalid: List[Dict[str, str]] = []
         tries = 0
         while True:
             tries += 1
             self.model_calls += 1
-            text = self.model(self.prompt(prep.ctx, error), prep.ctx)
+            text = self.model(self.prompt(prep.ctx, error, rejected), prep.ctx)
             try:
                 act = parse_action(text)
                 post = self.validate(act, prep.state)
+                if act.get("repaired"):  # counted only once the repaired answer is accepted
+                    self.repairs[act["repaired"]] = self.repairs.get(act["repaired"], 0) + 1
                 return Decision(act, post, tries, None, prep, invalid)
             except ActionError as e:
                 self.invalid += 1
                 error = str(e)
+                rejected = text or ""
                 invalid.append({"error": error[:500], "answer": (text or "")[:1500]})
                 if tries > MAX_RETRIES:
                     return Decision(None, None, tries, error, prep, invalid)
@@ -359,8 +417,9 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
                 self._wait_until = start - START_GRACE_S  # the agreed start wakes the agent on time
         rec = self.act(d.act, d.post, d.tries, wait)
         if rec.get("accepted") is False and rec.get("message_id") and d.prepared is not None:
-            # Refused, and the channel had moved on since the snapshot this answer was based on.
-            if rec["message_id"] - 1 > (d.prepared.state.get("last_id") or 0):
+            # Refused by a rule that reads the channel's state, and the channel had moved on since the
+            # snapshot this answer was based on: a race, not a mistake (a cite refusal is never stale).
+            if rec.get("refused") in RACE_RULES and rec["message_id"] - 1 > (d.prepared.state.get("last_id") or 0):
                 rec["stale"] = True
                 rule = rec.get("refused") or "?"
                 self.stale_refusals[rule] = self.stale_refusals.get(rule, 0) + 1

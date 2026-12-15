@@ -68,6 +68,12 @@ checked_by = "rack1"
 HUB_MACHINE = "ms1"  # when it is down, the channel and the model are down for everyone
 
 
+def _hub_up(world: SimWorld) -> bool:
+    """The channel and the model run on ms1: they stop while it reboots and while it installs updates
+    (a macOS update installs during its restart, so the whole slot is an outage)."""
+    return world.machines[HUB_MACHINE].up and not world.busy(HUB_MACHINE)
+
+
 class SimClock:
     def __init__(self, t: float = SIM_START) -> None:
         self.t = t
@@ -114,19 +120,38 @@ def _public(m: Dict[str, Any]) -> Dict[str, Any]:
     return {k: m[k] for k in ("id", "run", "at", "from", "to", "type", "re", "body", "data", "why", "expects")}
 
 
-def default_answer(help_msg: Dict[str, Any]) -> str:
-    """What a busy person would say: settle a clash by the rules, or point at the answer format."""
-    if "invalid answers" in (help_msg.get("body") or ""):
+def default_answer(help_msg: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> str:
+    """What a busy person would say: point at the answer format, or decline to rule.
+
+    The answers rule on nothing: they do not pick a winner, move slots or allow new actions, so agents
+    cannot take them as instructions (the person on the real day may say more). They say only what is true:
+    what the channel itself does when the answer arrives (more budget, a reset check count).
+    """
+    body = help_msg.get("body") or ""
+    reason = (help_msg.get("data") or {}).get("reason") if help_msg.get("from") == "channel" else None
+    approved = bool(state and state.get("approved"))
+    if reason == "budget":
+        return "You have more messages now. Use them only for what the rules need."
+    if reason == "failed_checks":
+        return "Follow the rules: roll back, or fix it and ask for the check again. I will not decide it for you."
+    if "invalid answers" in body:
         return ('Answer with exactly one JSON object: {"action": ..., "args": {...}, "why": ..., "reasoning": ...}. '
-                'A message goes inside args: {"action": "post", "args": {"type": "agree", "to": ["all"], '
-                '"body": "...", "data": {"version": 3}}}. Use only the message types listed in your instructions.')
-    return "Settle it by the rules: the earlier claim keeps the slot; take the next free one."
+                'For post, args is the message itself, with no wrapper: {"action": "post", "args": {"type": "agree", '
+                '"to": ["all"], "re": null, "body": "...", "data": {"version": 3}}}. Use only the message types listed '
+                'in your instructions.')
+    if reason == "rounds":
+        if approved:
+            return "Keep the approved schedule as it is. Do what the rules allow; I will not change it today."
+        return "I will not pick a winner. Settle it by the rules, or one of you takes another free slot."
+    if approved:
+        return "Noted. The approved schedule and the rules stay as they are; I will not change them today."
+    return "Noted. Settle the schedule between you by the rules; I approve it when you all agree."
 
 
 class AutoPerson:
     """Approves each approval request and answers each Help, counting every intervention."""
 
-    def __init__(self, channel: Channel, answers: Optional[Callable[[Dict[str, Any]], str]] = None) -> None:
+    def __init__(self, channel: Channel, answers: Optional[Callable[[Dict[str, Any], Dict[str, Any]], str]] = None) -> None:
         self.channel = channel
         self.last_id = 0
         self.interventions: List[Dict[str, Any]] = []
@@ -142,7 +167,8 @@ class AutoPerson:
                 self.interventions.append({"kind": "approve", "id": m["id"], "accepted": out["accepted"]})
                 acted = True
             elif m["type"] == "help" and PERSON in m["to"]:
-                out = self.channel.post({"type": "answer", "to": ["all"], "re": m["id"], "body": self.answers(m)}, PERSON)
+                out = self.channel.post({"type": "answer", "to": ["all"], "re": m["id"],
+                                         "body": self.answers(m, self.channel.state())}, PERSON)
                 self.interventions.append({"kind": "answer", "id": m["id"], "accepted": out["accepted"]})
                 acted = True
         return acted
@@ -168,6 +194,8 @@ class SimResult:
     restarts: List[str]
     order: List[str]
     concurrency: int = 1
+    rolled_back: List[str] = field(default_factory=list)  # done on the old packages: rolled back, re-check passed
+    repairs: Dict[str, int] = field(default_factory=dict)  # answers accepted after a repair, by kind
     model_turns: int = 0  # decisions carried out (a turn may take several model calls)
     model_calls: int = 0  # every call, including retries and answers lost when the hub went down
     model_errors: int = 0  # calls that failed (HTTP or network); the agent was asked again next round
@@ -236,7 +264,7 @@ def run_sim(
             world.tick()
             channel.tick()
             progressed = False
-            hub_up = world.machines[HUB_MACHINE].up
+            hub_up = _hub_up(world)
             live: List[str] = []
             for m in cfg.names:
                 machine = world.machines[m]
@@ -264,6 +292,8 @@ def run_sim(
 
             if pool is None:
                 for m in live:
+                    if not _hub_up(world) or not world.machines[m].up or world.busy(m):
+                        continue  # an earlier turn this step took the hub or this machine down
                     a = agents[m]
                     before = channel.last_id
                     prep = a.prepare()
@@ -307,7 +337,7 @@ def run_sim(
                     streak[m] = 0
                     # An earlier answer this round may have rebooted the hub's machine or this one, or a limit
                     # may have been reached: the answer is never carried out.
-                    if (not world.machines[HUB_MACHINE].up or not world.machines[m].up or world.busy(m)
+                    if (not _hub_up(world) or not world.machines[m].up or world.busy(m)
                             or (max_turns and _turns(agents, retired) >= max_turns)
                             or (max_wall_s and time.monotonic() - wall0 >= max_wall_s)):
                         lost += 1
@@ -315,7 +345,7 @@ def run_sim(
                         continue
                     before = channel.last_id
                     carry_out(m, agents[m].finish(decision), before)
-            if world.machines[HUB_MACHINE].up and person.act():
+            if _hub_up(world) and person.act():
                 progressed = True
             st = channel.referee.state
             if on_round:
@@ -351,6 +381,7 @@ def run_sim(
     res.model_turns = res.agent_turns
     res.skipped_turns = sum(a.skipped for a in everyone)
     res.stale_refusals = _sum_counts(everyone)
+    res.repairs = _sum_counts(everyone, "repairs")
     res.model_calls = sum(a.model_calls for a in everyone)
     res.model_errors = len(errors)
     res.lost_decisions = lost
@@ -364,10 +395,10 @@ def run_sim(
 MODEL_ERRORS = (ModelError, OSError)
 
 
-def _sum_counts(agents: List[Agent]) -> Dict[str, int]:
+def _sum_counts(agents: List[Agent], attr: str = "stale_refusals") -> Dict[str, int]:
     total: Counter = Counter()
     for a in agents:
-        total.update(a.stale_refusals)
+        total.update(getattr(a, attr))
     return dict(sorted(total.items()))
 
 
@@ -408,6 +439,7 @@ def summarize(scenario: str, run: str, channel: Channel, store: Store, steps: in
         invalid_answers=invalid,
         restarts=restarts,
         order=order,
+        rolled_back=sorted(m for m, p in st.phase.items() if p == "done" and st.rollbacks.get(m, 0) > 0),
         jobs={j.name: (j.result or "pending") + (f" ({j.reason})" if j.reason else "") for j in world.jobs},
         events=world.events,
     )
