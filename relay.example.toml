@@ -1,0 +1,61 @@
+# relay configuration. Copy to relay.toml and adjust.
+# Tokens live in their own file (relay tokens creates it), never in this file.
+
+[hub]
+listen = "100.120.134.59:8190"   # ms1's tailnet address only
+db = "~/.local/state/relay/relay.sqlite3"
+tokens = "~/.config/relay/tokens.json"
+
+[console]
+reasoning = "summary"            # hidden | summary | full
+
+[model]
+endpoint = "http://127.0.0.1:8000/v1"   # oMLX on ms1
+name = "Qwen4-35B-A3B-oQ3e-mtp"
+concurrency = 2
+timeout_s = 300
+
+[labmon]
+command = ["ssh", "rack1", "~/.local/bin/labmon"]
+project = "30a375fab63c4bacadce56c377aa96cb"
+note = true
+cache_s = 30
+
+[rules]
+max_rounds = 3
+message_budget = 80
+one_machine_down = true
+checker_must_pass = true
+check_within_s = 900
+back_within_s = 2700
+approve_within_s = 3600
+
+# Every agent uses the model and the hub on ms1, so every machine depends on ms1.
+# rack1 pulls vps1's backup, so the two depend on each other.
+
+[[machine]]
+name = "rack1"
+production = true
+checked_by = "vps1"
+depends_on = ["vps1", "ms1"]
+
+[[machine]]
+name = "vps1"
+production = true
+checked_by = "rack1"
+depends_on = ["ms1"]
+
+[[machine]]
+name = "rack2"
+checked_by = "rack-laptop"
+depends_on = ["ms1"]
+
+[[machine]]
+name = "rack-laptop"
+checked_by = "rack2"
+depends_on = ["ms1"]
+
+[[machine]]
+name = "ms1"
+checked_by = "rack1"
+depends_on = []
