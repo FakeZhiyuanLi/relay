@@ -8,8 +8,8 @@ once (in [Tabby on Dopame OS](https://github.com/FakeZhiyuanLi/tabby-acde)) and 
 relay is an experiment. Its main output is the record of how the agents interact, so every message,
 model call and decision is stored, and every run ends with a report page.
 
-**Status:** milestones 2 (hub, channel and rules) and 3 (agents on simulated machines with a scripted
-model) are done. See [docs/PLAN.md](docs/PLAN.md) for the patch-day plan and [docs/DESIGN.md](docs/DESIGN.md)
+**Status:** milestones 2 (hub, channel and rules), 3 (agents on simulated machines with a scripted
+model) and 5 (live console and report page) are done; milestone 1 (the model on ms1) is being set up. See [docs/PLAN.md](docs/PLAN.md) for the patch-day plan and [docs/DESIGN.md](docs/DESIGN.md)
 for the protocol and the rules.
 
 ## Parts
@@ -41,6 +41,8 @@ command and adds one note per run.
 python3 -m unittest discover -s tests -v          # 120+ tests, no model needed
 python3 -m relay sim --scenario rsync-break        # a simulated patch day, scripted model
 python3 -m relay --config relay.toml sim --scenario clean --model llm   # the same with the model
+python3 -m relay sim --scenario stubborn --report reports/   # also write the run's report page
+python3 -m relay --config relay.toml serve      # the hub; the console is at /console#token=<console token>
 ```
 
 Scenarios: `clean`, `backup-window`, `rsync-break`, `slot-clash`, `stale-status`, `crash-mid-reboot`,

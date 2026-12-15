@@ -146,6 +146,22 @@ def cmd_post(args: argparse.Namespace) -> int:
     return 0 if out["accepted"] else 1
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    from .report import render
+
+    cfg = load(args.config)
+    store = Store(args.db or cfg.hub.db)
+    run = args.run or store.latest_run()
+    if not run:
+        print("no runs in the database", file=sys.stderr)
+        return 1
+    page = render(cfg, store, run, reasoning=cfg.console.reasoning, model_name=cfg.model.name)
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write(page)
+    print(f"wrote {args.out} for run {run}")
+    return 0
+
+
 def cmd_sim(args: argparse.Namespace) -> int:
     from .llm import DirectModel
     from .scripted import ScriptedModel
@@ -163,6 +179,17 @@ def cmd_sim(args: argparse.Namespace) -> int:
             name = args.model_name or (cfg.model.name if cfg else "")
             factory = lambda m, run=run: DirectModel(endpoint, name, m, store=store, run=run)  # noqa: E731
         res = run_sim(args.scenario, factory, store=store, run=run, max_steps=args.max_steps)
+        if args.report:
+            from .report import render
+            from .simrun import DEFAULT_CONFIG
+            from .config import loads as _loads
+
+            os.makedirs(args.report, exist_ok=True)
+            path = os.path.join(args.report, f"{run}.html")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(render(_loads(DEFAULT_CONFIG), store, run, reasoning="full",
+                               model_name=args.model if args.model == "scripted" else (args.model_name or ""),
+                               title=f"Simulated patch day: {args.scenario}", note="Simulation · scripted machines"))
         out = res.to_dict()
         out.pop("events")
         results.append(out)
@@ -224,7 +251,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--db", help="keep the runs in this SQLite file (default: in memory)")
     s.add_argument("--tag", help="added to each run's name")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--report", metavar="DIR", help="write each run's report page into DIR")
     s.set_defaults(func=cmd_sim)
+
+    s = sub.add_parser("report", help="write a run's report page")
+    s.add_argument("--run", help="run name (default: the latest)")
+    s.add_argument("--db", help="SQLite file (default: [hub] db)")
+    s.add_argument("--out", default="report.html")
+    s.set_defaults(func=cmd_report)
 
     args = p.parse_args(argv)
     try:

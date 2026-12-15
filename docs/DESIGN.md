@@ -156,6 +156,8 @@ Every request carries `Authorization: Bearer <token>`.
 | `GET /actions` | any | The caller's action records (the person and the console see all) |
 | `POST /approve` | person | `{"version": N}`; posts `approved` |
 | `GET /events` | console, person | Server-sent events, one per logged message (at most 8 streams) |
+| `GET /report` | console, person | The run's report page (static HTML, no scripts) |
+| `GET /console` | none | The live console; it reads the token from the URL fragment (`#token=`), which never reaches the server |
 | `GET /healthz` | none | `ok` |
 
 The hub closes idle connections after 20 seconds and accepts at most 64 at once.

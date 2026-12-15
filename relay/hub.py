@@ -454,6 +454,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if url.path in ("/", "/console", "/console.js"):
+            self._console(url.path)
+            return
         who = self._who()
         if who is None:
             return
@@ -479,6 +482,20 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, self.hub.facts(machine))
         elif url.path == "/actions":
             self._send(200, {"actions": self.hub.channel.actions(who)})
+        elif url.path == "/report":
+            if who not in (PERSON, "console"):
+                self._send(403, {"error": "the report is for the person and the console"})
+                return
+            from .report import render
+
+            page = render(self.hub.cfg, self.hub.channel.store, self.hub.channel.run,
+                          reasoning=self.hub.cfg.console.reasoning, model_name=self.hub.cfg.model.name).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page)
         elif url.path == "/events":
             if who not in (PERSON, "console"):
                 self._send(403, {"error": "the event stream is for the person and the console"})
@@ -553,6 +570,28 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(status, out)
         else:
             self._send(404, {"error": "not found"})
+
+    def _console(self, path: str) -> None:
+        """The console page and its script; no token needed (the data calls need one)."""
+        from .console import CONSOLE_CSP, CONSOLE_HTML, CONSOLE_JS
+
+        if path == "/":
+            self.send_response(302)
+            self.send_header("Location", "/console")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = (CONSOLE_JS if path == "/console.js" else CONSOLE_HTML).encode("utf-8")
+        ctype = "text/javascript; charset=utf-8" if path == "/console.js" else "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", CONSOLE_CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _events(self, who: str) -> None:
         """Server-sent events: one `message` event per logged message the caller may see."""
