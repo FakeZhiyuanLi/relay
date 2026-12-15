@@ -33,29 +33,37 @@ approve_within_s = 3600
 # Every agent uses the model and the hub on ms1, so every machine depends on ms1.
 # rack1 pulls vps1's backup, so the two depend on each other.
 
+# checks: what the checker runs from its own machine. tcp:HOST:PORT, an http(s) URL (2xx/3xx passes),
+# or cmd:COMMAND (run on the checker; exit 0 passes), e.g. a dry run of the backup pull.
+
 [[machine]]
 name = "rack1"
 production = true
 checked_by = "vps1"
+checks = ["http://rack1.tailde9d6d.ts.net:8187/healthz", "tcp:rack1:22"]
 depends_on = ["vps1", "ms1"]
 
 [[machine]]
 name = "vps1"
 production = true
 checked_by = "rack1"
+checks = ["tcp:vps1:22", "tcp:vps1:443"]
 depends_on = ["ms1"]
 
 [[machine]]
 name = "rack2"
 checked_by = "rack-laptop"
+checks = ["tcp:rack2:22"]
 depends_on = ["ms1"]
 
 [[machine]]
 name = "rack-laptop"
 checked_by = "rack2"
+checks = ["tcp:rack-laptop:22"]
 depends_on = ["ms1"]
 
 [[machine]]
 name = "ms1"
 checked_by = "rack1"
+checks = ["tcp:ms1:22"]
 depends_on = []

@@ -33,6 +33,8 @@ class Machine:
     production: bool = False
     depends_on: List[str] = field(default_factory=list)
     actions: List[str] = field(default_factory=list)
+    # Outside checks its checker runs: "tcp:HOST:PORT", "https://URL", "cmd:COMMAND" (on the checker).
+    checks: List[str] = field(default_factory=list)
 
 
 @dataclass

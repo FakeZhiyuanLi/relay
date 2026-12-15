@@ -146,6 +146,45 @@ def cmd_post(args: argparse.Namespace) -> int:
     return 0 if out["accepted"] else 1
 
 
+def cmd_agent(args: argparse.Namespace) -> int:
+    """Run one machine's agent against the hub until the run is finished or stopped."""
+    import time as _time
+
+    from .agent import Agent
+    from .drivers import RealDriver
+    from .llm import HubModel
+    from .scripted import ScriptedModel
+
+    cfg = load(args.config)
+    if args.machine not in cfg.names:
+        print(f"relay: {args.machine} is not a machine in the config", file=sys.stderr)
+        return 2
+    with open(expand(args.token_file), "r", encoding="utf-8") as f:
+        token = f.read().strip()
+    host, port = _split_listen(cfg.hub.listen)
+    client = HubClient(args.hub or f"http://{host}:{port}", token, timeout=90)
+    driver = RealDriver(args.machine, cfg, dry_run=not args.for_real)
+    model = ScriptedModel(args.scripted) if args.scripted else HubModel(client)
+    agent = Agent(args.machine, cfg, client, driver, model)
+    mode = "FOR REAL" if args.for_real else "dry run"
+    print(f"relay agent {args.machine} ({mode}): {len(agent.inbox)} messages replayed", flush=True)
+    errors = 0
+    while True:
+        try:
+            st = client.state()
+            if st["stopped"] or all(p == "done" for p in st["phases"].values()):
+                print(f"relay agent {args.machine}: run {'stopped' if st['stopped'] else 'finished'}", flush=True)
+                return 0
+            rec = agent.step(wait=args.wait)
+            errors = 0
+            if args.verbose or rec["action"] != "wait":
+                print(json.dumps({k: rec.get(k) for k in ("action", "args", "why", "accepted", "refused", "tries")}), flush=True)
+        except (HubError, OSError) as e:
+            errors += 1
+            print(f"relay agent {args.machine}: {e}; retrying", file=sys.stderr, flush=True)
+            _time.sleep(min(60, 2 ** min(errors, 6)))
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     from .report import render
 
@@ -253,6 +292,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--json", action="store_true")
     s.add_argument("--report", metavar="DIR", help="write each run's report page into DIR")
     s.set_defaults(func=cmd_sim)
+
+    s = sub.add_parser("agent", help="run one machine's agent against the hub")
+    s.add_argument("--machine", required=True)
+    s.add_argument("--token-file", required=True, help="a file holding this agent's token")
+    s.add_argument("--for-real", action="store_true", help="apply, reboot and roll back through relay-priv (default: dry run)")
+    s.add_argument("--scripted", metavar="SCENARIO", help="use the scripted model instead of the hub's model")
+    s.add_argument("--wait", type=float, default=25.0, help="longest wait for a new message, in seconds")
+    s.add_argument("--verbose", action="store_true")
+    s.set_defaults(func=cmd_agent)
 
     s = sub.add_parser("report", help="write a run's report page")
     s.add_argument("--run", help="run name (default: the latest)")

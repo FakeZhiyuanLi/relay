@@ -58,5 +58,11 @@ class HubClient:
     def model(self, payload: Dict[str, Any], timeout: float = 600.0) -> Dict[str, Any]:
         return self._request("POST", "/model", payload, timeout=timeout)
 
+    def log_action(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        return self._request("POST", "/actions", record)
+
+    def actions(self) -> Dict[str, Any]:
+        return self._request("GET", "/actions")
+
     def approve(self, version: int, body: str = "") -> Dict[str, Any]:
         return self._request("POST", "/approve", {"version": version, "body": body})
