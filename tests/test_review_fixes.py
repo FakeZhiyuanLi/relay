@@ -523,3 +523,22 @@ class TokenFiles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HubDecidesHowTheModelRuns(HubCase):
+    def test_thinking_json_mode_and_budget_come_from_the_config(self):
+        seen = []
+
+        def capture(url, body, headers, timeout):
+            seen.append(json.loads(body))
+            return self.model(url, body, headers, timeout)
+
+        self.hub.models.transport = capture
+        self.cfg.model.thinking = False
+        self.agents["rack2"].model({"messages": [{"role": "user", "content": "x"}]})
+        b = seen[-1]
+        self.assertEqual(b["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(b["response_format"], {"type": "json_object"})
+        self.assertEqual(b["max_tokens"], 2048)
+        self.assertEqual(b["model"], "test-model")
+        self.assertFalse(b["stream"])

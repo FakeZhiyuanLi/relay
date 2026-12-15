@@ -9,7 +9,9 @@ relay is an experiment. Its main output is the record of how the agents interact
 model call and decision is stored, and every run ends with a report page.
 
 **Status:** milestones 2 (hub, channel and rules), 3 (agents on simulated machines with a scripted
-model) and 5 (live console and report page) are done; milestone 1 (the model on ms1) is being set up. See [docs/PLAN.md](docs/PLAN.md) for the patch-day plan and [docs/DESIGN.md](docs/DESIGN.md)
+model) and 5 (live console and report page) are done, and milestone 1 is measured: Qwen4-35B-A3B in 16.7 GB
+on ms1, about 100 tok/s alone and 34 tok/s each with five agents, 95% valid actions in JSON mode
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md)). See [docs/PLAN.md](docs/PLAN.md) for the patch-day plan and [docs/DESIGN.md](docs/DESIGN.md)
 for the protocol and the rules.
 
 ## Parts

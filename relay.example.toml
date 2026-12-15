@@ -14,6 +14,9 @@ endpoint = "http://127.0.0.1:8000/v1"   # oMLX on ms1
 name = "Qwen4-35B-A3B-oQ3e-mtp"
 concurrency = 2
 timeout_s = 300
+thinking = true      # right decisions need it (see docs/BENCHMARKS.md); about 4x slower
+json_mode = true     # 95% valid actions instead of 60%
+max_tokens = 2048    # thinking uses 700-1300 tokens per action
 
 [labmon]
 command = ["ssh", "rack1", "~/.local/bin/labmon"]

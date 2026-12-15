@@ -135,13 +135,17 @@ class ModelQueue:
         extra = sorted(set(payload) - allowed)
         if extra:
             return 400, {"error": "unsupported fields: " + ", ".join(repr(x)[:40] for x in extra[:5])}
-        mt = payload.get("max_tokens", 1024)
+        mt = payload.get("max_tokens", self.cfg.max_tokens)
         if not isinstance(mt, int) or isinstance(mt, bool) or not (1 <= mt <= 8192):
             return 400, {"error": "max_tokens must be an integer from 1 to 8192"}
         body = dict(payload)
         body["model"] = self.cfg.name
         body["stream"] = False
         body["max_tokens"] = mt
+        # The hub, not the agent, decides how the model runs.
+        body["chat_template_kwargs"] = {"enable_thinking": bool(self.cfg.thinking)}
+        if self.cfg.json_mode:
+            body["response_format"] = {"type": "json_object"}
         headers = {"Content-Type": "application/json"}
         key = os.environ.get(self.cfg.api_key_env, "")
         if key:

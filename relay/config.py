@@ -56,6 +56,11 @@ class ModelCfg:
     concurrency: int = 2
     timeout_s: int = 300
     api_key_env: str = "RELAY_MODEL_KEY"
+    # Benchmark 2026-12-15: thinking makes slot decisions right (4/5 vs 0/5 in the open-slot case) at
+    # about 4x the time; JSON mode lifts valid answers from 60% to 95%. Thinking needs room in max_tokens.
+    thinking: bool = True
+    json_mode: bool = True
+    max_tokens: int = 2048
 
 
 @dataclass

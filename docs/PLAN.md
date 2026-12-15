@@ -124,8 +124,9 @@ fit ms1's 36 GB next to five agents. relay uses the 3-bit mixed-precision oQ bui
 [Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp) (30.9 GB on disk)
 with oMLX's SSD n-gram offload, which keeps about 18 GB in memory. The task suggested Qwen3.6-35B-A3B;
 Qwen4 is its successor with the same active size (3B). If a 256 GB machine becomes available, the same
-runs repeat with a 6- or 8-bit build to show what quantization costs. Tokens per second are measured for
-one agent alone and for all five at once.
+runs repeat with a 6- or 8-bit build to show what quantization costs. Measured on 2026-12-15 (see
+[BENCHMARKS.md](BENCHMARKS.md)): 103 tok/s for one agent alone and 34 tok/s each with five at once, at
+about 6k tokens of context; 95% of answers are valid actions with thinking and JSON mode on.
 
 **Recorded:** total time, human interventions, messages sent by type, conflicts raised and how each ended,
 failures and rollbacks, tokens per second, and time spent waiting for the model.

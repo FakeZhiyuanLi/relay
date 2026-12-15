@@ -216,7 +216,11 @@ def cmd_sim(args: argparse.Namespace) -> int:
             cfg = load(args.config) if os.path.exists(expand(args.config)) else None
             endpoint = args.endpoint or (cfg.model.endpoint if cfg else "http://127.0.0.1:8000/v1")
             name = args.model_name or (cfg.model.name if cfg else "")
-            factory = lambda m, run=run: DirectModel(endpoint, name, m, store=store, run=run)  # noqa: E731
+            mc = cfg.model if cfg else None
+            factory = lambda m, run=run: DirectModel(  # noqa: E731
+                endpoint, name, m, store=store, run=run,
+                max_tokens=mc.max_tokens if mc else 2048, json_mode=mc.json_mode if mc else True,
+                thinking=mc.thinking if mc else True)
         res = run_sim(args.scenario, factory, store=store, run=run, max_steps=args.max_steps)
         if args.report:
             from .report import render

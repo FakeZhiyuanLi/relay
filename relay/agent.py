@@ -175,7 +175,7 @@ A refused message tells you the rule. Never repeat a refused message unchanged.
 
 Answer with exactly one JSON object and nothing else:
 {{"action": "{'|'.join(self.allowed)}", "args": {{...}}, "why": "one short sentence", "reasoning": "brief"}}
-post: args is the message {{"type", "to": [names or "all"], "re": id or null, "body", "data"}}.
+post: args is the message {{"type", "to": [machine names, "all" or "person"; never "channel"], "re": id or null, "body", "data"}}.
 check: args {{"target": machine}}. wait: args {{"seconds": n}} (waits for a new message, at most n s).
 Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person when you are stuck)."""
         st = ctx["state"]

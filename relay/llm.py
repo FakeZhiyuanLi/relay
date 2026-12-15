@@ -24,7 +24,9 @@ def _content(resp: Dict[str, Any]) -> str:
 
 
 class HubModel:
-    def __init__(self, client: Any, max_tokens: int = 1024, temperature: float = 0.2, json_mode: bool = True) -> None:
+    """Through the hub's queue. The hub sets thinking and JSON mode from its own config."""
+
+    def __init__(self, client: Any, max_tokens: int = 2048, temperature: float = 0.2, json_mode: bool = True) -> None:
         self.client = client
         self.max_tokens = max_tokens
         self.temperature = temperature
@@ -45,11 +47,12 @@ class DirectModel:
         agent: str,
         store: Optional[Store] = None,
         run: str = "",
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
         temperature: float = 0.2,
         json_mode: bool = True,
         timeout_s: float = 600.0,
         api_key: Optional[str] = None,
+        thinking: bool = True,
     ) -> None:
         self.endpoint = endpoint.rstrip("/") + "/chat/completions"
         self.name = name
@@ -61,6 +64,7 @@ class DirectModel:
         self.json_mode = json_mode
         self.timeout_s = timeout_s
         self.api_key = api_key if api_key is not None else os.environ.get("RELAY_MODEL_KEY", "")
+        self.thinking = thinking
 
     def __call__(self, messages: List[Dict[str, str]], ctx: Dict[str, Any]) -> str:
         body: Dict[str, Any] = {
@@ -69,6 +73,7 @@ class DirectModel:
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
             "stream": False,
+            "chat_template_kwargs": {"enable_thinking": self.thinking},
         }
         if self.json_mode:
             body["response_format"] = JSON_FORMAT
