@@ -5,3 +5,7 @@ __pycache__/
 *.log
 runs/
 .DS_Store
+relay.toml
+tokens.json
+*.sqlite3
+*.sqlite3-*

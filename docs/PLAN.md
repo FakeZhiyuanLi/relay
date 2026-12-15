@@ -1,6 +1,6 @@
-# Patch day crew: plan
+# relay: patch day plan
 
-Plan as of 2026-12-14.
+Plan as of 2026-12-14; updated 2026-12-15 (renamed to relay; model decided).
 
 Five agents, one per machine in my homelab, clear a backlog of about 1,200 updates in one coordinated patch
 day. They negotiate the order among themselves, each changes only its own machine, and each one's work is
@@ -17,7 +17,7 @@ Backlog on 2026-12-14:
 | vps1 (Ubuntu 24.04) | Public websites and the LCP Sync server | 85 packages | Required |
 | rack2 (Fedora 44) | On-demand development environments | 485 packages | Not reported |
 | rack-laptop (Fedora 44) | Development workstation, containers | 488 packages | Not reported (up 69 days) |
-| ms1 (Mac Studio, macOS 27.2.1) | Coding agents; runs the model and the crew channel | macOS 27.3, Xcode tools, 2 Homebrew | Required for macOS |
+| ms1 (Mac Studio, macOS 27.2.1) | Coding agents; runs the model and the relay hub | macOS 27.3, Xcode tools, 2 Homebrew | Required for macOS |
 
 **Real output:** every machine updated and rebooted where needed, every LabMon health check green
 afterwards, and a patch report per machine in LabMon.
@@ -33,11 +33,11 @@ machine from outside, so no agent marks its own work done.
 | vps1 agent | vps1 | rack1 | Public sites: its reboot needs my approval and must avoid the backup window |
 | rack2 agent | rack2 | rack-laptop | Must not stop a development environment someone is using |
 | rack-laptop agent | rack-laptop | rack2 | Has a running environment to keep alive |
-| ms1 agent | ms1 | rack1's hub, as a second check | Its reboot stops the model and the channel, so every agent pauses. It must not reboot while a coding session is active |
+| ms1 agent | ms1 | rack1's hub, as a second check | Its reboot stops the model and the hub, so every agent pauses. It must not reboot while a coding session is active |
 
 Dependencies that set the order:
 
-- Every agent uses the model and the crew channel on ms1, so ms1 goes last.
+- Every agent uses the model and the relay hub on ms1, so ms1 goes last.
 - rack1 pulls vps1's backup at 06:15 UTC, so they never go down together and vps1 avoids that window.
 
 The order I expect the agents to reach on their own: rack2 and rack-laptop first, then vps1 outside the
@@ -46,7 +46,7 @@ the result.
 
 ## How the agents talk
 
-Agents talk only through the crew channel: a message log on ms1 that every agent reads and writes. Each
+Agents talk only through the relay hub: a message log on ms1 that every agent reads and writes. Each
 message is addressed to one agent or to all, refers to a task, and expects a typed reply within a time limit.
 
 | Message | Sent when | Expected reply |
@@ -83,7 +83,7 @@ after three rounds comes to me.
 | Acting on stale status | LabMon still shows rack2 down a minute after it is back | Agents ask the owning agent directly; LabMon is evidence, not the decision |
 | Disagreeing on a failure | After vps1's update, the backup pull fails. rack1's agent blames vps1, vps1's agent blames rack1's timer | Both post evidence; the owner of the failing part fixes it, and the checker tests it again |
 | A change that breaks a neighbour | A web-server update on vps1 breaks something rack1's backup pull needs | rack1's outside check fails, so vps1 rolls back before the next slot opens |
-| The machine everyone needs | ms1's agent wants macOS 27.3 early | Its reboot stops the model and the channel for everyone. The others object until they are done, so ms1 goes last |
+| The machine everyone needs | ms1's agent wants macOS 27.3 early | Its reboot stops the model and the hub for everyone. The others object until they are done, so ms1 goes last |
 | Everyone calls the model at once | All five agents survey at the same moment | A queue in front of the model; an agent in the middle of a change goes first |
 | Agents talking in circles | Two agents keep re-proposing the same slot | Three rounds per conflict and a message budget per agent, then Help comes to me |
 
@@ -98,7 +98,7 @@ machine, so a waiting agent shows up as an amber tab.
 - **Rollback first:** before changing anything, the owner records what is running and its rollback path
   (the previous kernel, the package history, a provider snapshot where one exists).
 - **No private data in messages:** agents post status and short evidence only.
-- **Rehearsal before the real day:** the crew first runs on two throwaway development environments on rack2
+- **Rehearsal before the real day:** relay first runs on two throwaway development environments on rack2
   (the current limit) with stand-in services, with ms1 in dry-run mode, before one real patch day.
 
 ## What I will build
@@ -106,7 +106,7 @@ machine, so a waiting agent shows up as an amber tab.
 LabMon already has what the agents need to read (status, health checks, service list and notes). What is
 missing is the channel they talk on and the agents themselves; that is this repository.
 
-1. **The crew channel on ms1:** the message log with addressing, typed replies, time limits and slot leases.
+1. **The relay hub on ms1:** the message log with addressing, typed replies, time limits and slot leases.
    It also records every message for the write-up.
 2. **The node agent:** a loop that runs on its own machine, with its allowlist, LabMon and the channel. It
    picks up from the log after its machine reboots.
@@ -117,17 +117,20 @@ missing is the channel they talk on and the agents themselves; that is this repo
 
 ## Model, measurements and timeline
 
-**Model:** [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) for the full runs. Despite its name it
-holds about 55B parameters, and its [4-bit MLX build](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text)
-is 31.3 GB, too large for ms1's 36 GB alongside five agents. Building and rehearsal on ms1 use
-[Qwen3.6-35B-A3B](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit-DWQ) (4-bit, 20.7 GB), the model
-the task specifies, and the full runs use Qwen4 on a 256 GB machine if one is available. Tokens per second
-are measured for one agent alone and for all five at once, for each model that runs.
+**Model:** [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on ms1, served by
+[oMLX](https://github.com/jundot/omlx). Despite its name it holds about 57B weights (35B in the language
+model, a 20B n-gram embedding and a 2B multi-token-prediction head), so a 4-bit build (31–35 GB) does not
+fit ms1's 36 GB next to five agents. relay uses the 3-bit mixed-precision oQ build
+[Qwen4-35B-A3B-oQ3e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp) (30.9 GB on disk)
+with oMLX's SSD n-gram offload, which keeps about 18 GB in memory. The task suggested Qwen3.6-35B-A3B;
+Qwen4 is its successor with the same active size (3B). If a 256 GB machine becomes available, the same
+runs repeat with a 6- or 8-bit build to show what quantization costs. Tokens per second are measured for
+one agent alone and for all five at once.
 
 **Recorded:** total time, human interventions, messages sent by type, conflicts raised and how each ended,
 failures and rollbacks, tokens per second, and time spent waiting for the model.
 
-1. **Days 1–2:** this plan, models set up and measured, the crew channel.
+1. **Days 1–2:** this plan, the model set up and measured, the relay hub.
 2. **Days 3–4:** node agents, then a rehearsal on two throwaway environments.
 3. **Days 5–6:** the real patch day, with a screen recording.
 4. **Day 7:** write-up of what happened between the agents, with the numbers.

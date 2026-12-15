@@ -1,36 +1,45 @@
-# labmon-crew
+# relay
 
-A crew of local AI agents that keeps a homelab up to date together. Each machine gets one agent. The agents
-negotiate a maintenance schedule among themselves, each changes only its own machine, each one's work is
-checked from outside by another agent, and a failed check means a rollback. A person approves the schedule
-and steps in only when the agents cannot agree.
+Local AI agents, one per machine, patch a homelab together on one "patch day". They negotiate a schedule
+on a shared channel. Each agent changes only its own machine, another agent checks each machine from
+outside before the next slot opens, and a failed check means a rollback. A person approves the schedule
+once (in [Tabby on Dopame OS](https://github.com/FakeZhiyuanLi/tabby-acde)) and answers Help messages.
 
-labmon-crew runs on top of [LabMon](https://github.com/FakeZhiyuanLi/LabMon). LabMon supplies the shared
-facts (machine status, health checks, which services run where) and keeps the patch reports. The crew adds
-what LabMon does not have: a channel the agents talk on, and the agents themselves. Approvals happen in
-[Tabby on Dopame OS](https://github.com/FakeZhiyuanLi/tabby-acde): an agent stages a command in a Tabby
-tab, and nothing runs until the person presses Enter.
+relay is an experiment. Its main output is the record of how the agents interact, so every message,
+model call and decision is stored, and every run ends with a report page.
 
-**Status: design.** Nothing runs yet. The plan is in [docs/PLAN.md](docs/PLAN.md).
+**Status:** milestone 2 (hub, channel and rules) is in progress. See [docs/PLAN.md](docs/PLAN.md) for the
+patch-day plan and [docs/DESIGN.md](docs/DESIGN.md) for the protocol and the rules.
 
 ## Parts
 
 | Part | Runs on | What it does |
 | --- | --- | --- |
-| Crew channel | The model host | An addressed, typed message log with replies, time limits and slot leases. It records every message for the write-up. |
-| Node agent | Each machine | A loop with a local model, an allowlist of actions on its own machine, LabMon and the channel. It resumes from the log after its machine reboots. |
-| Model queue | The model host | One local model server shared by every agent, with priorities. It logs tokens per second, wait times and failures. |
-| Tabby status (optional) | Tabby | Agents tell Tabby directly whether they are working, waiting or done. |
+| relay hub (`relay serve`) | ms1 | The channel's HTTP API and rules, the SQLite log, the model queue, the console page, the report generator, and the only reader of LabMon |
+| Model server | ms1 | [oMLX](https://github.com/jundot/omlx) serving Qwen4-35B-A3B (oQ3e) behind an OpenAI-compatible endpoint. Only the hub calls it |
+| relay agent (`relay agent --machine NAME`) | Each machine | The agent loop: one schema-checked action per model turn, through an allowlist |
+| relay-priv | Each machine, owned by root | The only way an agent gets root: `list`, `apply`, `reboot`, `rollback`, `status` |
+| relay bridge | The person's Mac | Stages approvals in Tabby; nothing runs until the person presses Enter |
 
-## Model
+[LabMon](https://github.com/FakeZhiyuanLi/LabMon) is not changed. relay reads it through its `labmon`
+command and adds one note per run.
 
-The agents use a local Qwen model: Qwen3.6-35B-A3B (4-bit, about 21 GB) on a 36 GB Mac, and Qwen4-35B-A3B
-(4-bit, about 31 GB) on a machine with room for it. No machine data is sent to a hosted model.
+## Principles
 
-## Safety
+- **The channel is the referee.** Leases, one machine down at a time, deadlines, budgets and round limits
+  are enforced in code, never left to a model's goodwill.
+- **Agents talk only through the channel**, so the log is the whole story.
+- **Each agent acts only on its own machine**, through an allowlist.
+- **One action per model turn**, as JSON checked against a schema.
+- **No dependencies:** Python 3.9+ standard library, SQLite and plain HTTP.
+- **The same code runs for real and in simulation:** actions go through a driver.
 
-- An agent changes only its own machine, and only through its allowlist: list and apply updates, reboot,
-  check services, roll back.
-- Before a change, the owner records what is running and how to roll it back.
-- Reboots of production machines wait for the person's approval.
-- Messages carry status and short evidence, never private files or credentials.
+## Running the tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+[MIT](LICENSE)
