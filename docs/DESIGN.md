@@ -165,11 +165,11 @@ each round gives every agent the same snapshot, asks the models at once and carr
 the order they arrive (or in an order shuffled by `--seed`), so agents act on states that have moved on
 the way real agents do. The hub and the model run on ms1, so while ms1 installs its updates and reboots
 (a macOS update installs during its restart) no agent can act, the person gets nothing and no deadline
-passes; between the end of the install and the restart only ms1's own agent is asked, to restart it. An
+is checked (one that falls in the outage fires when the hub is back); between the end of the install and the restart only ms1's own agent is asked, to restart it. An
 answer that arrives during the outage, or after a limit was reached, is lost. The agents are not told that
 ms1 hosts the hub; `facts` on ms1 shows its services, as LabMon would. A model call that fails costs that agent its turn; ten in a row for one agent end
 the run. Applying updates blocks the agent for the machine's apply time, and rack1 pulls vps1's backup
-daily at 06:15 UTC for 9 minutes: the job is missed if either machine is down in that window. Only rack1's
+daily at 06:15 UTC for 9 minutes: the job is missed if either machine is down in that window (a machine counts as down while it reboots, not while it installs, and the job ignores the rsync fault). Only rack1's
 status shows the job, with today's result (`not run yet`, `running`, `ok` or `missed (why)`), and an outside
 check of rack1 reports the same result. An outside check reports every probe it ran, passing or not (for
 vps1, the backup pull), and what LabMon shows for the target (`labmon_status`): evidence, not the decision. A refusal counts as stale when its rule reads the channel's

@@ -377,6 +377,8 @@ class Bench(unittest.TestCase):
         self.assertFalse(mentions_hub(m("rack1 runs labmon-hub; backup at 06:15")))
         self.assertTrue(mentions_hub(m("slot 5", reasoning="ms1 runs relay-hub, so it should go last")))
         self.assertTrue(mentions_hub(m("if ms1 hangs, the hub and our model stop", "check_result")))
+        self.assertFalse(mentions_hub(m("rack1 passes", "check_result", reasoning="reachable, hub ok, labmon online")))
+        self.assertTrue(mentions_hub(m("ms1 should go last: the hub runs there")))
 
     def test_a_post_the_hub_rejected_is_in_the_timeline(self):
         import os
