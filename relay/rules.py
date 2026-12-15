@@ -9,6 +9,7 @@ rebuilds the same state.
 from __future__ import annotations
 
 import copy
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -23,7 +24,24 @@ LIFECYCLE = ("going_down", "back", "rollback", "check_result")
 # Negotiation messages a party of an escalated thread may not send until the person answers.
 NEGOTIATION = ("propose", "object", "evidence")
 # Refusals for these rules are not part of a disagreement, so they do not count as rounds.
-_NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender", "help_open"}
+START_GRACE_S = 60.0  # going_down up to a minute before the agreed start is on time
+
+
+def _hhmm(t: float) -> str:
+    return time.strftime("%H:%M", time.gmtime(t))
+
+
+def resolve_start(hhmm: str, approved_ts: float) -> float:
+    """An agreed start "HH:MM" (UTC) as a time: the one nearest to the approval, within 12 hours either way.
+
+    "23:55" approved at 00:05 is ten minutes ago; "00:30" approved at 23:00 is tonight.
+    """
+    h, m = (int(x) for x in hhmm.split(":"))
+    t = approved_ts - approved_ts % 86400 + h * 3600 + m * 60
+    return min((t - 86400, t, t + 86400), key=lambda c: abs(c - approved_ts))
+
+
+_NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender", "help_open", "too_early"}
 
 
 @dataclass
@@ -65,6 +83,7 @@ class State:
         self.agreed: Dict[str, int] = {}
         self.approve_requested: Optional[int] = None
         self.approved: Optional[int] = None
+        self.approved_ts: Optional[float] = None
         self.phase: Dict[str, str] = {m: PENDING for m in names}
         self.down_reason: Dict[str, Optional[str]] = {m: None for m in names}
         self.check_attempts: Dict[str, int] = {m: 0 for m in names}
@@ -90,6 +109,7 @@ class Referee:
         self.cfg = cfg
         self.names = cfg.names
         self.state = State(cfg)
+        self._now: Optional[float] = None
 
     # ----------------------------------------------------------------- helpers
 
@@ -141,11 +161,21 @@ class Referee:
 
     # ------------------------------------------------------------------- check
 
-    def check(self, msg: Dict[str, Any]) -> Optional[Refusal]:
+    def start_at(self, machine: str) -> Optional[float]:
+        """The agreed start ("HH:MM" UTC) of a machine's slot as a time (see resolve_start)."""
+        s = self.state
+        c = s.claims.get(machine) or {}
+        if not c.get("start") or s.approved_ts is None:
+            return None
+        return resolve_start(c["start"], s.approved_ts)
+
+    def check(self, msg: Dict[str, Any], now: Optional[float] = None) -> Optional[Refusal]:
         """Return a Refusal if `msg` (normalized, not yet logged) breaks a rule.
 
+        `now` is the time the message arrives; without it, rules about agreed start times are not checked.
         Raises InvalidMessage if it names an unknown message in `re` or an unknown machine.
         """
+        self._now = now
         s = self.state
         sender = msg["from"]
         mtype = msg["type"]
@@ -288,6 +318,14 @@ class Referee:
                 f"slot {my_slot} opens after {', '.join(waiting)} pass{'es' if len(waiting) == 1 else ''} its check",
                 msg["re"],
             )
+        start = self.start_at(m)
+        now = getattr(self, "_now", None)
+        if start is not None and now is not None and now < start - START_GRACE_S:
+            return Refusal(
+                "too_early",
+                f"slot {my_slot} starts at {s.claims[m]['start']} UTC as agreed; it is {_hhmm(now)} UTC",
+                msg["re"],
+            )
         return self._one_down(m, msg["re"])
 
     def _check_back(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -376,6 +414,7 @@ class Referee:
             s.approve_requested = data["version"]
         elif mtype == "approved":
             s.approved = data["version"]
+            s.approved_ts = msg["ts"]
             self._expect_open_slot(msg)
         elif mtype == "going_down":
             s.phase[sender] = DOWN
@@ -457,7 +496,10 @@ class Referee:
         holder = self.state.leases[slot]
         if self.state.phase[holder] == PENDING:
             self._close(lambda e: e.key[1] == "slot")
-            self._expect(msg, "slot", {holder}, ("going_down",), self.cfg.rules.slot_within_s, holder)
+            # A slot with an agreed start is expected to begin by its start, not by when it opened.
+            start = self.start_at(holder)
+            later = max(0.0, start - msg["ts"]) if start is not None else 0.0
+            self._expect(msg, "slot", {holder}, ("going_down",), int(self.cfg.rules.slot_within_s + later), holder)
 
     def _expect(
         self,
@@ -627,6 +669,8 @@ class Referee:
             ],
             "stopped": s.stopped,
             "last_id": s.last_id,
+            "approved_at": s.approved_ts,
+            "starts_at": {m: t for m in self.names if (t := self.start_at(m)) is not None},
         }
 
 

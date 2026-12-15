@@ -17,6 +17,10 @@ from .store import Store
 JSON_FORMAT = {"type": "json_object"}
 
 
+class ModelError(Exception):
+    """A model call failed: network, HTTP status, a cut-off body or an answer that is not JSON."""
+
+
 def _content(resp: Dict[str, Any]) -> str:
     choice = (resp.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
@@ -88,10 +92,12 @@ class DirectModel:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("the response is not a JSON object")
         except Exception as e:
             if call_id is not None:
                 self.store.model_call_update(call_id, ended=time.time(), status="error", error=str(e)[:300])
-            raise
+            raise ModelError(f"{type(e).__name__}: {e}"[:500]) from e
         usage = data.get("usage") or {}
         if call_id is not None:
             self.store.model_call_update(

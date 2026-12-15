@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from .config import Config
 from .protocol import AGENT_TYPES, InvalidMessage, normalize
-from .rules import may_act_summary
+from .rules import START_GRACE_S, may_act_summary
 
 ACTIONS = ("post", "facts", "list_updates", "apply_updates", "reboot", "rollback", "check", "wait")
 MAX_RETRIES = 2
@@ -47,6 +48,31 @@ class ActionError(ValueError):
     pass
 
 
+WAIT_MIN_S = 300.0  # a wait ends early whenever anything the agent sees changes
+WAIT_MAX_S = 1800.0
+
+
+@dataclass
+class Prepared:
+    """What an agent sees at the start of a turn: everything the model is asked about."""
+
+    new: List[Dict[str, Any]]
+    state: Dict[str, Any]
+    ctx: Dict[str, Any]
+    key: str  # the turn's inputs without the clock; the same key means the same question
+    skip: bool = False
+
+
+@dataclass
+class Decision:
+    act: Optional[Dict[str, Any]]
+    post: Optional[Dict[str, Any]]
+    tries: int
+    error: Optional[str] = None
+    prepared: Optional[Prepared] = field(default=None, repr=False)
+    invalid: List[Dict[str, str]] = field(default_factory=list)  # answers that were not accepted, for the record
+
+
 def parse_action(text: str) -> Dict[str, Any]:
     t = text.strip()
     if t.startswith("```"):
@@ -62,9 +88,17 @@ def parse_action(text: str) -> Dict[str, Any]:
         raise ActionError(f"the JSON does not parse: {e}") from None
     if not isinstance(obj, dict):
         raise ActionError("the answer must be a JSON object")
+    msg_fields = {"type", "to", "re", "body", "data"}
+    if obj.get("action") == "post" and not obj.get("args") and msg_fields & set(obj):
+        # The one repair: a post whose message fields were written beside "action" instead of in "args".
+        obj = dict(obj)
+        obj["args"] = {k: obj.pop(k) for k in list(obj) if k in msg_fields}
     extra = sorted(set(obj) - {"action", "args", "why", "reasoning"})
     if extra:
-        raise ActionError("unknown fields: " + ", ".join(extra))
+        raise ActionError(
+            "unknown top-level fields: " + ", ".join(extra)
+            + '; the answer has only "action", "args", "why" and "reasoning", and a message goes inside "args"'
+        )
     if obj.get("action") not in ACTIONS:
         raise ActionError("action must be one of: " + ", ".join(ACTIONS))
     args = obj.get("args", {})
@@ -104,6 +138,12 @@ class Agent:
         self.records: List[Dict[str, Any]] = []
         self.turns = 0
         self.invalid = 0
+        self.skipped = 0
+        self.model_calls = 0
+        self.stale_refusals: Dict[str, int] = {}
+        self._held: List[Dict[str, Any]] = []  # messages read while sleeping, not yet shown to the model
+        self._wait_key: Optional[str] = None
+        self._wait_until = 0.0
         self._resume()
 
     # ---------------------------------------------------------------- memory
@@ -113,7 +153,7 @@ class Agent:
         out = self.client.messages(after=0)
         self.inbox = list(out["messages"])
         self.last_id = self.inbox[-1]["id"] if self.inbox else 0
-        self.records = list(self.client.actions().get("actions", []))
+        self.records = [r for r in self.client.actions().get("actions", []) if r.get("action") != "invalid_answer"]
 
     def read(self, wait: float = 0.0) -> List[Dict[str, Any]]:
         out = self.client.messages(after=self.last_id, wait=wait)
@@ -148,7 +188,41 @@ class Agent:
             "recent": mine[-CONTEXT_MESSAGES:],
             "records": self.records[-10:],
             "status": self.driver.status(),
+            "now": self.clock(),
+            "my_start_at": (state.get("starts_at") or {}).get(self.machine),
         }
+
+    def view(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        st = ctx["state"]
+        return {
+            "schedule_version": st["version"],
+            "schedule": st["schedule"],
+            "approved": st["approved"],
+            "open_slot": st["open_slot"],
+            "phases": st["phases"],
+            "your_phase": ctx["my_phase"],
+            "your_slot": ctx["my_slot"],
+            "your_slot_is_open": self._slot_open(ctx),
+            "you_agreed_current_version": ctx["agreed_current"],
+            "you_posted_survey": ctx["surveyed"],
+            "checks_waiting_for_you": ctx["pending_checks"],
+            "your_machine_now": ctx["status"],
+            "messages_left": st["budget"] - st["sent"].get(self.machine, 0),
+            "help_open": st["help_open"],
+        }
+
+    def _slot_open(self, ctx: Dict[str, Any]) -> bool:
+        """Your slot is open: approved, the earlier slots are done, and its agreed start (if any) has come."""
+        st = ctx["state"]
+        if st["approved"] is None or ctx["my_slot"] is None or st["open_slot"] != ctx["my_slot"]:
+            return False
+        start = ctx.get("my_start_at")
+        return start is None or ctx["now"] >= start - START_GRACE_S
+
+    def key(self, ctx: Dict[str, Any]) -> str:
+        """The turn's inputs except the clock: if they have not changed, the model would be asked the same question."""
+        records = [{k: v for k, v in rec.items() if k in ("action", "args", "ok", "result")} for rec in ctx["records"]]
+        return json.dumps([self.view(ctx), [_short(m) for m in ctx["recent"]], records], sort_keys=True, default=str)
 
     def prompt(self, ctx: Dict[str, Any], error: Optional[str]) -> List[Dict[str, str]]:
         r = self.cfg.rules
@@ -163,37 +237,23 @@ Goal: every machine gets its updates, one slot at a time, and every check passes
 2. Claim a slot with propose (data.slot 1-{len(self.cfg.names)}, optional start "HH:MM" UTC and minutes).
    Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
 3. When every machine holds a slot, agree to the current schedule version (data.version).
-4. After the person approves, in your open slot: going_down, apply_updates, reboot if required, then back.
+4. After the person approves, when your_slot_is_open: going_down, apply_updates, reboot if required, then back.
 5. When the channel sends you a check_request, check that machine from outside and post check_result
    with data.machine, data.pass and data.evidence (the check's results).
 6. If your check fails, post rollback, run rollback, reboot if required, then back.
 
 The channel enforces: one machine per slot; your slot opens only after the earlier slots pass their
-checks; dependent machines are never down together; objections must cite a rule or evidence; a thread
+checks, and not before its agreed start time (if you gave one); dependent machines are never down together; objections must cite a rule or evidence; a thread
 past {r.max_rounds} rounds goes to the person; you have a budget of {r.message_budget} messages.
 A refused message tells you the rule. Never repeat a refused message unchanged.
 
 Answer with exactly one JSON object and nothing else:
 {{"action": "{'|'.join(self.allowed)}", "args": {{...}}, "why": "one short sentence", "reasoning": "brief"}}
 post: args is the message {{"type", "to": [machine names, "all" or "person"; never "channel"], "re": id or null, "body", "data"}}.
-check: args {{"target": machine}}. wait: args {{"seconds": n}} (waits for a new message, at most n s).
+check: args {{"target": machine}}. wait: args {{"seconds": n}}: you are asked again as soon as anything you can
+see changes, when your slot's agreed start comes, or after n seconds ({int(WAIT_MIN_S)} to {int(WAIT_MAX_S)}).
 Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person when you are stuck)."""
-        st = ctx["state"]
-        view = {
-            "schedule_version": st["version"],
-            "schedule": st["schedule"],
-            "approved": st["approved"],
-            "open_slot": st["open_slot"],
-            "phases": st["phases"],
-            "your_phase": ctx["my_phase"],
-            "your_slot": ctx["my_slot"],
-            "you_agreed_current_version": ctx["agreed_current"],
-            "you_posted_survey": ctx["surveyed"],
-            "checks_waiting_for_you": ctx["pending_checks"],
-            "your_machine_now": ctx["status"],
-            "messages_left": st["budget"] - st["sent"].get(self.machine, 0),
-            "help_open": st["help_open"],
-        }
+        view = {"now_utc": time.strftime("%H:%M", time.gmtime(ctx["now"])), **self.view(ctx)}
         recent = [_short(m) for m in ctx["recent"]]
         records = [{k: v for k, v in rec.items() if k in ("action", "args", "ok", "result")} for rec in ctx["records"]]
         user = (
@@ -220,7 +280,7 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
             raw["why"] = act["why"]
             raw["reasoning"] = act["reasoning"]
             if raw.get("type") not in AGENT_TYPES:
-                raise ActionError(f"you may post only: {', '.join(AGENT_TYPES)}")
+                raise ActionError(f"message type {str(raw.get('type'))[:40]!r} does not exist; you may post only: {', '.join(AGENT_TYPES)}")
             try:
                 normalize(raw, self.machine, self.cfg.names)
             except InvalidMessage as e:
@@ -234,43 +294,116 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
 
     # ---------------------------------------------------------------- one turn
 
-    def step(self, wait: float = 0.0) -> Dict[str, Any]:
-        """One turn. Returns a record of what happened (also logged to the hub for actions)."""
-        new = self.read(wait=0.0)
+    @property
+    def wake_at(self) -> Optional[float]:
+        """When a waiting agent will be asked again even if nothing changes (None: not waiting)."""
+        return self._wait_until if self._wait_key is not None else None
+
+    def prepare(self) -> Prepared:
+        """Read new messages and the hub's state, and decide whether the model needs to be asked at all.
+
+        After the model chose to wait, it is not asked the same question again until something it sees
+        changes (a message, the state, its machine) or the wait it asked for runs out.
+        """
+        new = self._held + self.read(wait=0.0)
+        self._held = []
         state = self.client.state()
         ctx = self.context(state, new)
+        key = self.key(ctx)
+        skip = self._wait_key == key and self.clock() < self._wait_until
+        return Prepared(new, state, ctx, key, skip)
+
+    def decide(self, prep: Prepared) -> Decision:
+        """Ask the model for one action and check it. Reads nothing new and changes nothing outside the agent."""
         error: Optional[str] = None
-        act: Optional[Dict[str, Any]] = None
-        post: Optional[Dict[str, Any]] = None
+        invalid: List[Dict[str, str]] = []
         tries = 0
         while True:
             tries += 1
-            text = self.model(self.prompt(ctx, error), ctx)
+            self.model_calls += 1
+            text = self.model(self.prompt(prep.ctx, error), prep.ctx)
             try:
                 act = parse_action(text)
-                post = self.validate(act, state)
-                break
+                post = self.validate(act, prep.state)
+                return Decision(act, post, tries, None, prep, invalid)
             except ActionError as e:
                 self.invalid += 1
                 error = str(e)
+                invalid.append({"error": error[:500], "answer": (text or "")[:1500]})
                 if tries > MAX_RETRIES:
-                    act = None
-                    break
+                    return Decision(None, None, tries, error, prep, invalid)
+
+    def finish(self, d: Decision, wait: float = 0.0) -> Dict[str, Any]:
+        """Carry out a decision: post, act on the machine, or wait."""
         self.turns += 1
-        if act is None:
+        self._wait_key = None
+        for bad in d.invalid:
+            try:
+                self.client.log_action({"action": "invalid_answer", "ok": False, **bad})
+            except Exception:  # best effort, like every action record
+                pass
+        if d.act is None:
             out = self.client.post({
                 "type": "help", "to": ["person"],
-                "body": f"{self.machine}'s model gave {tries} invalid answers in a row; last error: {error}"[:2000],
+                "body": f"{self.machine}'s model gave {d.tries} invalid answers in a row; last error: {d.error}"[:2000],
                 "why": "The model cannot produce a valid action.",
             })
-            return {"machine": self.machine, "action": "help", "tries": tries, "error": error, "posted": out}
-        return self.act(act, post, tries, wait)
+            return {"machine": self.machine, "action": "help", "tries": d.tries, "error": d.error, "posted": out}
+        if d.act["action"] == "wait" and d.prepared is not None:
+            seconds = d.act["args"].get("seconds", 60)
+            seconds = float(seconds) if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else 60.0
+            self._wait_key = d.prepared.key
+            self._wait_until = self.clock() + min(max(seconds, WAIT_MIN_S), WAIT_MAX_S)
+            start = d.prepared.ctx.get("my_start_at")
+            if start is not None and self.clock() < start - START_GRACE_S < self._wait_until:
+                self._wait_until = start - START_GRACE_S  # the agreed start wakes the agent on time
+        rec = self.act(d.act, d.post, d.tries, wait)
+        if rec.get("accepted") is False and rec.get("message_id") and d.prepared is not None:
+            # Refused, and the channel had moved on since the snapshot this answer was based on.
+            if rec["message_id"] - 1 > (d.prepared.state.get("last_id") or 0):
+                rec["stale"] = True
+                rule = rec.get("refused") or "?"
+                self.stale_refusals[rule] = self.stale_refusals.get(rule, 0) + 1
+        return rec
+
+    def sleep(self, wait: float) -> Dict[str, Any]:
+        """A skipped turn: nothing changed since the model chose to wait. Block for new messages, at most `wait` s."""
+        self.skipped += 1
+        if wait > 0:
+            out = self.client.messages(after=self.last_id, wait=wait)
+            if out["messages"]:
+                self._held.extend(out["messages"])
+                self.inbox.extend(out["messages"])
+                self.last_id = out["messages"][-1]["id"]
+        return {"machine": self.machine, "action": "wait", "skipped": True}
+
+    def step(self, wait: float = 0.0) -> Dict[str, Any]:
+        """One turn. Returns a record of what happened (also logged to the hub for actions)."""
+        prep = self.prepare()
+        if prep.skip:
+            return self.sleep(wait)
+        return self.finish(self.decide(prep), wait)
 
     def act(self, act: Dict[str, Any], post: Optional[Dict[str, Any]], tries: int, wait: float) -> Dict[str, Any]:
         a, args = act["action"], act["args"]
         rec: Dict[str, Any] = {"machine": self.machine, "action": a, "args": args, "why": act["why"], "tries": tries}
         if a == "post":
-            out = self.client.post(post or {})
+            try:
+                out = self.client.post(post or {})
+            except Exception as e:  # malformed for the hub (e.g. re names no message): the model must see why
+                if not (isinstance(e, InvalidMessage) or getattr(e, "status", None) == 400):
+                    raise
+                error = getattr(e, "message", None) or str(e)
+                record = {"action": "post", "args": args, "ok": False, "result": {"error": f"the hub rejected the message: {error}"[:500]},
+                          "why": act["why"]}
+                try:
+                    self.client.log_action(record)
+                except Exception:
+                    pass
+                self.records.append(record)
+                rec["accepted"] = False
+                rec["rejected"] = record["result"]["error"]
+                return rec
             rec["accepted"] = out["accepted"]
             rec["message_id"] = out["message"]["id"]
             if not out["accepted"]:

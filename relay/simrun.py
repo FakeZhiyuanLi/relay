@@ -1,22 +1,30 @@
 """`relay sim`: a whole patch day on simulated machines, with the real channel and the real agent loop.
 
-Everything runs in one process on a simulated clock, one agent turn at a time in a fixed order, so a run
-with the scripted model is exactly repeatable. With an LLM, only the model's answers vary. An automatic
-person approves the schedule and answers Help, and every such intervention is counted.
+Everything runs in one process on a simulated clock. In sequential mode (concurrency 1) agents take turns
+in a fixed order, so a run with the scripted model is exactly repeatable. In concurrent mode each round
+gives every agent the same snapshot of the channel, asks all their models at once, and carries out the
+answers one by one in the order they arrive (or in a seeded order, for repeatable runs). An agent can then
+act on a state that has moved on, so slot clashes and stale versions happen the way they would between
+real agents, and the channel must settle them. An automatic person approves the schedule and answers
+Help, and every such intervention is counted.
 """
 
 from __future__ import annotations
 
 import json
+import random
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from .agent import Agent, Model
 from .channel import Channel
 from .config import Config, loads
+from .llm import ModelError
 from .protocol import PERSON
-from .sim import SCENARIOS, SimDriver, SimWorld, homelab, scenario_faults
+from .sim import SCENARIOS, SimDriver, SimWorld, homelab, homelab_jobs, scenario_faults
 from .store import Store
 
 # 2026-12-19 05:30 UTC: early enough that rack1's 06:15 backup pull matters.
@@ -106,6 +114,15 @@ def _public(m: Dict[str, Any]) -> Dict[str, Any]:
     return {k: m[k] for k in ("id", "run", "at", "from", "to", "type", "re", "body", "data", "why", "expects")}
 
 
+def default_answer(help_msg: Dict[str, Any]) -> str:
+    """What a busy person would say: settle a clash by the rules, or point at the answer format."""
+    if "invalid answers" in (help_msg.get("body") or ""):
+        return ('Answer with exactly one JSON object: {"action": ..., "args": {...}, "why": ..., "reasoning": ...}. '
+                'A message goes inside args: {"action": "post", "args": {"type": "agree", "to": ["all"], '
+                '"body": "...", "data": {"version": 3}}}. Use only the message types listed in your instructions.')
+    return "Settle it by the rules: the earlier claim keeps the slot; take the next free one."
+
+
 class AutoPerson:
     """Approves each approval request and answers each Help, counting every intervention."""
 
@@ -113,7 +130,7 @@ class AutoPerson:
         self.channel = channel
         self.last_id = 0
         self.interventions: List[Dict[str, Any]] = []
-        self.answers = answers or (lambda h: "Settle it by the rules: the earlier claim keeps the slot; take the next free one.")
+        self.answers = answers or default_answer
 
     def act(self) -> bool:
         acted = False
@@ -150,6 +167,16 @@ class SimResult:
     invalid_answers: int
     restarts: List[str]
     order: List[str]
+    concurrency: int = 1
+    model_turns: int = 0  # decisions carried out (a turn may take several model calls)
+    model_calls: int = 0  # every call, including retries and answers lost when the hub went down
+    model_errors: int = 0  # calls that failed (HTTP or network); the agent was asked again next round
+    skipped_turns: int = 0
+    lost_decisions: int = 0
+    stale_refusals: Dict[str, int] = field(default_factory=dict)  # refused because the channel moved on mid-turn
+    jobs: Dict[str, str] = field(default_factory=dict)
+    wall_seconds: float = 0.0
+    stop_reason: str = ""
     events: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -166,58 +193,186 @@ def run_sim(
     turn_s: float = 5.0,
     idle_s: float = 60.0,
     on_step: Optional[Callable[[int, Dict[str, Any]], None]] = None,
+    concurrency: int = 1,
+    seed: Optional[int] = None,
+    max_turns: int = 0,
+    max_wall_s: float = 0.0,
+    on_round: Optional[Callable[[int, float, Dict[str, str]], None]] = None,
+    max_model_errors: int = 10,  # in a row, for any one agent
 ) -> SimResult:
+    """Run one simulated patch day.
+
+    concurrency 1 runs agents one at a time in config order. Above 1, each round's model calls run in
+    parallel (at most `concurrency` at once) on one snapshot; the answers are carried out in arrival
+    order, or in an order shuffled by `seed` when it is given. max_turns and max_wall_s (0 = no limit)
+    end a run early as incomplete.
+    """
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario}; choose from {', '.join(SCENARIOS)}")
     cfg = cfg or loads(DEFAULT_CONFIG)
     clock = SimClock()
-    world = SimWorld(homelab(clock), clock, scenario_faults(scenario))
+    world = SimWorld(homelab(clock), clock, scenario_faults(scenario), homelab_jobs())
     store = store or Store(":memory:")
     run = run or f"sim-{scenario}"
     channel = Channel(cfg, store, run, clock=clock, config_text=DEFAULT_CONFIG)
     person = AutoPerson(channel)
     restarts: List[str] = []
+    rng = random.Random(seed) if seed is not None else None
+    wall0 = time.monotonic()
+    stop_reason = ""
 
     def make(m: str) -> Agent:
         return Agent(m, cfg, LocalClient(channel, world, m), SimDriver(world, m), model_factory(m), clock=clock)
 
     agents = {m: make(m) for m in cfg.names}
-    turns = 0
-    invalid = 0
+    retired: List[Agent] = []
+    lost = 0
     steps = 0
-    for steps in range(1, max_steps + 1):
-        world.tick()
-        channel.tick()
-        progressed = False
-        hub_up = world.machines[HUB_MACHINE].up
-        for m in cfg.names:
-            machine = world.machines[m]
-            if not hub_up or not machine.up:
-                continue
-            if not machine.agent_alive:
-                machine.agent_alive = True
-                invalid += agents[m].invalid
-                agents[m] = make(m)  # a fresh process: it rebuilds what it knows from the hub
-                restarts.append(m)
-            before = channel.last_id
-            rec = agents[m].step()
-            turns += 1
-            if on_step:
-                on_step(steps, rec)
-            if rec["action"] != "wait" or channel.last_id != before:
+    errors: List[str] = []
+    streak: Dict[str, int] = {}  # each agent's model errors in a row
+    pool = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else None
+    try:
+        for steps in range(1, max_steps + 1):
+            world.tick()
+            channel.tick()
+            progressed = False
+            hub_up = world.machines[HUB_MACHINE].up
+            live: List[str] = []
+            for m in cfg.names:
+                machine = world.machines[m]
+                if not hub_up or not machine.up or world.busy(m):
+                    continue
+                if not machine.agent_alive:
+                    machine.agent_alive = True
+                    retired.append(agents[m])
+                    agents[m] = make(m)  # a fresh process: it rebuilds what it knows from the hub
+                    restarts.append(m)
+                live.append(m)
+
+            def carry_out(m: str, rec: Dict[str, Any], before: int) -> None:
+                nonlocal progressed
+                if on_step:
+                    on_step(steps, rec)
+                if (rec["action"] != "wait" and not rec.get("skipped")) or channel.last_id != before:
+                    progressed = True
+
+            def failed(m: str, e: BaseException) -> None:
+                nonlocal progressed
+                errors.append(f"{m}: {e}"[:300])
+                streak[m] = streak.get(m, 0) + 1
+                progressed = True  # real time passed; the sim clock must not jump past a deadline
+
+            if pool is None:
+                for m in live:
+                    a = agents[m]
+                    before = channel.last_id
+                    prep = a.prepare()
+                    if prep.skip:
+                        carry_out(m, a.sleep(0.0), before)
+                        continue
+                    try:
+                        decision = a.decide(prep)
+                    except MODEL_ERRORS as e:
+                        failed(m, e)
+                        continue
+                    streak[m] = 0
+                    carry_out(m, a.finish(decision), before)
+            else:
+                prepared = {m: agents[m].prepare() for m in live}
+                asked = []
+                for m in live:
+                    if prepared[m].skip:
+                        carry_out(m, agents[m].sleep(0.0), channel.last_id)
+                    else:
+                        asked.append(m)
+                futures = {pool.submit(agents[m].decide, prepared[m]): m for m in asked}
+
+                def outcome(f: Any) -> Any:
+                    try:
+                        return f.result(), None
+                    except MODEL_ERRORS as e:
+                        return None, e
+
+                if rng is not None:
+                    done = {futures[f]: outcome(f) for f in futures}
+                    order = sorted(done)
+                    rng.shuffle(order)
+                    arrivals = [(m, done[m]) for m in order]
+                else:
+                    arrivals = ((futures[f], outcome(f)) for f in as_completed(futures))
+                for m, (decision, err) in arrivals:
+                    if err is not None:  # the model call failed; the agent is asked again next round
+                        failed(m, err)
+                        continue
+                    streak[m] = 0
+                    # An earlier answer this round may have rebooted the hub's machine or this one, or a limit
+                    # may have been reached: the answer is never carried out.
+                    if (not world.machines[HUB_MACHINE].up or not world.machines[m].up or world.busy(m)
+                            or (max_turns and _turns(agents, retired) >= max_turns)
+                            or (max_wall_s and time.monotonic() - wall0 >= max_wall_s)):
+                        lost += 1
+                        progressed = True
+                        continue
+                    before = channel.last_id
+                    carry_out(m, agents[m].finish(decision), before)
+            if world.machines[HUB_MACHINE].up and person.act():
                 progressed = True
-        if hub_up and person.act():
-            progressed = True
-        st = channel.referee.state
-        if st.stopped or all(p == "done" for p in st.phase.values()):
-            break
-        if progressed:
-            clock.advance(turn_s)
-        else:
-            targets = [t for t in (world.next_event_at(), _next_deadline(channel)) if t is not None]
-            clock.advance_to(min(targets) if targets else clock() + idle_s)
-    invalid += sum(a.invalid for a in agents.values())
-    return summarize(scenario, run, channel, store, steps, turns, invalid, restarts, person, world)
+            st = channel.referee.state
+            if on_round:
+                on_round(steps, clock(), dict(st.phase))
+            if st.stopped or all(p == "done" for p in st.phase.values()):
+                break
+            worst = max(streak.items(), key=lambda kv: kv[1], default=("", 0))
+            if worst[1] >= max_model_errors:
+                stop_reason = f"{worst[1]} model errors in a row for {worst[0]}; last: {errors[-1]}"
+                break
+            if max_turns and _turns(agents, retired) >= max_turns:
+                stop_reason = f"max_turns {max_turns}"
+                break
+            if max_wall_s and time.monotonic() - wall0 >= max_wall_s:
+                stop_reason = f"max_wall_s {max_wall_s:.0f}"
+                break
+            if progressed:
+                clock.advance(turn_s)
+            else:
+                # Jump to the next thing that can change: a machine boots, a deadline passes, a job window
+                # opens or ends, or a waiting agent's wait runs out.
+                targets = [t for t in (world.next_event_at(), _next_deadline(channel)) if t is not None]
+                targets += [a.wake_at for a in agents.values() if a.wake_at is not None]
+                targets = [t for t in targets if t > clock()]
+                clock.advance_to(min(targets) if targets else clock() + idle_s)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+    everyone = list(agents.values()) + retired
+    res = summarize(scenario, run, channel, store, steps, _turns(agents, retired),
+                    sum(a.invalid for a in everyone), restarts, person, world)
+    res.concurrency = concurrency
+    res.model_turns = res.agent_turns
+    res.skipped_turns = sum(a.skipped for a in everyone)
+    res.stale_refusals = _sum_counts(everyone)
+    res.model_calls = sum(a.model_calls for a in everyone)
+    res.model_errors = len(errors)
+    res.lost_decisions = lost
+    res.wall_seconds = round(time.monotonic() - wall0, 1)
+    res.stop_reason = stop_reason or ("" if res.outcome == "done" else ("stopped" if res.outcome == "stopped" else f"max_steps {max_steps}"))
+    return res
+
+
+# A model call that fails costs the agent its turn, not the run. DirectModel raises ModelError for every
+# failure; OSError covers other models' network errors.
+MODEL_ERRORS = (ModelError, OSError)
+
+
+def _sum_counts(agents: List[Agent]) -> Dict[str, int]:
+    total: Counter = Counter()
+    for a in agents:
+        total.update(a.stale_refusals)
+    return dict(sorted(total.items()))
+
+
+def _turns(agents: Dict[str, Agent], retired: List[Agent]) -> int:
+    return sum(a.turns for a in agents.values()) + sum(a.turns for a in retired)
 
 
 def _next_deadline(channel: Channel) -> Optional[float]:
@@ -253,6 +408,7 @@ def summarize(scenario: str, run: str, channel: Channel, store: Store, steps: in
         invalid_answers=invalid,
         restarts=restarts,
         order=order,
+        jobs={j.name: (j.result or "pending") + (f" ({j.reason})" if j.reason else "") for j in world.jobs},
         events=world.events,
     )
 

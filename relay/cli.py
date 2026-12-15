@@ -9,6 +9,7 @@ import secrets
 import signal
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from . import __version__
@@ -201,6 +202,17 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _first_model(endpoint: str) -> str:
+    """The endpoint's first model, when neither --model-name nor the config names one."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(endpoint.rstrip("/") + "/models", timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))["data"][0]["id"]
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        raise SystemExit(f"relay: no model name given and {endpoint}/models did not name one: {e}")
+
+
 def cmd_sim(args: argparse.Namespace) -> int:
     from .llm import DirectModel
     from .scripted import ScriptedModel
@@ -210,18 +222,29 @@ def cmd_sim(args: argparse.Namespace) -> int:
     results = []
     for i in range(args.runs):
         run = f"sim-{args.scenario}-{args.model}-{i + 1}" + (f"-{args.tag}" if args.tag else "")
+        name = args.model
         if args.model == "scripted":
             factory = lambda m: ScriptedModel(args.scenario)  # noqa: E731
         else:
             cfg = load(args.config) if os.path.exists(expand(args.config)) else None
             endpoint = args.endpoint or (cfg.model.endpoint if cfg else "http://127.0.0.1:8000/v1")
-            name = args.model_name or (cfg.model.name if cfg else "")
+            name = args.model_name or (cfg.model.name if cfg else "") or _first_model(endpoint)
             mc = cfg.model if cfg else None
             factory = lambda m, run=run: DirectModel(  # noqa: E731
                 endpoint, name, m, store=store, run=run,
                 max_tokens=mc.max_tokens if mc else 2048, json_mode=mc.json_mode if mc else True,
                 thinking=mc.thinking if mc else True)
-        res = run_sim(args.scenario, factory, store=store, run=run, max_steps=args.max_steps)
+        concurrency = args.concurrency if args.concurrency is not None else (5 if args.model == "llm" else 1)
+        seed = args.seed if args.seed is not None else (None if args.model == "llm" else (i if concurrency > 1 else None))
+
+        def progress(step: int, t: float, phases: Dict[str, str], run: str = run) -> None:
+            if args.progress:
+                print(f"  {run} round {step} {time.strftime('%H:%M:%S', time.gmtime(t))} "
+                      + " ".join(f"{k}={v}" for k, v in phases.items()), file=sys.stderr, flush=True)
+
+        res = run_sim(args.scenario, factory, store=store, run=run, max_steps=args.max_steps,
+                      concurrency=concurrency, seed=seed, max_turns=args.max_turns, max_wall_s=args.max_wall_s,
+                      on_round=progress)
         if args.report:
             from .report import render
             from .simrun import DEFAULT_CONFIG
@@ -231,7 +254,7 @@ def cmd_sim(args: argparse.Namespace) -> int:
             path = os.path.join(args.report, f"{run}.html")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(render(_loads(DEFAULT_CONFIG), store, run, reasoning="full",
-                               model_name=args.model if args.model == "scripted" else (args.model_name or ""),
+                               model_name=name,
                                title=f"Simulated patch day: {args.scenario}", note="Simulation · scripted machines"))
         out = res.to_dict()
         out.pop("events")
@@ -239,7 +262,10 @@ def cmd_sim(args: argparse.Namespace) -> int:
         print(json.dumps(out) if args.json else
               f"{run}: {res.outcome} in {res.steps} steps, {res.sim_seconds:.0f} sim-s, {res.messages} messages, "
               f"order {' > '.join(res.order)}, helps {res.helps}, timeouts {res.timeouts}, rollbacks {res.rollbacks}, "
-              f"interventions {len(res.interventions)}, invalid answers {res.invalid_answers}", flush=True)
+              f"interventions {len(res.interventions)}, invalid answers {res.invalid_answers}, "
+              f"model turns {res.model_turns} (skipped {res.skipped_turns}, lost {res.lost_decisions}), "
+              f"jobs {res.jobs}, {res.wall_seconds:.0f} s" + (f", stopped by {res.stop_reason}" if res.stop_reason else ""),
+              flush=True)
     return 0 if all(r["outcome"] == "done" for r in results) else 1
 
 
@@ -295,6 +321,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--tag", help="added to each run's name")
     s.add_argument("--json", action="store_true")
     s.add_argument("--report", metavar="DIR", help="write each run's report page into DIR")
+    s.add_argument("--concurrency", type=int, help="agents asked at once per round (default: 5 with llm, 1 scripted)")
+    s.add_argument("--seed", type=int, help="carry out concurrent answers in a seeded order instead of arrival order")
+    s.add_argument("--max-turns", type=int, default=0, help="end a run after this many model turns (0: no limit)")
+    s.add_argument("--max-wall-s", type=float, default=0.0, help="end a run after this many real seconds (0: no limit)")
+    s.add_argument("--progress", action="store_true", help="print each round's phases to stderr")
     s.set_defaults(func=cmd_sim)
 
     s = sub.add_parser("agent", help="run one machine's agent against the hub")

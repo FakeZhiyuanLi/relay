@@ -118,6 +118,9 @@ class ScriptedModel:
 
         # 6. My slot is open.
         if st["approved"] is not None and st["open_slot"] == mine and phase == "pending":
+            start_at = ctx.get("my_start_at")
+            if start_at is not None and ctx["now"] < start_at - 60:
+                return _answer("wait", {"seconds": 300}, f"My slot starts at {current_start} UTC as agreed.")
             return _post("going_down", body=f"{me} starts its slot.", why="My slot is open.")
 
         return _answer("wait", {"seconds": 60}, "Nothing to do yet.")

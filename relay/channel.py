@@ -109,7 +109,7 @@ class Channel:
                 raise ChannelClosed("the hub is shutting down")
             try:
                 msg = normalize(raw, sender, self.cfg.names)
-                refusal = self.referee.check(msg)
+                refusal = self.referee.check(msg, now=self.clock())
             except InvalidMessage as e:
                 self._reject(sender, str(e), raw)
                 raise

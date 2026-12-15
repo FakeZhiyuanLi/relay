@@ -7,6 +7,7 @@ like the real driver. Time comes from a clock shared with the channel, so a run 
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -37,9 +38,28 @@ class SimMachine:
     kernel: str = "k1"
     previous_kernel: Optional[str] = None
     agent_alive: bool = True
+    busy_until: float = 0.0  # the agent is blocked in its driver (applying updates) until then
 
     def pending(self) -> List[Package]:
         return [p for p in self.packages if p.installed != p.available]
+
+
+@dataclass
+class Job:
+    """A daily job that needs two machines up for its whole window, like rack1 pulling vps1's backup."""
+
+    name: str
+    runs_on: str
+    needs: str
+    at_utc: str  # "HH:MM"
+    minutes: int
+    result: Optional[str] = None  # None until the window ends: "ok" or "missed"
+    reason: str = ""
+
+    def window(self, day_start: float) -> "tuple[float, float]":
+        h, m = (int(x) for x in self.at_utc.split(":"))
+        start = day_start + h * 3600 + m * 60
+        return start, start + self.minutes * 60
 
 
 @dataclass
@@ -53,10 +73,13 @@ class Fault:
 
 
 class SimWorld:
-    def __init__(self, machines: List[SimMachine], clock: Clock, faults: Optional[List[Fault]] = None) -> None:
+    def __init__(self, machines: List[SimMachine], clock: Clock, faults: Optional[List[Fault]] = None,
+                 jobs: Optional[List[Job]] = None) -> None:
         self.machines = {m.name: m for m in machines}
         self.clock = clock
         self.faults = list(faults or [])
+        self.jobs = list(jobs or [])
+        self.day_start = clock() - clock() % 86400
         self.events: List[Dict[str, Any]] = []
 
     def _log(self, machine: str, what: str, **detail: Any) -> None:
@@ -69,10 +92,36 @@ class SimWorld:
                 m.up = True
                 m.booting_until = 0.0
                 self._log(m.name, "booted", kernel=m.kernel)
+        self._watch_jobs()
+
+    def _watch_jobs(self, going_down: Optional[str] = None) -> None:
+        """A job fails if a machine it needs is down at any point of its window."""
+        now = self.clock()
+        for j in self.jobs:
+            if j.result is not None:
+                continue
+            start, end = j.window(self.day_start)
+            if now < start:
+                continue
+            down = [n for n in (j.runs_on, j.needs) if not self.machines[n].up or n == going_down]
+            if down and now < end:
+                j.result, j.reason = "missed", f"{', '.join(down)} down at {_hhmm(now)} UTC"
+                self._log(j.runs_on, "job_missed", job=j.name, reason=j.reason)
+            elif now >= end:
+                j.result = "ok"
+                self._log(j.runs_on, "job_ok", job=j.name)
 
     def next_event_at(self) -> Optional[float]:
         times = [m.booting_until for m in self.machines.values() if not m.up and m.booting_until]
+        times += [m.busy_until for m in self.machines.values() if m.busy_until > self.clock()]
+        for j in self.jobs:
+            if j.result is None:
+                start, end = j.window(self.day_start)
+                times.append(start if self.clock() < start else end)
         return min(times) if times else None
+
+    def busy(self, name: str) -> bool:
+        return self.machines[name].busy_until > self.clock()
 
     def fault(self, kind: str, machine: str) -> Optional[Fault]:
         for f in self.faults:
@@ -104,18 +153,22 @@ class SimWorld:
             m.reboot_required = True
             m.previous_kernel = m.kernel
             m.kernel = m.kernel + "+1"
-        self._log(name, "applied", count=len(pend))
+        # The real driver blocks until the package manager finishes; here the agent is blocked as long.
+        if pend:
+            m.busy_until = self.clock() + m.apply_s
+        self._log(name, "applied", count=len(pend), seconds=m.apply_s if pend else 0)
         return {
             "ok": True,
             "applied": len(pend),
             "changes": [{"name": p.name, "to": p.available} for p in pend[:20]],
             "reboot_required": m.reboot_required,
             "rollback_path": {"packages": len(m.applied), "previous_kernel": m.previous_kernel},
-            "seconds": m.apply_s,
+            "seconds": m.apply_s if pend else 0,
         }
 
     def reboot(self, name: str) -> Dict[str, Any]:
         m = self.machines[name]
+        self._watch_jobs(going_down=name)
         m.up = False
         m.booting_until = self.clock() + m.reboot_s
         m.reboot_required = False
@@ -154,6 +207,9 @@ class SimWorld:
             "reboot_required": m.reboot_required,
             "kernel": m.kernel,
             "changed": bool(m.applied),
+            **({"scheduled_jobs": [
+                {"job": j.name, "needs": j.needs, "daily_at_utc": j.at_utc, "minutes": j.minutes}
+                for j in self.jobs if j.runs_on == name]} if any(j.runs_on == name for j in self.jobs) else {}),
         }
 
     # ---- what a checker sees from outside
@@ -221,18 +277,30 @@ class SimDriver:
 
 
 def homelab(clock: Clock) -> List[SimMachine]:
-    """The five machines with their real backlog sizes (2026-12-14), as fake packages."""
+    """The five machines with their real backlog sizes (2026-12-14), as fake packages.
+
+    Apply times are estimates from the backlog sizes (a Fedora upgrade of ~490 packages, a macOS update).
+    """
 
     def pkgs(prefix: str, n: int) -> List[Package]:
         return [Package(f"{prefix}-pkg{i:03d}", "1.0", "1.1") for i in range(n)]
 
     return [
-        SimMachine("rack1", "Ubuntu 26.04", pkgs("ubuntu", 144), ["labmon-hub", "backup-pull"], reboot_s=150),
-        SimMachine("vps1", "Ubuntu 24.04", pkgs("ubuntu", 85), ["nginx", "lcp-sync"], reboot_s=90),
-        SimMachine("rack2", "Fedora 44", pkgs("fedora", 485), ["incus"], reboot_s=120),
-        SimMachine("rack-laptop", "Fedora 44", pkgs("fedora", 488), ["podman-env"], reboot_s=120),
-        SimMachine("ms1", "macOS 27.2.1", pkgs("macos", 4), ["omlx", "relay-hub"], reboot_s=300),
+        SimMachine("rack1", "Ubuntu 26.04", pkgs("ubuntu", 144), ["labmon-hub", "backup-pull"], reboot_s=150, apply_s=480),
+        SimMachine("vps1", "Ubuntu 24.04", pkgs("ubuntu", 85), ["nginx", "lcp-sync"], reboot_s=90, apply_s=300),
+        SimMachine("rack2", "Fedora 44", pkgs("fedora", 485), ["incus"], reboot_s=120, apply_s=900),
+        SimMachine("rack-laptop", "Fedora 44", pkgs("fedora", 488), ["podman-env"], reboot_s=120, apply_s=900),
+        SimMachine("ms1", "macOS 27.2.1", pkgs("macos", 4), ["omlx", "relay-hub"], reboot_s=300, apply_s=1200),
     ]
+
+
+def homelab_jobs() -> List[Job]:
+    """rack1 pulls vps1's backup at 06:15 UTC every day, for about 9 minutes."""
+    return [Job("backup-pull", "rack1", "vps1", "06:15", 9)]
+
+
+def _hhmm(t: float) -> str:
+    return time.strftime("%H:%M", time.gmtime(t))
 
 
 def scenario_faults(name: str) -> List[Fault]:

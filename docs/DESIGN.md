@@ -87,6 +87,7 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | `stale_version` | An `agree` or `approved` for a version that is not current (or, for `approved`, not the one requested) |
 | `not_approved` | `going_down` before the schedule is approved |
 | `checker_first` | `going_down` while an earlier slot's machine is not `done` |
+| `too_early` | `going_down` more than a minute before the slot's agreed start (`data.start`, "HH:MM" UTC). The start is the occurrence nearest the approval, 12 hours either way. Not a round |
 | `one_machine_down` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on, or that depends on it, is down |
 | `owner_only` | `going_down`, `back` or `rollback` naming another machine |
 | `bad_phase` | `going_down` when not `pending`, `back` when not down, `rollback` when `pending` |
@@ -121,15 +122,43 @@ An agent may send `help` itself, for example after three invalid model answers i
 **Deadlines.** A message with `expects` must be answered (with `re` to it) by each listed sender with one
 of the listed types within `within_s` seconds; otherwise the channel sends `timeout` to all. The channel
 adds expectations of its own, matched by sender and type without `re`: `going_down` from the holder of a
-slot that opens (`slot_within_s`), `back` or `rollback` after `going_down` and `back` after `rollback`
+slot that opens (`slot_within_s`, counted from the agreed start when that is later), `back` or `rollback` after `going_down` and `back` after `rollback`
 (`back_within_s`), `check_result` after `check_request` (`check_within_s`), and `rollback` after a failed
 check (`back_within_s`). An `approve_request` expects `approved` within `approve_within_s`. An expectation
 that can no longer be met closes: a rollback cancels the pending check, and a new proposal cancels an
 approval request for the old version.
 
+**Time.** The referee's state comes only from logged messages, so a replay at any time reaches the same
+state. Only `too_early` looks at the clock, when a message arrives. The state summary gives `approved_at`
+and `starts_at` (each agreed start as a time) so agents know when their slot opens.
+
 **Actions.** An agent may run `apply_updates` and `reboot` only while its machine is `down` in its own
 approved slot, and `rollback` only after posting `rollback`. `relay.rules.may_act` is the check; agents
 call it before acting.
+
+## Agent turns
+
+Each turn the agent reads new messages and the state, builds its prompt and asks the model for one
+action. After the model chose `wait`, the agent does not ask the same question again: it skips its turn
+until something in the prompt (other than the clock) changes, its slot's agreed start comes, or the wait
+runs out (the model's seconds, kept between 300 and 1800). A post the hub rejects as malformed becomes an
+action record the model sees next turn. An invalid answer (no JSON, an unknown action, a message the
+agent's own checks refuse) is recorded as an `invalid_answer` action record and the model is asked again;
+after three in a row the agent sends `help`. The one repair: a `post` whose message fields sit beside
+`action` instead of in `args` is moved into `args`.
+
+## Simulation
+
+`relay sim` runs a patch day on simulated machines with the real channel and agent code, on a simulated
+clock. With `--concurrency 1` agents take turns in a fixed order. Above 1 (the default for `--model llm`),
+each round gives every agent the same snapshot, asks the models at once and carries out the answers in
+the order they arrive (or in an order shuffled by `--seed`), so agents act on states that have moved on
+the way real agents do. An answer that arrives after the hub's machine (ms1) went down, or after a limit
+was reached, is lost. A model call that fails costs that agent its turn; ten in a row for one agent end
+the run. Applying updates blocks the agent for the machine's apply time, and rack1 pulls vps1's backup
+daily at 06:15 UTC for 9 minutes: the job is missed if either machine is down in that window. Only rack1's
+status shows the job. A refusal counts as stale when the channel had logged other messages between the
+agent's snapshot and its post.
 
 ## Replay
 
