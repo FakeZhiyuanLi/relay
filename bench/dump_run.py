@@ -26,9 +26,11 @@ def short(v, n=400) -> str:
 def dump(d: sqlite3.Connection, run: str) -> str:
     rows = []
     for m in d.execute("SELECT * FROM messages WHERE run = ? ORDER BY id", (run,)):
-        rows.append((m["ts"], 0, m["id"], "msg", dict(m)))
+        rows.append((m["ts"], 1, m["id"], "msg", dict(m)))
     for a in d.execute("SELECT * FROM actions WHERE run = ? ORDER BY id", (run,)):
-        rows.append((a["ts"], 1, a["id"], "act", dict(a)))
+        # The model's rejected or repaired answers come before the message they led to in the same second.
+        answer = json.loads(a["record"]).get("action") in ("invalid_answer", "repaired_answer")
+        rows.append((a["ts"], 0 if answer else 2, a["id"], "act", dict(a)))
     rows.sort(key=lambda r: (r[0], r[1], r[2]))
     out = [f"# {run}", ""]
     for ts, _, _, kind, r in rows:
@@ -50,7 +52,9 @@ def dump(d: sqlite3.Connection, run: str) -> str:
                 continue  # the message itself is listed; a post the hub rejected has no message, so show it
             line = f"[{hms(ts)}]    ({r['agent']} {act}"
             if act == "invalid_answer":
-                line += f": {short(rec.get('error', ''), 200)} | answer: {short(rec.get('answer', ''), 300)}"
+                line += f": {short(rec.get('error', ''), 200)} | answer: {short(rec.get('answer', ''), 1500)}"
+            elif act == "repaired_answer":
+                line += f": {rec.get('kind', '')} | answer: {short(rec.get('answer', ''), 1500)}"
             else:
                 res = {k: v for k, v in rec.items() if k not in ("action",)}
                 line += f": {short(res, 300)}"

@@ -71,7 +71,22 @@ HUB_MACHINE = "ms1"  # when it is down, the channel and the model are down for e
 def _hub_up(world: SimWorld) -> bool:
     """The channel and the model run on ms1: they stop while it reboots and while it installs updates
     (a macOS update installs during its restart, so the whole slot is an outage)."""
-    return world.machines[HUB_MACHINE].up and not world.busy(HUB_MACHINE)
+    return world.machines[HUB_MACHINE].up and not world.busy(HUB_MACHINE) and not _restart_pending(world)
+
+
+def _restart_pending(world: SimWorld) -> bool:
+    """ms1 has installed its update and waits only for its agent to restart it. Install and restart are one
+    outage on the real machine, so here only ms1's own agent may act (to reboot), and nobody else is asked."""
+    m = world.machines[HUB_MACHINE]
+    return m.up and not world.busy(HUB_MACHINE) and m.reboot_required and bool(m.applied)
+
+
+def _may_run(world: SimWorld, m: str) -> bool:
+    """Whether agent m can be asked now: its machine is up and free, and so is the hub (or m is the hub's
+    machine, finishing its own update)."""
+    if not world.machines[m].up or world.busy(m):
+        return False
+    return _hub_up(world) or (m == HUB_MACHINE and _restart_pending(world))
 
 
 class SimClock:
@@ -135,9 +150,12 @@ def default_answer(help_msg: Dict[str, Any], state: Optional[Dict[str, Any]] = N
     if reason == "failed_checks":
         return "Follow the rules: roll back, or fix it and ask for the check again. I will not decide it for you."
     if "invalid answers" in body:
-        return ('Answer with exactly one JSON object: {"action": ..., "args": {...}, "why": ..., "reasoning": ...}. '
-                'For post, args is the message itself, with no wrapper: {"action": "post", "args": {"type": "agree", '
-                '"to": ["all"], "re": null, "body": "...", "data": {"version": 3}}}. Use only the message types listed '
+        last = body.split("last error:", 1)[1].strip() if "last error:" in body else ""
+        return ((f'The channel said: "{last[:200]}". ' if last else "")
+                + 'Answer with exactly one JSON object: {"action": ..., "args": {...}, "why": ..., "reasoning": ...}. '
+                'For post, args is the message itself, with no wrapper, and why and reasoning stay outside args: '
+                '{"action": "post", "args": {"type": "agree", "to": ["all"], "re": null, "body": "...", '
+                '"data": {"version": 3}}, "why": "...", "reasoning": "..."}. Use only the message types listed '
                 'in your instructions.')
     if reason == "rounds":
         if approved:
@@ -262,13 +280,13 @@ def run_sim(
     try:
         for steps in range(1, max_steps + 1):
             world.tick()
-            channel.tick()
+            if _hub_up(world):  # deadlines are the channel's: they pass when it runs again
+                channel.tick()
             progressed = False
-            hub_up = _hub_up(world)
             live: List[str] = []
             for m in cfg.names:
                 machine = world.machines[m]
-                if not hub_up or not machine.up or world.busy(m):
+                if not _may_run(world, m):
                     continue
                 if not machine.agent_alive:
                     machine.agent_alive = True
@@ -292,7 +310,7 @@ def run_sim(
 
             if pool is None:
                 for m in live:
-                    if not _hub_up(world) or not world.machines[m].up or world.busy(m):
+                    if not _may_run(world, m):
                         continue  # an earlier turn this step took the hub or this machine down
                     a = agents[m]
                     before = channel.last_id
@@ -337,7 +355,7 @@ def run_sim(
                     streak[m] = 0
                     # An earlier answer this round may have rebooted the hub's machine or this one, or a limit
                     # may have been reached: the answer is never carried out.
-                    if (not _hub_up(world) or not world.machines[m].up or world.busy(m)
+                    if (not _may_run(world, m)
                             or (max_turns and _turns(agents, retired) >= max_turns)
                             or (max_wall_s and time.monotonic() - wall0 >= max_wall_s)):
                         lost += 1

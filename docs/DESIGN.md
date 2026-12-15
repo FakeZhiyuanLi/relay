@@ -84,7 +84,7 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | --- | --- |
 | `lease` | A `propose` for a slot another machine holds. The refusal replies to the holder's `propose`, so repeated clashes form one thread |
 | `locked` | A `propose` after the schedule is approved |
-| `stale_version` | An `agree` or `approved` for a version that is not current (or, for `approved`, not the one requested). A race, not disagreement: not a round |
+| `stale_version` | An `agree` or `approved` for a version that is not current (or, for `approved`, not the one requested). The first such `agree` per agent and version is a race and not a round; repeating it is a round |
 | `not_approved` | `going_down` before the schedule is approved |
 | `checker_first` | `going_down` while an earlier slot's machine is not `done` |
 | `too_early` | `going_down` more than a minute before the slot's agreed start (`data.start`, "HH:MM" UTC). The start is the occurrence nearest the approval, 12 hours either way. Not a round |
@@ -145,10 +145,13 @@ runs out (the model's seconds, kept between 300 and 1800). A post the hub reject
 action record the model sees next turn. An invalid answer (no JSON, an unknown action, a message the
 agent's own checks refuse) is recorded as an `invalid_answer` action record and the model is asked again;
 after three in a row the agent sends `help`. The retry shows the model its rejected answer and the error.
-Three repairs, each with only one reading, are counted and recorded rather than refused: message fields
-written beside `action` go into `args`; a message wrapped as `args.message` (when that is the only key)
-becomes `args`; and a message type used as the action (`{"action": "agree", ...}`) becomes a `post` of
-that type when nothing contradicts it.
+The prompt shows one complete, literal post. Repairs with only one reading are made rather than refused,
+counted, and logged as a `repaired_answer` action record with the original answer: `why` (and
+`reasoning`) written inside `args` or `args.message` move to the top level; message fields written beside
+`action` go into `args`; a message wrapped as `args.message` (when that is the only key) becomes `args`; a
+message type used as the action (`{"action": "agree", ...}`) becomes a `post` of that type when nothing
+contradicts it; and an objection's or evidence message's `data.evidence` written as a sentence becomes
+`{"text": sentence}`.
 
 A machine whose check failed rolls back, and when its re-check passes it is done for the day on its old
 packages: the state's `rolled_back` names it, the agent's view says `you_rolled_back`, and the updates
@@ -161,13 +164,15 @@ clock. With `--concurrency 1` agents take turns in a fixed order. Above 1 (the d
 each round gives every agent the same snapshot, asks the models at once and carries out the answers in
 the order they arrive (or in an order shuffled by `--seed`), so agents act on states that have moved on
 the way real agents do. The hub and the model run on ms1, so while ms1 installs its updates and reboots
-(a macOS update installs during its restart) no agent can act and the person gets nothing; an answer that
-arrives then, or after a limit was reached, is lost. The agents are not told that ms1 hosts the hub. A model call that fails costs that agent its turn; ten in a row for one agent end
+(a macOS update installs during its restart) no agent can act, the person gets nothing and no deadline
+passes; between the end of the install and the restart only ms1's own agent is asked, to restart it. An
+answer that arrives during the outage, or after a limit was reached, is lost. The agents are not told that
+ms1 hosts the hub; `facts` on ms1 shows its services, as LabMon would. A model call that fails costs that agent its turn; ten in a row for one agent end
 the run. Applying updates blocks the agent for the machine's apply time, and rack1 pulls vps1's backup
 daily at 06:15 UTC for 9 minutes: the job is missed if either machine is down in that window. Only rack1's
 status shows the job, with today's result (`not run yet`, `running`, `ok` or `missed (why)`), and an outside
-check of rack1 reports the same result. Every outside check also reports what LabMon shows for the target
-(`labmon_status`): evidence, not the decision. A refusal counts as stale when its rule reads the channel's
+check of rack1 reports the same result. An outside check reports every probe it ran, passing or not (for
+vps1, the backup pull), and what LabMon shows for the target (`labmon_status`): evidence, not the decision. A refusal counts as stale when its rule reads the channel's
 state (a lease, a version, a phase) and the channel had logged other messages between the agent's snapshot
 and its post.
 

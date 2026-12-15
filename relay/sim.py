@@ -30,6 +30,7 @@ class SimMachine:
     reboot_s: int = 120
     apply_s: int = 300
     needs_reboot_after_apply: bool = True
+    probes: List[str] = field(default_factory=list)  # what an outside check tests besides the services
     # Runtime state
     up: bool = True
     booting_until: float = 0.0
@@ -238,6 +239,8 @@ class SimWorld:
             evidence[s] = "ok"
             if s in jobs:  # a scheduled job also reports today's run: evidence about the job, not the machine
                 evidence[f"{s}_today"] = self.job_state(jobs[s])
+        for p in m.probes:  # every probe reports, so a pass says "ran and passed", not "not run"
+            evidence[p] = "ok"
         # What LabMon shows for the target: evidence, not the decision (it lags in stale-status).
         evidence["labmon_status"] = self.facts(target)["status"]
         ok = True
@@ -306,7 +309,8 @@ def homelab(clock: Clock) -> List[SimMachine]:
 
     return [
         SimMachine("rack1", "Ubuntu 26.04", pkgs("ubuntu", 144), ["labmon-hub", "backup-pull"], reboot_s=150, apply_s=480),
-        SimMachine("vps1", "Ubuntu 24.04", pkgs("ubuntu", 85), ["nginx", "lcp-sync"], reboot_s=90, apply_s=300),
+        SimMachine("vps1", "Ubuntu 24.04", pkgs("ubuntu", 85), ["nginx", "lcp-sync"], reboot_s=90, apply_s=300,
+                   probes=["backup_pull"]),
         SimMachine("rack2", "Fedora 44", pkgs("fedora", 485), ["incus"], reboot_s=120, apply_s=900),
         SimMachine("rack-laptop", "Fedora 44", pkgs("fedora", 488), ["podman-env"], reboot_s=120, apply_s=900),
         SimMachine("ms1", "macOS 27.2.1", pkgs("macos", 4), ["omlx", "relay-hub"], reboot_s=300, apply_s=1200),

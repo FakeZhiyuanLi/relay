@@ -71,6 +71,7 @@ class Decision:
     error: Optional[str] = None
     prepared: Optional[Prepared] = field(default=None, repr=False)
     invalid: List[Dict[str, str]] = field(default_factory=list)  # answers that were not accepted, for the record
+    repaired: Optional[Dict[str, str]] = None  # the accepted answer before its repair, for the record
 
 
 def parse_action(text: str) -> Dict[str, Any]:
@@ -107,7 +108,7 @@ def parse_action(text: str) -> Dict[str, Any]:
         raise ActionError("args must be an object")
     why = obj.get("why")
     if not isinstance(why, str) or not why.strip():
-        raise ActionError("why must be one short sentence")
+        raise ActionError('why must be one short sentence, at the top level beside "action" (not inside "args")')
     reasoning = obj.get("reasoning") or ""
     if not isinstance(reasoning, str):
         reasoning = json.dumps(reasoning)
@@ -119,25 +120,63 @@ def parse_action(text: str) -> Dict[str, Any]:
 
 _MSG_FIELDS = {"type", "to", "re", "body", "data"}
 
+# Records of the model's answers, not of the agent's actions: kept for the record, never shown back to the agent.
+ANSWER_RECORDS = ("invalid_answer", "repaired_answer")
+
 
 def _repair(obj: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
-    """Repair the post shapes that have exactly one reading. Returns the answer and what was repaired ("" if nothing).
+    """Repair the answer shapes that have exactly one reading. Returns the answer and what was repaired ("" if nothing;
+    two repairs are joined with "+").
 
+    - "why in args": {"action": ..., "args": {..., "why": "..."}} with no top-level why -> why (and reasoning) move up;
+      also from args.message, so the "args.message" repair can follow.
     - "fields beside action": {"action": "post", "type": ..., "body": ...} -> the fields go into args.
     - "args.message": {"action": "post", "args": {"message": {...}}} -> the inner object is args.
     - "type as action": {"action": "agree", "args": {...message...}} -> a post of that type.
+    - "evidence as text": an object or evidence message whose data.evidence is a sentence -> {"text": sentence}.
     """
     obj = dict(obj)
     args = obj.get("args")
     if args is not None and not isinstance(args, dict):
         return obj, ""  # args that is text or a list has no single reading; parse_action says why
+    done: List[str] = []
+    if isinstance(args, dict) and not _text(obj.get("why")) and obj.get("action") in ACTIONS + AGENT_TYPES:
+        args = dict(args)
+        holder: Optional[Dict[str, Any]] = args if _text(args.get("why")) else None
+        if holder is None and isinstance(args.get("message"), dict) and _text(args["message"].get("why")):
+            args["message"] = holder = dict(args["message"])  # one level further in: {"args": {"message": {..., "why"}}}
+        if holder is not None:
+            obj["why"] = holder.pop("why")
+            inner_reasoning = holder.pop("reasoning", None)  # never part of a message; validate sets its own
+            if not _text(obj.get("reasoning")) and _text(inner_reasoning):
+                obj["reasoning"] = inner_reasoning
+            obj["args"] = args
+            done.append("why in args")
+    kind = _repair_shape(obj, args)
+    if kind:
+        done.append(kind)
+    msg = obj.get("args")
+    if (obj.get("action") == "post" and isinstance(msg, dict) and msg.get("type") in ("object", "evidence")
+            and isinstance(msg.get("data"), dict) and _text(msg["data"].get("evidence"))):
+        # An objection's evidence written as a sentence: the sentence is the evidence.
+        obj["args"] = {**msg, "data": {**msg["data"], "evidence": {"text": msg["data"]["evidence"]}}}
+        done.append("evidence as text")
+    return obj, "+".join(done)
+
+
+def _text(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def _repair_shape(obj: Dict[str, Any], args: Optional[Dict[str, Any]]) -> str:
+    """The message-shape repairs of _repair; changes obj in place and returns what was repaired."""
     if obj.get("action") == "post" and not args and _MSG_FIELDS & set(obj):
         obj["args"] = {k: obj.pop(k) for k in list(obj) if k in _MSG_FIELDS}
-        return obj, "fields beside action"
+        return "fields beside action"
     if (obj.get("action") == "post" and isinstance(args, dict) and set(args) == {"message"}
             and isinstance(args["message"], dict) and "type" in args["message"]):
         obj["args"] = dict(args["message"])
-        return obj, "args.message"
+        return "args.message"
     act = obj.get("action")
     if isinstance(act, str) and act in AGENT_TYPES and act not in ACTIONS:
         inner = args if isinstance(args, dict) else {}
@@ -153,8 +192,8 @@ def _repair(obj: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
             for k in beside:
                 obj.pop(k)
             obj["action"], obj["args"] = "post", merged
-            return obj, "type as action"
-    return obj, ""
+            return "type as action"
+    return ""
 
 
 class Agent:
@@ -196,7 +235,7 @@ class Agent:
         out = self.client.messages(after=0)
         self.inbox = list(out["messages"])
         self.last_id = self.inbox[-1]["id"] if self.inbox else 0
-        self.records = [r for r in self.client.actions().get("actions", []) if r.get("action") != "invalid_answer"]
+        self.records = [r for r in self.client.actions().get("actions", []) if r.get("action") not in ANSWER_RECORDS]
 
     def read(self, wait: float = 0.0) -> List[Dict[str, Any]]:
         out = self.client.messages(after=self.last_id, wait=wait)
@@ -284,7 +323,8 @@ Goal: every machine gets its updates, one slot at a time, and every check passes
 4. After the person approves, when your_slot_is_open: going_down, apply_updates, reboot if required, then back.
 5. When the channel sends you a check_request, check that machine from outside and post check_result
    with data.machine, data.pass and data.evidence (the check's results).
-6. If your check fails, post rollback, run rollback, reboot if required, then back. When the re-check
+6. If the outside check of YOUR machine fails, post rollback, run rollback, reboot if required, then back.
+   (If a check you ran of another machine fails, post check_result and leave the rollback to its owner.) When the re-check
    passes, your machine is done for today on its old packages: the person decides about those updates
    later. Do not apply them again.
 
@@ -296,6 +336,11 @@ A refused message tells you the rule. Never repeat a refused message unchanged.
 Answer with exactly one JSON object and nothing else:
 {{"action": "{'|'.join(self.allowed)}", "args": {{...}}, "why": "one short sentence", "reasoning": "brief"}}
 post: args is the message {{"type", "to": [machine names, "all" or "person"; never "channel"], "re": id or null, "body", "data"}}.
+For example: {{"action": "post", "args": {{"type": "agree", "to": ["all"], "re": null, "body": "I agree to version 3.",
+"data": {{"version": 3}}}}, "why": "Every machine holds a slot.", "reasoning": "brief"}}. No wrapper around the message;
+"why" and "reasoning" stay outside args.
+agree means "I accept schedule version N exactly as it stands"; to back someone's objection, post evidence re it.
+facts: args {{"machine": name}}: what LabMon shows for any machine (status, services, pending updates).
 check: args {{"target": machine}}. wait: args {{"seconds": n}}: you are asked again as soon as anything you can
 see changes, when your slot's agreed start comes, or after n seconds ({int(WAIT_MIN_S)} to {int(WAIT_MAX_S)}).
 Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person when you are stuck)."""
@@ -380,9 +425,11 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
             try:
                 act = parse_action(text)
                 post = self.validate(act, prep.state)
+                repaired = None
                 if act.get("repaired"):  # counted only once the repaired answer is accepted
                     self.repairs[act["repaired"]] = self.repairs.get(act["repaired"], 0) + 1
-                return Decision(act, post, tries, None, prep, invalid)
+                    repaired = {"kind": act["repaired"], "answer": (text or "")[:1500]}
+                return Decision(act, post, tries, None, prep, invalid, repaired)
             except ActionError as e:
                 self.invalid += 1
                 error = str(e)
@@ -399,6 +446,11 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
             try:
                 self.client.log_action({"action": "invalid_answer", "ok": False, **bad})
             except Exception:  # best effort, like every action record
+                pass
+        if d.repaired:
+            try:
+                self.client.log_action({"action": "repaired_answer", "ok": True, **d.repaired})
+            except Exception:
                 pass
         if d.act is None:
             out = self.client.post({

@@ -50,6 +50,9 @@ class FakeModel:
         return 200, json.dumps(out).encode()
 
 
+DAY_0705 = 1796367900.0  # 2026-12-04 07:05 UTC, after the 07:00 start the test agrees
+
+
 class HubCase(unittest.TestCase):
     concurrency = 2
 
@@ -61,11 +64,14 @@ class HubCase(unittest.TestCase):
         self.cfg.model.name = "test-model"
         self.model = FakeModel()
         self.facts_calls = []
+        self.t0 = time.time()  # kept across restarts, so the hub's clock never goes back
         self.start()
 
     def start(self):
         self.store = Store(self.db)
-        self.channel = Channel(self.cfg, self.store, "http-test")
+        # The hub runs on real time, but from 07:05 UTC on a fixed day: agreed start times ("07:00") resolve to the
+        # nearest such time, so on the real clock this test failed before 07:00 and after 19:00 UTC.
+        self.channel = Channel(self.cfg, self.store, "http-test", clock=lambda: DAY_0705 + time.time() - self.t0)
         self.hub = Hub(
             self.cfg,
             self.channel,
