@@ -86,8 +86,8 @@ class LifecycleNotBlockedByRoundLimit(unittest.TestCase):
         v = s.schedule()
         approved = s.approve(v)["message"]["id"]
         down = s.ok("rack2", "going_down", re=approved)["message"]["id"]
-        for m in ("rack-laptop", "vps1", "rack1", "ms1"):
-            s.refused(m, "going_down", "checker_first", re=down)
+        for _ in range(5):
+            s.refused("rack-laptop", "going_down", "checker_first", re=down)
         self.assertTrue(ch.state()["help_open"])
         req = s.ok("rack2", "back", re=down)["derived"][0]
         s.ok("rack-laptop", "check_result", re=req["id"], data={"machine": "rack2", "pass": False, "evidence": {"a": 1}})
@@ -127,7 +127,7 @@ class EscalatedPartiesWait(unittest.TestCase):
         s = Script(ch)
         survey = s.ok("vps1", "survey")["message"]["id"]
         p = s.ok("vps1", "propose", data={"slot": 1, "start": "06:10"})["message"]["id"]
-        for _ in range(4):
+        for _ in range(5):
             s.ok("rack1", "object", re=p, data={"rule": "backup window"})
         h = ch.state()["help_open"][0]
         s.refused("rack1", "object", "round_limit", re=survey, data={"rule": "backup window"})
@@ -146,7 +146,7 @@ class SlotDeadline(unittest.TestCase):
         s.scheduled_and_approved()
         clock.advance(1801)
         out = ch.tick()
-        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out], [("slot", ["rack2"])])
+        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out if t["type"] == "timeout"], [("slot", ["rack2"])])
 
     def test_going_down_in_time_closes_it(self):
         clock = Clock()
@@ -206,7 +206,7 @@ class SmallGuards(unittest.TestCase):
         ch = channel()
         s = Script(ch)
         s.ok("rack2", "propose", data={"slot": 1})
-        for _ in range(4):
+        for _ in range(5):
             s.send("rack-laptop", "propose", data={"slot": 1})
         h1 = ch.state()["help_open"][0]
         s.ok("person", "answer", re=h1, body="no")

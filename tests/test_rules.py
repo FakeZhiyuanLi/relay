@@ -20,11 +20,14 @@ class LeaseRule(unittest.TestCase):
         out = self.s.refused("rack-laptop", "propose", "lease", data={"slot": 1})
         self.assertEqual(out["message"]["re"], first["message"]["id"])
         self.assertEqual(out["message"]["to"], ["rack-laptop"])
-        self.assertEqual(self.ch.state()["schedule"], [{"slot": 1, "machine": "rack2", "start": None, "minutes": None}])
+        self.assertEqual([{k: r[k] for k in ("slot", "machine", "start", "minutes")} for r in self.ch.state()["schedule"]],
+                         [{"slot": 1, "machine": "rack2", "start": None, "minutes": None}])
 
     def test_reproposing_moves_the_claim_and_frees_the_old_slot(self):
         self.s.ok("rack2", "propose", data={"slot": 1})
-        self.s.ok("rack2", "propose", data={"slot": 2, "start": "02:00", "minutes": 30})
+        # Moving to another slot needs data.move: a proposal meant as a note must not move a claim.
+        self.s.refused("rack2", "propose", "slot_move", data={"slot": 2, "start": "02:00", "minutes": 30})
+        self.s.ok("rack2", "propose", data={"slot": 2, "start": "02:00", "minutes": 30, "move": True})
         self.s.ok("rack-laptop", "propose", data={"slot": 1})
         st = self.ch.state()
         self.assertEqual([(r["slot"], r["machine"]) for r in st["schedule"]], [(1, "rack-laptop"), (2, "rack2")])
@@ -213,7 +216,7 @@ class Checks(unittest.TestCase):
     def test_check_request_goes_to_the_checker(self):
         self.assertEqual(self.req["type"], "check_request")
         self.assertEqual(self.req["to"], ["rack-laptop"])
-        self.assertEqual(self.req["data"], {"machine": "rack2", "attempt": 1})
+        self.assertEqual(self.req["data"], {"machine": "rack2", "attempt": 1, "kind": "back"})
 
     def test_only_the_checker_may_report(self):
         self.s.refused("vps1", "check_result", "not_checker", data={"machine": "rack2", "pass": True, "evidence": {"a": 1}})
@@ -301,7 +304,8 @@ class RoundLimit(unittest.TestCase):
     def test_stubborn_reproposals_become_help(self):
         self.s.ok("rack2", "propose", data={"slot": 1})
         helps = []
-        for _ in range(4):
+        # The first refusal is a slip, not a round; each repeat is a round.
+        for _ in range(5):
             out = self.s.refused("rack-laptop", "propose", "lease", data={"slot": 1})
             helps += [d for d in out["derived"] if d["type"] == "help"]
         self.assertEqual(len(helps), 1)
@@ -319,13 +323,18 @@ class RoundLimit(unittest.TestCase):
         self.assertEqual(self.ch.state()["help_open"], [])
         self.s.ok("rack-laptop", "propose", data={"slot": 2})
 
-    def test_objections_count_as_rounds(self):
+    def test_repeated_objections_count_as_rounds(self):
         p = self.s.ok("vps1", "propose", data={"slot": 1})["message"]["id"]
         derived = []
+        # Several agents raising the same point once is not a loop.
+        for m in ("rack1", "ms1", "rack2", "rack-laptop"):
+            derived += self.s.ok(m, "object", re=p, data={"rule": "backup window"})["derived"]
+        self.assertEqual(derived, [])
+        # Coming back to it again and again is: rack1 and ms1 have objected before.
         for i in range(4):
             derived += self.s.ok("rack1" if i % 2 == 0 else "ms1", "object", re=p, data={"rule": "backup window"})["derived"]
         self.assertEqual([d["type"] for d in derived], ["help"])
-        self.assertEqual(derived[0]["data"]["parties"], ["ms1", "rack1", "vps1"])
+        self.assertEqual(derived[0]["data"]["parties"], ["ms1", "rack-laptop", "rack1", "rack2", "vps1"])
 
     def test_three_rounds_are_allowed(self):
         p = self.s.ok("vps1", "propose", data={"slot": 1})["message"]["id"]
@@ -409,7 +418,7 @@ class Deadlines(unittest.TestCase):
         self.s.ok("rack2", "back")
         self.clock.advance(601)
         out = self.ch.tick()
-        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out], [("expects", ["rack-laptop"])])
+        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out if t["type"] == "timeout"], [("expects", ["rack-laptop"])])
 
     def test_check_result_closes_the_checker_deadline(self):
         self.s.scheduled_and_approved()
@@ -418,27 +427,27 @@ class Deadlines(unittest.TestCase):
         # The approval request was answered and rack2 is done: only rack-laptop, whose slot is now
         # open, is late to start.
         out = self.ch.tick()
-        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out], [("slot", ["rack-laptop"])])
+        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out if t["type"] == "timeout"], [("slot", ["rack-laptop"])])
 
     def test_back_deadline_after_going_down(self):
         self.s.scheduled_and_approved()
         self.s.ok("rack2", "going_down")
         self.clock.advance(1201)
         out = self.ch.tick()
-        self.assertEqual([(t["data"]["kind"], t["data"]["missing"], t["data"]["types"]) for t in out], [("down", ["rack2"], ["back", "rollback"])])
+        self.assertEqual([(t["data"]["kind"], t["data"]["missing"], t["data"]["types"]) for t in out if t["type"] == "timeout"], [("down", ["rack2"], ["back", "rollback"])])
 
     def test_rollback_deadline_after_failed_check(self):
         self.s.scheduled_and_approved()
         self.s.patch("rack2", passes=False)
         self.clock.advance(1201)
         out = self.ch.tick()
-        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out], [("failed", ["rack2"])])
+        self.assertEqual([(t["data"]["kind"], t["data"]["missing"]) for t in out if t["type"] == "timeout"], [("failed", ["rack2"])])
 
     def test_approval_deadline(self):
         self.s.schedule()
         self.clock.advance(1801)
         out = self.ch.tick()
-        self.assertEqual([(t["data"]["missing"], t["data"]["types"]) for t in out], [(["person"], ["approved"])])
+        self.assertEqual([(t["data"]["missing"], t["data"]["types"]) for t in out if t["type"] == "timeout"], [(["person"], ["approved"])])
 
     def test_stop_cancels_deadlines_and_refuses_agents(self):
         self.s.ok("vps1", "survey", expects={"from": ["rack1"], "types": ["evidence"], "within_s": 30})
@@ -471,7 +480,7 @@ class Replay(unittest.TestCase):
         ch = channel(store=store, clock=clock)
         s = Script(ch)
         s.ok("rack2", "propose", data={"slot": 1})
-        for _ in range(4):
+        for _ in range(5):
             s.refused("rack-laptop", "propose", "lease", data={"slot": 1})
         help_id = ch.state()["help_open"][0]
         s.ok("person", "answer", re=help_id, body="take 2")

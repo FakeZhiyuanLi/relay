@@ -22,6 +22,7 @@ AGENT_TYPES = (
     "check_result",
     "rollback",
     "help",
+    "note",
 )
 CHANNEL_TYPES = ("check_request", "refused", "timeout", "approve_request", "help")
 PERSON_TYPES = ("approved", "answer", "stop")
@@ -209,6 +210,15 @@ def _check_data(mtype: str, data: Dict[str, Any], machine_count: int) -> None:
             raise InvalidMessage("data.evidence must be an object")
         if "rule" in data and not isinstance(data["rule"], str):
             raise InvalidMessage("data.rule must be text")
+        if "version" in data and (not _int(data["version"]) or data["version"] < 1):
+            raise InvalidMessage("data.version must be a schedule version")
+    elif mtype == "note":
+        minutes = data.get("minutes")
+        if minutes is not None and (not _int(minutes) or not (1 <= minutes <= 1440)):
+            raise InvalidMessage("data.minutes must be an integer from 1 to 1440")
+    elif mtype == "answer":
+        if data.get("decision") not in (None, "wait", "skip"):
+            raise InvalidMessage('data.decision must be "wait" or "skip"')
 
 
 def has_evidence(data: Dict[str, Any]) -> bool:

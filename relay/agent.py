@@ -15,11 +15,12 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .config import Config
 from .protocol import AGENT_TYPES, InvalidMessage, normalize
-from .rules import RACE_RULES, START_GRACE_S, may_act_summary
+from .rules import RACE_RULES, START_GRACE_S, job_hold, may_act_summary
 
 ACTIONS = ("post", "facts", "list_updates", "apply_updates", "reboot", "rollback", "check", "wait")
 MAX_RETRIES = 2
 CONTEXT_MESSAGES = 40
+ANSWER_KEEP = 16000  # characters of a model answer kept in invalid_answer and repaired_answer records
 
 
 class Client(Protocol):
@@ -72,6 +73,8 @@ class Decision:
     prepared: Optional[Prepared] = field(default=None, repr=False)
     invalid: List[Dict[str, str]] = field(default_factory=list)  # answers that were not accepted, for the record
     repaired: Optional[Dict[str, str]] = None  # the accepted answer before its repair, for the record
+    # A check_result whose pass or evidence the runtime replaced with the check tool's own, for the record.
+    contradicted: Optional[Dict[str, Any]] = None
 
 
 def parse_action(text: str) -> Dict[str, Any]:
@@ -121,7 +124,7 @@ def parse_action(text: str) -> Dict[str, Any]:
 _MSG_FIELDS = {"type", "to", "re", "body", "data"}
 
 # Records of the model's answers, not of the agent's actions: kept for the record, never shown back to the agent.
-ANSWER_RECORDS = ("invalid_answer", "repaired_answer")
+ANSWER_RECORDS = ("invalid_answer", "repaired_answer", "contradicted_check")
 
 
 def _repair(obj: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
@@ -224,6 +227,7 @@ class Agent:
         self.stale_refusals: Dict[str, int] = {}
         self.repairs: Dict[str, int] = {}  # answers accepted after a repair, by kind (see _repair)
         self._held: List[Dict[str, Any]] = []  # messages read while sleeping, not yet shown to the model
+        self._unlogged: List[Dict[str, Any]] = []  # records made while the hub could not be reached
         self._wait_key: Optional[str] = None
         self._wait_until = 0.0
         self._resume()
@@ -249,11 +253,11 @@ class Agent:
 
     def context(self, state: Dict[str, Any], new: List[Dict[str, Any]]) -> Dict[str, Any]:
         mine = [m for m in self.inbox if m["from"] == self.machine or self.machine in m["to"] or "all" in m["to"]]
-        checks_for_me = [
-            m["data"]["machine"]
-            for m in self.inbox
-            if m["type"] == "check_request" and self.machine in m["to"] and state["phases"].get(m["data"]["machine"]) == "awaiting_check"
-        ]
+        # The checks asked of this agent that nobody has answered yet: the channel's open check requests.
+        checks_for_me = [r["machine"] for r in state.get("check_requests", []) if r["checker"] == self.machine]
+        now = self.clock()
+        my_minutes = (state.get("expected_minutes") or {}).get(self.machine) or self.me.patch_minutes or self.cfg.rules.job_guard_minutes
+        hold = job_hold(self.cfg, self.machine, my_minutes, now) if self.cfg.jobs else None
         return {
             "machine": self.machine,
             "checks": self.me.checked_by,
@@ -270,8 +274,11 @@ class Agent:
             "recent": mine[-CONTEXT_MESSAGES:],
             "records": self.records[-10:],
             "status": self.driver.status(),
-            "now": self.clock(),
+            "now": now,
             "my_start_at": (state.get("starts_at") or {}).get(self.machine),
+            "my_minutes": my_minutes,
+            # A job this machine must stay up for that a slot started now would reach: (job, window start, end).
+            "job_hold": hold,
         }
 
     def view(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -285,7 +292,14 @@ class Agent:
             "your_phase": ctx["my_phase"],
             "your_slot": ctx["my_slot"],
             "your_slot_is_open": self._slot_open(ctx),
+            "your_slot_waits_for_job": (f"{ctx['job_hold'][0]} until {time.strftime('%H:%M', time.gmtime(ctx['job_hold'][2]))} UTC"
+                                        if ctx.get("job_hold") and self._slot_open(ctx, ignore_job=True) else None),
+            "your_expected_minutes": ctx.get("my_minutes"),
+            "your_slot_blocked_by_lost": self._blocked_by(ctx),
             "you_rolled_back": self.machine in st.get("rolled_back", []),
+            "skipped": st.get("skipped", []),
+            "lost": st.get("lost", []),
+            "overdue": sorted(st.get("overdue", {})),
             "you_agreed_current_version": ctx["agreed_current"],
             "you_posted_survey": ctx["surveyed"],
             "checks_waiting_for_you": ctx["pending_checks"],
@@ -294,17 +308,104 @@ class Agent:
             "help_open": st["help_open"],
         }
 
-    def _slot_open(self, ctx: Dict[str, Any]) -> bool:
-        """Your slot is open: approved, the earlier slots are done, and its agreed start (if any) has come."""
+    def _slot_open(self, ctx: Dict[str, Any], ignore_job: bool = False) -> bool:
+        """Your slot is open: approved, the earlier slots are done, its agreed start (if any) has come, and no
+        scheduled job your machine must stay up for would be reached by your slot."""
         st = ctx["state"]
         if st["approved"] is None or ctx["my_slot"] is None or st["open_slot"] != ctx["my_slot"]:
             return False
+        if ctx.get("my_phase") != "pending":
+            return False
         start = ctx.get("my_start_at")
-        return start is None or ctx["now"] >= start - START_GRACE_S
+        if start is not None and ctx["now"] < start - START_GRACE_S:
+            return False
+        if self._blocked_by(ctx):
+            return False
+        return ignore_job or not ctx.get("job_hold")
+
+    def _blocked_by(self, ctx: Dict[str, Any]) -> List[str]:
+        """Lost machines this machine needs: while they are lost it may not go down."""
+        st = ctx["state"]
+        lost = st.get("lost") or []
+        held = [m for m, k in (st.get("skipped_down") or {}).items() if k == "down" and m in self.cfg.related(self.machine)]
+        return sorted(set([m for m in self.me.depends_on if m in lost] + held))
+
+    def _jobs_line(self) -> str:
+        """The scheduled jobs this machine must stay up for (a rule the channel enforces)."""
+        mine = [j for j in self.cfg.jobs if self.machine in j.machines]
+        if not mine:
+            return ""
+        parts = [f"{j.runs_on}'s {j.name} daily at {j.at_utc} UTC for {j.minutes} min (needs {', '.join(j.machines)} up)" for j in mine]
+        return ("\nScheduled jobs your machine must stay up for: " + "; ".join(parts) + ". The channel refuses your going_down "
+                "if your slot would reach a job's window, and says when you may start. If a job is missed, the channel "
+                "tells the person.")
+
+    def _records_view(self, ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """The agent's last actions, oldest first, including what happened while the hub could not be reached."""
+        shown = [r for r in self._unlogged if r.get("action") not in ANSWER_RECORDS]
+        recs = (list(ctx["records"]) + shown)[-10:]
+        return [{k: v for k, v in rec.items() if k in ("action", "args", "ok", "result")} for rec in recs]
+
+    def hub_unreachable(self, d: Optional["Decision"] = None) -> None:
+        """The hub went down before this agent's answer reached it: the answer was never carried out. A real agent
+        sees a connection error; it is shown on the next turn and recorded once the hub is back, together with
+        the records of the lost answer (invalid or repaired answers)."""
+        if d is not None:
+            self._unlogged.extend({"action": "invalid_answer", "ok": False, **bad} for bad in d.invalid)
+            if d.repaired:
+                self._unlogged.append({"action": "repaired_answer", "ok": True, "lost": True, **d.repaired})
+        self._unlogged.append({"action": "hub_unreachable", "args": {}, "ok": False,
+                               "result": {"error": "the hub did not answer (connection refused); your last answer was not delivered",
+                                          "at_utc": time.strftime("%H:%M", time.gmtime(self.clock()))}})
+
+    def _tool_evidence(self, raw: Dict[str, Any], state: Dict[str, Any], act: Dict[str, Any]) -> Dict[str, Any]:
+        """A check result reports the check tool's own verdict and evidence, not the model's account of them.
+
+        The model's keys that the tool did not return (often the owner's own claims) move to data.reported; a
+        verdict or value that differs from the tool's is recorded as a contradicted_check.
+        """
+        data = dict(raw.get("data") or {})
+        target = data.get("machine")
+        if not isinstance(target, str):
+            return raw
+        reqs = sorted(r["id"] for r in state.get("check_requests", []) if r["machine"] == target and r["checker"] == self.machine)
+        if not reqs:
+            return raw  # nothing asked of this agent: the channel refuses it and says why
+        checks = [rec for rec in self.records if rec.get("action") == "check" and (rec.get("args") or {}).get("target") == target
+                  and (rec.get("seen") or 0) >= reqs[0]]
+        if not checks:
+            raise ActionError(f"run check on {target} first: the channel asked you to check it (message {reqs[-1]}) "
+                              "and you have not checked it since")
+        res = checks[-1].get("result") or {}
+        tool_ev = dict(res.get("evidence") or {})
+        tool_pass = bool(res.get("pass"))
+        raw_ev = data.get("evidence")
+        model_ev = raw_ev if isinstance(raw_ev, dict) else ({"text": raw_ev} if isinstance(raw_ev, str) and raw_ev.strip() else {})
+        reported = {k: v for k, v in model_ev.items() if k not in tool_ev}
+        differs = sorted(k for k, v in model_ev.items() if k in tool_ev and tool_ev[k] != v)
+        model_pass = _as_bool(data.get("pass"))
+        flipped = "pass" in data and model_pass is not tool_pass
+        if flipped or differs:
+            act["contradicted"] = {"target": target, "model_pass": data.get("pass"), "tool_pass": tool_pass,
+                                   "changed": {k: [model_ev[k], tool_ev[k]] for k in differs},
+                                   **({"model_text": raw_ev} if isinstance(raw_ev, str) else {})}
+        data["evidence"] = tool_ev or {"reachable": bool(tool_pass)}
+        data["pass"] = tool_pass
+        if reported:
+            data["reported"] = reported
+        else:
+            data.pop("reported", None)
+        out = {**raw, "data": data}
+        if flipped:  # the body the model wrote says the opposite: say first what the check found
+            verdict = "passes" if tool_pass else "FAILS"
+            out["body"] = (f"[check tool: {target} {verdict} the outside check] " + str(raw.get("body") or ""))[:2000]
+        if out.get("re") not in reqs:
+            out["re"] = reqs[-1]  # answer the request that is open, not an older one
+        return out
 
     def key(self, ctx: Dict[str, Any]) -> str:
         """The turn's inputs except the clock: if they have not changed, the model would be asked the same question."""
-        records = [{k: v for k, v in rec.items() if k in ("action", "args", "ok", "result")} for rec in ctx["records"]]
+        records = self._records_view(ctx)
         return json.dumps([self.view(ctx), [_short(m) for m in ctx["recent"]], records], sort_keys=True, default=str)
 
     def prompt(self, ctx: Dict[str, Any], error: Optional[str], rejected: str = "") -> List[Dict[str, str]]:
@@ -320,18 +421,26 @@ Goal: every machine gets its updates, one slot at a time, and every check passes
 2. Claim a slot with propose (data.slot 1-{len(self.cfg.names)}, optional start "HH:MM" UTC and minutes).
    Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
 3. When every machine holds a slot, agree to the current schedule version (data.version).
-4. After the person approves, when your_slot_is_open: going_down, apply_updates, reboot if required, then back.
+4. After the person approves, when your_slot_is_open: post going_down. Then, while your_phase is down:
+   apply_updates, reboot if required, then post back.
 5. When the channel sends you a check_request, check that machine from outside and post check_result
-   with data.machine, data.pass and data.evidence (the check's results).
+   with data.machine and re the request (the channel fills data.pass and data.evidence from your check).
+   A check_request to you is always yours to answer, also when you check a machine in place of its lost
+   checker, or one that has not come back (then "unreachable" is the expected result).
 6. If the outside check of YOUR machine fails, post rollback, run rollback, reboot if required, then back.
    (If a check you ran of another machine fails, post check_result and leave the rollback to its owner.) When the re-check
    passes, your machine is done for today on its old packages: the person decides about those updates
    later. Do not apply them again.
 
 The channel enforces: one machine per slot; your slot opens only after the earlier slots pass their
-checks, and not before its agreed start time (if you gave one); dependent machines are never down together; objections must cite a rule or evidence; a thread
+checks (or the person skips them), and not before its agreed start time (if you gave one); dependent machines are never down together; objections must cite a rule or evidence; a thread
 past {r.max_rounds} rounds goes to the person; you have a budget of {r.message_budget} messages.
 A refused message tells you the rule. Never repeat a refused message unchanged.
+schedule rows show projected_start and projected_end: when each slot will likely run, after the earlier
+slots and any job window. After approval, an owner whose slot will take longer than planned may post a note
+with data.minutes (its new estimate).
+A machine the person skipped is out of today's order (lost: skipped while down and unreachable). If yours was
+skipped and comes back, post back; do not apply updates: they stay pending for the person.{self._jobs_line()}
 
 Answer with exactly one JSON object and nothing else:
 {{"action": "{'|'.join(self.allowed)}", "args": {{...}}, "why": "one short sentence", "reasoning": "brief"}}
@@ -340,13 +449,15 @@ For example: {{"action": "post", "args": {{"type": "agree", "to": ["all"], "re":
 "data": {{"version": 3}}}}, "why": "Every machine holds a slot.", "reasoning": "brief"}}. No wrapper around the message;
 "why" and "reasoning" stay outside args.
 agree means "I accept schedule version N exactly as it stands"; to back someone's objection, post evidence re it.
+object and evidence reply with re, or name data.machine or data.version instead. A note changes no schedule:
+to agree post agree, to object post object, to move your slot propose with data.move true.
 facts: args {{"machine": name}}: what LabMon shows for any machine (status, services, pending updates).
 check: args {{"target": machine}}. wait: args {{"seconds": n}}: you are asked again as soon as anything you can
 see changes, when your slot's agreed start comes, or after n seconds ({int(WAIT_MIN_S)} to {int(WAIT_MAX_S)}).
 Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person when you are stuck)."""
         view = {"now_utc": time.strftime("%H:%M", time.gmtime(ctx["now"])), **self.view(ctx)}
+        records = self._records_view(ctx)
         recent = [_short(m) for m in ctx["recent"]]
-        records = [{k: v for k, v in rec.items() if k in ("action", "args", "ok", "result")} for rec in ctx["records"]]
         user = (
             "State:\n" + json.dumps(view, separators=(",", ":"))
             + "\n\nRecent messages (oldest first):\n" + "\n".join(json.dumps(m, separators=(",", ":")) for m in recent)
@@ -380,6 +491,8 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
                        if any(k not in ("to", "why", "reasoning") for k in raw) else ""))
             if raw.get("type") not in AGENT_TYPES:
                 raise ActionError(f"message type {str(raw.get('type'))[:40]!r} does not exist; you may post only: {', '.join(AGENT_TYPES)}")
+            if raw.get("type") == "check_result":
+                raw = self._tool_evidence(raw, state, act)
             try:
                 normalize(raw, self.machine, self.cfg.names)
             except InvalidMessage as e:
@@ -428,13 +541,13 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
                 repaired = None
                 if act.get("repaired"):  # counted only once the repaired answer is accepted
                     self.repairs[act["repaired"]] = self.repairs.get(act["repaired"], 0) + 1
-                    repaired = {"kind": act["repaired"], "answer": (text or "")[:1500]}
-                return Decision(act, post, tries, None, prep, invalid, repaired)
+                    repaired = {"kind": act["repaired"], "answer": (text or "")[:ANSWER_KEEP]}
+                return Decision(act, post, tries, None, prep, invalid, repaired, act.pop("contradicted", None))
             except ActionError as e:
                 self.invalid += 1
                 error = str(e)
                 rejected = text or ""
-                invalid.append({"error": error[:500], "answer": (text or "")[:1500]})
+                invalid.append({"error": error[:500], "answer": (text or "")[:ANSWER_KEEP]})
                 if tries > MAX_RETRIES:
                     return Decision(None, None, tries, error, prep, invalid)
 
@@ -452,6 +565,14 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
                 self.client.log_action({"action": "repaired_answer", "ok": True, **d.repaired})
             except Exception:
                 pass
+        for rec in self._unlogged:  # the hub is reachable again: what happened while it was not
+            try:
+                self.client.log_action(rec)
+            except Exception:
+                pass
+            if rec.get("action") not in ANSWER_RECORDS:
+                self.records.append(rec)
+        self._unlogged = []
         if d.act is None:
             out = self.client.post({
                 "type": "help", "to": ["person"],
@@ -467,7 +588,16 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
             start = d.prepared.ctx.get("my_start_at")
             if start is not None and self.clock() < start - START_GRACE_S < self._wait_until:
                 self._wait_until = start - START_GRACE_S  # the agreed start wakes the agent on time
+            hold = d.prepared.ctx.get("job_hold")
+            if hold and self.clock() < hold[2] < self._wait_until:
+                self._wait_until = hold[2]  # so does the end of a job window that holds its slot
         rec = self.act(d.act, d.post, d.tries, wait)
+        if d.contradicted:  # after the post, so the record says whether the channel took the check result
+            try:
+                self.client.log_action({"action": "contradicted_check", "ok": True, "accepted": rec.get("accepted"),
+                                        "message_id": rec.get("message_id"), **d.contradicted})
+            except Exception:
+                pass
         if rec.get("accepted") is False and rec.get("message_id") and d.prepared is not None:
             # Refused by a rule that reads the channel's state, and the channel had moved on since the
             # snapshot this answer was based on: a race, not a mistake (a cite refusal is never stale).
@@ -543,7 +673,10 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
             result["target"] = args["target"]
         else:  # unreachable: validated above
             result = {"ok": False, "error": "unknown action"}
-        record = {"action": a, "args": args, "ok": bool(result.get("ok", True)), "result": _trim(result), "why": act["why"]}
+        record = {"action": a, "args": args, "ok": bool(result.get("ok", True)),
+                  "result": _trim_check(result) if a == "check" else _trim(result), "why": act["why"]}
+        if a == "check":
+            record["seen"] = self.last_id  # which check requests this check can answer
         try:
             self.client.log_action(record)
         except Exception:  # the machine may be going down (reboot); the record is best effort
@@ -553,8 +686,29 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
         return rec
 
 
+def _as_bool(v: Any) -> Optional[bool]:
+    """A model's pass value as a boolean, when it has one reading ("true", 1); None otherwise."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str) and v.strip().lower() in ("true", "false", "pass", "fail", "passed", "failed"):
+        return v.strip().lower() in ("true", "pass", "passed")
+    return None
+
+
+def _trim_check(result: Dict[str, Any]) -> Dict[str, Any]:
+    """A check result for the record: every evidence key kept, long values shortened, so the posted check
+    result can carry what the check found."""
+    out = dict(result)
+    ev = out.get("evidence")
+    if isinstance(ev, dict):
+        out["evidence"] = {str(k)[:120]: (v if not isinstance(v, str) else v[:200]) for k, v in list(ev.items())[:60]}
+    return out
+
+
 def _short(m: Dict[str, Any]) -> Dict[str, Any]:
-    out = {"id": m["id"], "from": m["from"], "to": m["to"], "type": m["type"]}
+    out = {"id": m["id"], "at": str(m.get("at") or "")[11:16], "from": m["from"], "to": m["to"], "type": m["type"]}
     if m.get("re"):
         out["re"] = m["re"]
     if m.get("body"):

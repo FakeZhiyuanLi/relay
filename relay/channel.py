@@ -36,7 +36,7 @@ class ConfigMismatch(RuntimeError):
 
 
 def _pinned(cfg: Config) -> Dict[str, Any]:
-    return {"machines": [vars(m) for m in cfg.machines], "rules": vars(cfg.rules)}
+    return {"machines": [vars(m) for m in cfg.machines], "rules": vars(cfg.rules), "jobs": [vars(j) for j in cfg.jobs]}
 
 
 class Channel:
@@ -109,6 +109,9 @@ class Channel:
                 raise ChannelClosed("the hub is shutting down")
             try:
                 msg = normalize(raw, sender, self.cfg.names)
+                # An objection or evidence that names a machine or a schedule version instead of a message
+                # replies to that machine's claim or that version's proposal; the log keeps a plain re.
+                msg["re"] = self.referee.resolve_re(msg)
                 refusal = self.referee.check(msg, now=self.clock())
             except InvalidMessage as e:
                 self._reject(sender, str(e), raw)

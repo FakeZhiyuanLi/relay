@@ -35,6 +35,8 @@ class Machine:
     actions: List[str] = field(default_factory=list)
     # Outside checks its checker runs: "tcp:HOST:PORT", "https://URL", "cmd:COMMAND" (on the checker).
     checks: List[str] = field(default_factory=list)
+    # Expected minutes to apply the updates and restart, from the last patch day (0 = unknown).
+    patch_minutes: int = 0
 
 
 @dataclass
@@ -47,6 +49,27 @@ class Rules:
     back_within_s: int = 2700
     approve_within_s: int = 3600
     slot_within_s: int = 1800
+    # A machine that missed its `back` deadline: how long one more wait lasts when the person says "wait".
+    overdue_wait_s: int = 900
+    # Minutes assumed for a slot with no agreed minutes and no patch_minutes, when checking job windows.
+    job_guard_minutes: int = 30
+    # Machines whose slots the person fixed: they take the last slots, in this order (empty: agents choose).
+    last_slots: List[str] = field(default_factory=list)
+
+
+@dataclass
+class Job:
+    """A daily job on one machine that needs other machines up for its whole window."""
+
+    name: str
+    runs_on: str
+    at_utc: str  # "HH:MM"
+    minutes: int
+    needs: List[str] = field(default_factory=list)
+
+    @property
+    def machines(self) -> List[str]:
+        return [self.runs_on] + [n for n in self.needs if n != self.runs_on]
 
 
 @dataclass
@@ -87,6 +110,7 @@ class ConsoleCfg:
 class Config:
     machines: List[Machine]
     rules: Rules = field(default_factory=Rules)
+    jobs: List[Job] = field(default_factory=list)
     model: ModelCfg = field(default_factory=ModelCfg)
     labmon: LabMonCfg = field(default_factory=LabMonCfg)
     hub: HubCfg = field(default_factory=HubCfg)
@@ -124,7 +148,7 @@ def _take(section: Dict[str, Any], cls: Any, where: str) -> Any:
 
 
 def from_dict(raw: Dict[str, Any]) -> Config:
-    allowed = {"machine", "rules", "model", "labmon", "hub", "console"}
+    allowed = {"machine", "rules", "model", "labmon", "hub", "console", "job"}
     extra = sorted(set(raw) - allowed)
     if extra:
         raise ConfigError("unknown sections: " + ", ".join(extra))
@@ -132,9 +156,13 @@ def from_dict(raw: Dict[str, Any]) -> Config:
     if not isinstance(machines_raw, list) or not machines_raw:
         raise ConfigError("the config needs at least one [[machine]]")
     machines = [_take(m, Machine, "machine") for m in machines_raw]
+    jobs_raw = raw.get("job") or []
+    if not isinstance(jobs_raw, list):
+        raise ConfigError("[[job]] must be a list of tables")
     cfg = Config(
         machines=machines,
         rules=_take(raw.get("rules", {}), Rules, "rules"),
+        jobs=[_take(j, Job, "job") for j in jobs_raw],
         model=_take(raw.get("model", {}), ModelCfg, "model"),
         labmon=_take(raw.get("labmon", {}), LabMonCfg, "labmon"),
         hub=_take(raw.get("hub", {}), HubCfg, "hub"),
@@ -165,6 +193,28 @@ def validate(cfg: Config) -> None:
     for k in ("check_within_s", "back_within_s", "approve_within_s", "slot_within_s"):
         if getattr(r, k) < 5:
             raise ConfigError(f"[rules] {k} must be at least 5 seconds")
+    for m in cfg.machines:
+        if not isinstance(m.patch_minutes, int) or not (0 <= m.patch_minutes <= 1440):
+            raise ConfigError(f"{m.name}: patch_minutes must be 0 to 1440")
+    for k in ("overdue_wait_s",):
+        if getattr(r, k) < 5:
+            raise ConfigError(f"[rules] {k} must be at least 5 seconds")
+    if not (1 <= r.job_guard_minutes <= 1440):
+        raise ConfigError("[rules] job_guard_minutes must be 1 to 1440")
+    if len(set(r.last_slots)) != len(r.last_slots) or any(x not in names for x in r.last_slots):
+        raise ConfigError("[rules] last_slots must name distinct machines")
+    seen = set()
+    for j in cfg.jobs:
+        if not j.name or j.name in seen:
+            raise ConfigError(f"job names must be unique and not empty: {j.name!r}")
+        seen.add(j.name)
+        if j.runs_on not in names or any(n not in names for n in j.needs):
+            raise ConfigError(f"job {j.name}: runs_on and needs must name machines")
+        if not isinstance(j.at_utc, str) or len(j.at_utc) != 5 or j.at_utc[2] != ":" or not (
+                j.at_utc[:2].isdigit() and j.at_utc[3:].isdigit() and int(j.at_utc[:2]) < 24 and int(j.at_utc[3:]) < 60):
+            raise ConfigError(f"job {j.name}: at_utc must be HH:MM")
+        if not isinstance(j.minutes, int) or not (1 <= j.minutes <= 1440):
+            raise ConfigError(f"job {j.name}: minutes must be 1 to 1440")
     if cfg.console.reasoning not in REASONING_MODES:
         raise ConfigError("[console] reasoning must be one of " + ", ".join(REASONING_MODES))
     if cfg.model.concurrency < 1:

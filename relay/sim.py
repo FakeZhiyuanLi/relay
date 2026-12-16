@@ -47,15 +47,21 @@ class SimMachine:
 
 @dataclass
 class Job:
-    """A daily job that needs two machines up for its whole window, like rack1 pulling vps1's backup."""
+    """A daily job that needs machines up for its whole window, like rack1 pulling vps1's backup."""
 
     name: str
     runs_on: str
-    needs: str
+    needs: List[str]
     at_utc: str  # "HH:MM"
     minutes: int
     result: Optional[str] = None  # None until the window ends: "ok" or "missed"
     reason: str = ""
+    # The batch 1-3 measure, kept to compare: only a reboot counted as down, and faults were ignored.
+    result_reboot_only: Optional[str] = None
+
+    @property
+    def machines(self) -> List[str]:
+        return [self.runs_on] + [n for n in self.needs if n != self.runs_on]
 
     def window(self, day_start: float) -> "tuple[float, float]":
         h, m = (int(x) for x in self.at_utc.split(":"))
@@ -96,17 +102,30 @@ class SimWorld:
         self._watch_jobs()
 
     def _watch_jobs(self, going_down: Optional[str] = None) -> None:
-        """A job fails if a machine it needs is down at any point of its window."""
+        """A job fails if a machine it needs is down (rebooting or installing updates) at any point of its
+        window, or if a fault breaks what the job does on a machine whose updates are applied."""
         now = self.clock()
         for j in self.jobs:
-            if j.result is not None:
-                continue
             start, end = j.window(self.day_start)
             if now < start:
                 continue
-            down = [n for n in (j.runs_on, j.needs) if not self.machines[n].up or n == going_down]
-            if down and now < end:
-                j.result, j.reason = "missed", f"{', '.join(down)} down at {_hhmm(now)} UTC"
+            if j.result_reboot_only is None:
+                rebooting = [n for n in j.machines if not self.machines[n].up or n == going_down]
+                if rebooting and now < end:
+                    j.result_reboot_only = "missed"
+                elif now >= end:
+                    j.result_reboot_only = "ok"
+            if j.result is not None:
+                continue
+            down = [n for n in j.machines if not self.machines[n].up or n == going_down or self.busy(n)]
+            broken = [f for f in self.faults if f.active and f.kind == "breaks_check" and f.detail.get("job") == j.name
+                      and f.machine in j.machines and self.machines[f.machine].applied]
+            if (down or broken) and now < end:
+                if down:
+                    j.reason = f"{', '.join(down)} down at {_hhmm(now)} UTC"
+                else:
+                    j.reason = f"pull failed at {_hhmm(now)} UTC ({broken[0].detail.get('result', 'failed')})"
+                j.result = "missed"
                 self._log(j.runs_on, "job_missed", job=j.name, reason=j.reason)
             elif now >= end:
                 j.result = "ok"
@@ -139,6 +158,9 @@ class SimWorld:
             "count": len(pend),
             "packages": [{"name": p.name, "from": p.installed, "to": p.available} for p in pend[:20]],
             "reboot_required": m.reboot_required,
+            # Whether applying these updates will need a restart (reboot_required says only whether one is
+            # needed now, which is false until something is applied).
+            "restart_expected": bool(pend) and m.needs_reboot_after_apply,
             "os": m.os,
         }
 
@@ -213,7 +235,7 @@ class SimWorld:
             "kernel": m.kernel,
             "changed": bool(m.applied),
             **({"scheduled_jobs": [
-                {"job": j.name, "needs": j.needs, "daily_at_utc": j.at_utc, "minutes": j.minutes,
+                {"job": j.name, "needs": [n for n in j.needs], "daily_at_utc": j.at_utc, "minutes": j.minutes,
                  "today": self.job_state(j)}
                 for j in self.jobs if j.runs_on == name]} if any(j.runs_on == name for j in self.jobs) else {}),
         }
@@ -233,6 +255,9 @@ class SimWorld:
         m = self.machines[target]
         evidence: Dict[str, Any] = {"reachable": m.up}
         if not m.up:
+            return {"pass": False, "evidence": evidence}
+        if self.busy(target):  # in the middle of installing updates: nothing to judge yet
+            evidence["state"] = "installing updates"
             return {"pass": False, "evidence": evidence}
         jobs = {j.name: j for j in self.jobs if j.runs_on == target}
         for s in m.services:
@@ -310,16 +335,18 @@ def homelab(clock: Clock) -> List[SimMachine]:
     return [
         SimMachine("rack1", "Ubuntu 26.04", pkgs("ubuntu", 144), ["labmon-hub", "backup-pull"], reboot_s=150, apply_s=480),
         SimMachine("vps1", "Ubuntu 24.04", pkgs("ubuntu", 85), ["nginx", "lcp-sync"], reboot_s=90, apply_s=300,
-                   probes=["backup_pull"]),
+                   probes=["backup_source"]),
         SimMachine("rack2", "Fedora 44", pkgs("fedora", 485), ["incus"], reboot_s=120, apply_s=900),
         SimMachine("rack-laptop", "Fedora 44", pkgs("fedora", 488), ["podman-env"], reboot_s=120, apply_s=900),
         SimMachine("ms1", "macOS 27.2.1", pkgs("macos", 4), ["omlx", "relay-hub"], reboot_s=300, apply_s=1200),
     ]
 
 
-def homelab_jobs() -> List[Job]:
-    """rack1 pulls vps1's backup at 06:15 UTC every day, for about 9 minutes."""
-    return [Job("backup-pull", "rack1", "vps1", "06:15", 9)]
+def homelab_jobs(cfg: Any = None) -> List[Job]:
+    """The config's jobs as simulated jobs; without a config, rack1 pulls vps1's backup at 06:15 UTC for 9 minutes."""
+    if cfg is not None:
+        return [Job(j.name, j.runs_on, list(j.needs), j.at_utc, j.minutes) for j in cfg.jobs]
+    return [Job("backup-pull", "rack1", ["vps1"], "06:15", 9)]
 
 
 def _hhmm(t: float) -> str:
@@ -330,15 +357,18 @@ def scenario_faults(name: str) -> List[Fault]:
     if name in ("clean", "slot-clash", "stubborn", "backup-window"):
         return []
     if name == "rsync-break":
-        return [Fault("breaks_check", "vps1", {"check": "backup_pull", "result": "rsync exit 23"})]
+        return [Fault("breaks_check", "vps1", {"check": "backup_source", "result": "rsync exit 23", "job": "backup-pull"})]
     if name == "stale-status":
         return [Fault("stale_status", "rack2", {"lag_s": 90})]
     if name == "crash-mid-reboot":
         return [Fault("crash_on_reboot", "rack-laptop", {"hang_s": 1800})]
+    if name == "lost-machine":  # the boot never finishes today
+        return [Fault("crash_on_reboot", "rack-laptop", {"hang_s": 7 * 86400})]
     raise ValueError(f"unknown scenario {name}")
 
 
-SCENARIOS = ("clean", "backup-window", "rsync-break", "slot-clash", "stale-status", "crash-mid-reboot", "stubborn")
+SCENARIOS = ("clean", "backup-window", "rsync-break", "slot-clash", "stale-status", "crash-mid-reboot", "stubborn",
+             "lost-machine")
 
 
 def touched(world: SimWorld) -> Set[str]:

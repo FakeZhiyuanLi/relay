@@ -13,18 +13,25 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .config import Config
+from .config import Config, Job
 from .protocol import AGENT_TYPES, ALL, CHANNEL, PERSON, PERSON_TYPES, InvalidMessage, has_evidence
 
 PENDING, DOWN, AWAITING_CHECK, FAILED, DONE = "pending", "down", "awaiting_check", "failed", "done"
+# The person released the machine's slot: the day goes on without it. It may still come back and be checked.
+SKIPPED = "skipped"
 
 # A machine's own lifecycle. These are never refused for the budget or the round limit: a machine that
 # is down must always be able to come back, roll back, and be checked.
 LIFECYCLE = ("going_down", "back", "rollback", "check_result")
 # Negotiation messages a party of an escalated thread may not send until the person answers.
-NEGOTIATION = ("propose", "object", "evidence")
-# Refusals for these rules are not part of a disagreement, so they do not count as rounds.
+NEGOTIATION = ("propose", "object", "evidence", "note")
 START_GRACE_S = 60.0  # going_down up to a minute before the agreed start is on time
+MAX_HOLD_MINUTES = 720  # a slot length used for job windows is capped, so a hold always ends
+JOB_MARGIN_S = 300  # a slot must end this long before a job window: slots run over
+
+# Helps whose answer must carry a decision the channel acts on.
+DECISION_HELPS = ("overdue", "timeout", "no_checker")
+DECISIONS = ("wait", "skip")
 
 
 def _hhmm(t: float) -> str:
@@ -41,12 +48,57 @@ def resolve_start(hhmm: str, approved_ts: float) -> float:
     return min((t - 86400, t, t + 86400), key=lambda c: abs(c - approved_ts))
 
 
-_NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender", "help_open", "too_early"}
+def job_windows(job: Job, around: float) -> List[Tuple[float, float]]:
+    """The job's windows on the day before, the day of and the day after `around`."""
+    h, m = (int(x) for x in job.at_utc.split(":"))
+    day = around - around % 86400
+    out = []
+    for d in (-1, 0, 1):
+        start = day + d * 86400 + h * 3600 + m * 60
+        out.append((start, start + job.minutes * 60))
+    return out
+
+
+def _one_hold(cfg: Config, machine: str, dur: float, now: float) -> Optional[Tuple[str, float, float]]:
+    best = None
+    for job in cfg.jobs:
+        if machine not in job.machines:
+            continue
+        for start, end in job_windows(job, now):
+            if start < now + dur and end > now and (best is None or end > best[2]):
+                best = (job.name, start, end)
+    return best
+
+
+def job_hold(cfg: Config, machine: str, minutes: int, now: float) -> Optional[Tuple[str, float, float]]:
+    """A job that `machine` must stay up for and that a slot of `minutes` (plus a margin) starting `now`
+    would reach.
+
+    Returns (job name, window start, until): `until` is the first time from which such a slot reaches no
+    job window (after one window, the next may hold it too). None: no hold.
+    """
+    dur = min(max(1, minutes), MAX_HOLD_MINUTES) * 60 + JOB_MARGIN_S
+    first = _one_hold(cfg, machine, dur, now)
+    if first is None:
+        return None
+    until = first[2]
+    for _ in range(20):  # with the cap, a slot always fits between some windows
+        nxt = _one_hold(cfg, machine, dur, until)
+        if nxt is None:
+            break
+        until = nxt[2]
+    return first[0], first[1], until
+
+
+# Refusals for these rules are never part of a disagreement, so they do not count as rounds.
+_NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender", "help_open", "too_early", "job_window", "slot_move",
+                "fixed_slot", "stale_check", "needs_lost"}
 
 # Rules whose outcome other agents' messages can change, so a refusal can come from a race between agents
 # that acted on the same snapshot. A rule that reads only the sender's own state (bad_phase, help_open,
 # not_approved) or the message's form (cite, no_evidence, ...) never can.
-RACE_RULES = {"lease", "stale_version", "locked", "one_machine_down", "round_limit", "checker_first"}
+RACE_RULES = {"lease", "stale_version", "locked", "one_machine_down", "round_limit", "checker_first", "stale_check",
+              "not_checker"}
 
 
 @dataclass
@@ -54,6 +106,7 @@ class Refusal:
     rule: str
     reason: str
     re: Optional[int] = None
+    data: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -73,6 +126,7 @@ class Thread:
     rounds: int = 0
     parties: Set[str] = field(default_factory=set)
     help_id: Optional[int] = None
+    negotiators: Set[str] = field(default_factory=set)  # agents that proposed or objected in this thread
 
     @property
     def escalated(self) -> bool:
@@ -83,6 +137,8 @@ class State:
     def __init__(self, cfg: Config) -> None:
         names = cfg.names
         self.version = 0
+        self.version_msg: Dict[int, int] = {}  # schedule version -> the propose that made it
+        self.version_ts: Dict[int, float] = {}
         self.leases: Dict[int, str] = {}
         self.claims: Dict[str, Dict[str, Any]] = {}
         self.agreed: Dict[str, int] = {}
@@ -99,14 +155,33 @@ class State:
         self.roots: Dict[int, int] = {}
         self.types: Dict[int, str] = {}
         self.threads: Dict[int, Thread] = {}
-        # help id -> what it is about: {"reason": rounds|budget|failed_checks|agent, "thread"|"agent"|"machine"}
+        # help id -> what it is about: {"reason": rounds|budget|failed_checks|agent|overdue|timeout|job_missed, ...}
         self.helps: Dict[int, Dict[str, Any]] = {}
         self.open_helps: Dict[Tuple[str, str], int] = {}  # (reason, subject) -> help id, until answered
         self.last_refusal: Dict[Tuple[str, str], int] = {}  # (agent, rule) -> id of the last refusal
         # (agent, version) of stale_version refusals: the first is a race and not a round; a repeat is a loop.
         self.stale_seen: List[List[Any]] = []
+        # [thread, agent, rule] of other refusals: the first is a slip and not a round; a repeat is a loop.
+        self.refusal_seen: List[List[Any]] = []
         self.expectations: Dict[Tuple[int, str], Expectation] = {}
+        # check_request id -> {"machine", "checker", "kind": back|overdue|recheck, "open"}
+        self.check_requests: Dict[int, Dict[str, Any]] = {}
+        self.overdue: Dict[str, int] = {}  # machine -> the timeout that made it overdue (it has not come back)
+        self.overdue_checks: Dict[str, Dict[str, Any]] = {}  # machine -> the latest check of it while overdue
+        # skipped machine -> "lost" (down, and its checker found it unreachable) or "down" (down, and not known
+        # to be lost); absent when it was up when skipped.
+        self.skipped_down: Dict[str, str] = {}
+        self.down_id: Dict[str, int] = {}  # machine -> the going_down or rollback that took it down last
+        self.after_skip: List[str] = []  # machines that came back after the person skipped them (not patched in slot)
+        self.moot_helps: Dict[int, str] = {}  # help id -> why it no longer applies
+        self.timeouts: Dict[int, Dict[str, Any]] = {}  # timeout id -> {"kind", "machine", "for"}
+        self.down_ts: Dict[str, float] = {}  # machine -> its latest going_down or rollback time
+        self.done_ts: Dict[str, float] = {}  # machine -> the time its check passed
+        self.down_spans: Dict[str, List[List[Optional[float]]]] = {m: [] for m in names}  # [start, end or None]
+        self.estimates: Dict[str, int] = {}  # machine -> minutes its owner gave after approval (note)
+        self.jobs_reported: List[str] = []  # "job|window start" already reported as missed
         self.stopped = False
+        self.first_ts = 0.0
         self.last_id = 0
         self.last_ts = 0.0
 
@@ -135,24 +210,112 @@ class Referee:
             return phase == DONE
         return phase in (AWAITING_CHECK, DONE)
 
+    def released(self, machine: str) -> bool:
+        """The machine's slot no longer holds the later slots back: it is done, or the person skipped it."""
+        return self.is_done(machine) or self.state.phase[machine] == SKIPPED
+
     def open_slot(self) -> Optional[int]:
         """The slot that may go down now, once the schedule is approved."""
         if self.state.approved is None:
             return None
         for slot, m in sorted(self.state.leases.items()):
-            if not self.is_done(m):
+            if not self.released(m):
                 return slot
         return None
 
     def down(self) -> List[str]:
         return sorted(m for m, p in self.state.phase.items() if p == DOWN)
 
+    def expected_minutes(self, machine: str) -> int:
+        """Minutes a machine's slot is expected to take: the owner's later estimate, else the longer of the
+        agreed minutes and the machine's patch_minutes, else the configured guard."""
+        s = self.state
+        agreed = (s.claims.get(machine) or {}).get("minutes") or 0
+        base = max(agreed, self.cfg.machine(machine).patch_minutes) or self.cfg.rules.job_guard_minutes
+        return min(max(base, s.estimates.get(machine, 0)), MAX_HOLD_MINUTES)  # an estimate may only lengthen it
+
+    def projected_minutes(self, machine: str) -> int:
+        """For the projection only: the owner's later estimate wins, longer or shorter."""
+        return self.state.estimates.get(machine) or self.expected_minutes(machine)
+
+    def projection(self) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
+        """When each slot is likely to run, from the state alone (no clock): done slots from their real times,
+        a slot that is down from its going_down, later slots one after another, each after its agreed start
+        and after any job window that would hold it. Before approval it starts at the current version's time."""
+        s = self.state
+        base = s.approved_ts if s.approved_ts is not None else s.version_ts.get(s.version, s.last_ts)
+        out: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        prev_end = base
+        for _, m in sorted(s.leases.items()):
+            mins = self.projected_minutes(m)
+            phase = s.phase[m]
+            if phase == SKIPPED:
+                out[m] = (None, None)
+                continue
+            if phase != PENDING and m in s.down_ts:
+                start = s.down_ts[m]
+                end = s.done_ts[m] if phase == DONE and m in s.done_ts else start + mins * 60
+            else:
+                start = prev_end
+                agreed = (s.claims.get(m) or {}).get("start")
+                if agreed:
+                    start = max(start, resolve_start(agreed, base))
+                hold = job_hold(self.cfg, m, self.expected_minutes(m), start)
+                if hold is not None:
+                    start = hold[2]
+                end = start + mins * 60
+            out[m] = (start, end)
+            prev_end = max(prev_end, end)
+        return out
+
     def schedule(self) -> List[Dict[str, Any]]:
         out = []
+        proj = self.projection()
         for slot, m in sorted(self.state.leases.items()):
             c = self.state.claims[m]
-            out.append({"slot": slot, "machine": m, "start": c.get("start"), "minutes": c.get("minutes")})
+            p0, p1 = proj.get(m, (None, None))
+            out.append({"slot": slot, "machine": m, "start": c.get("start"), "minutes": c.get("minutes"),
+                        "projected_start": _hhmm(p0) if p0 is not None else None,
+                        "projected_end": _hhmm(p1) if p1 is not None else None})
         return out
+
+    def warnings(self) -> List[str]:
+        """What the person should know about the current schedule before approving it."""
+        s = self.state
+        out = []
+        base = s.version_ts.get(s.version, s.last_ts)
+        proj = self.projection()
+        prev: Optional[Tuple[int, str]] = None
+        for slot, m in sorted(s.leases.items()):
+            c = s.claims[m]
+            p0, _ = proj.get(m, (None, None))
+            if c.get("minutes") is None:
+                out.append(f"slot {slot} ({m}) gives no minutes; {self.expected_minutes(m)} assumed")
+            if c.get("start") and prev is not None:
+                agreed = resolve_start(c["start"], base)
+                prev_end = proj.get(prev[1], (None, None))[1]
+                if prev_end is not None and prev_end - agreed > 300:
+                    out.append(f"slot {slot} ({m}) agreed {c['start']} UTC, but slot {prev[0]} runs until about {_hhmm(prev_end)}")
+            if p0 is not None and s.phase[m] == PENDING:
+                before = (proj.get(prev[1], (None, None))[1] if prev is not None else None) or base
+                if c.get("start"):
+                    before = max(before, resolve_start(c["start"], base))
+                hold = job_hold(self.cfg, m, self.expected_minutes(m), before)
+                if hold is not None:
+                    out.append(f"slot {slot} ({m}) waits for {hold[0]} until {_hhmm(hold[2])} UTC")
+            prev = (slot, m)
+        return out
+
+    def lost(self) -> List[str]:
+        """Machines the person skipped while they were down and their checker could not reach."""
+        return sorted(m for m, k in self.state.skipped_down.items() if k == "lost")
+
+    def blocked_by(self, machine: str) -> List[str]:
+        """Skipped machines that keep this machine from going down: lost machines it needs, and related machines
+        skipped while down that may still be installing."""
+        s = self.state
+        return sorted(set([o for o in self.cfg.machine(machine).depends_on if s.skipped_down.get(o) == "lost"]
+                          + [o for o in self.cfg.related(machine) if s.skipped_down.get(o) == "down"]))
 
     def escalated_for(self, agent: str) -> Optional[Thread]:
         for t in self.state.threads.values():
@@ -166,7 +329,40 @@ class Referee:
             return msg["data"].get("machine")
         return msg["data"].get("machine") or msg["from"]
 
-    # ------------------------------------------------------------------- check
+    def open_requests(self, target: str) -> List[int]:
+        return sorted(rid for rid, r in self.state.check_requests.items() if r["open"] and r["machine"] == target)
+
+    def request_for(self, msg: Dict[str, Any]) -> Tuple[Optional[int], Optional[str]]:
+        """The check_request a check_result answers, and why there is none ("none" or "closed")."""
+        s = self.state
+        target = msg["data"].get("machine")
+        re_id = msg.get("re")
+        if re_id is not None and re_id in s.check_requests and s.check_requests[re_id]["machine"] == target:
+            req = s.check_requests[re_id]
+            if req["checker"] != msg["from"]:
+                return None, "other"
+            return (re_id, None) if req["open"] else (None, "closed")
+        mine = [rid for rid in self.open_requests(target) if s.check_requests[rid]["checker"] == msg["from"]]
+        if mine:
+            return mine[-1], None
+        return None, "none"
+
+    def checker_now(self, target: str, first_try: bool = True) -> Optional[str]:
+        """Who should check `target` next: its configured checker, or a substitute when that one cannot (lost,
+        skipped while down, or overdue; on a second request also simply down). None: nobody can."""
+        s = self.state
+        first = self.cfg.machine(target).checked_by
+
+        def able(m: str) -> bool:
+            return (m != target and s.phase[m] != DOWN and m not in s.overdue
+                    and not (s.phase[m] == SKIPPED and s.skipped_down.get(m)))
+
+        if able(first) or (first_try and s.phase[first] == DOWN and first not in s.overdue):
+            return first
+        for m in self.names:
+            if able(m):
+                return m
+        return None
 
     def start_at(self, machine: str) -> Optional[float]:
         """The agreed start ("HH:MM" UTC) of a machine's slot as a time (see resolve_start)."""
@@ -176,11 +372,28 @@ class Referee:
             return None
         return resolve_start(c["start"], s.approved_ts)
 
+    def resolve_re(self, msg: Dict[str, Any]) -> Optional[int]:
+        """For an objection or evidence with no re: the message it is about. data.machine names a machine's
+        claim; else data.version names the propose that made that version. The channel logs the result."""
+        if msg["type"] not in ("object", "evidence") or msg["re"] is not None:
+            return msg["re"]
+        s = self.state
+        data = msg["data"]
+        m = data.get("machine")
+        if isinstance(m, str) and m in s.claims:
+            return s.claims[m]["id"]
+        v = data.get("version")
+        if isinstance(v, int) and not isinstance(v, bool) and v in s.version_msg:
+            return s.version_msg[v]
+        return None
+
+    # ------------------------------------------------------------------- check
+
     def check(self, msg: Dict[str, Any], now: Optional[float] = None) -> Optional[Refusal]:
         """Return a Refusal if `msg` (normalized, not yet logged) breaks a rule.
 
-        `now` is the time the message arrives; without it, rules about agreed start times are not checked.
-        Raises InvalidMessage if it names an unknown message in `re` or an unknown machine.
+        `now` is the time the message arrives; without it, rules about times (agreed starts, job windows)
+        are not checked. Raises InvalidMessage if it names an unknown message in `re` or an unknown machine.
         """
         self._now = now
         s = self.state
@@ -238,7 +451,8 @@ class Referee:
 
     def _check_object(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         if msg["re"] is None:
-            return Refusal("cite", "an objection must reply (re) to the message it objects to")
+            return Refusal("cite", "an objection must reply (re) to the message it objects to, or name the machine "
+                                   "(data.machine) or schedule version (data.version) it objects to")
         rule = msg["data"].get("rule")
         if not (isinstance(rule, str) and rule.strip()) and not has_evidence(msg["data"]):
             return Refusal("cite", "an objection must cite a rule (data.rule) or data (data.evidence)", msg["re"])
@@ -246,16 +460,26 @@ class Referee:
 
     def _check_evidence(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         if msg["re"] is None:
-            return Refusal("cite", "evidence must reply (re) to the claim it supports")
-        if not has_evidence(msg["data"]):
-            return Refusal("cite", "evidence needs data.evidence", msg["re"])
+            return Refusal("cite", "evidence must reply (re) to the claim it supports, or name data.machine or data.version")
+        rule = msg["data"].get("rule")
+        if not (isinstance(rule, str) and rule.strip()) and not has_evidence(msg["data"]):
+            return Refusal("cite", "evidence must cite a rule (data.rule) or data (data.evidence)", msg["re"])
         return None
 
     def _check_answer(self, msg: Dict[str, Any]) -> Optional[Refusal]:
-        if msg["re"] is None or self.state.types.get(msg["re"]) != "help":
+        s = self.state
+        if msg["re"] is None or s.types.get(msg["re"]) != "help":
             return Refusal("cite", "an answer must reply (re) to a help message", msg["re"])
-        if msg["re"] not in self.state.open_helps.values():
+        if msg["re"] not in s.open_helps.values():
+            if msg["re"] in s.moot_helps:
+                return Refusal("cite", f"help {msg['re']} no longer applies: {s.moot_helps[msg['re']]}", msg["re"])
             return Refusal("cite", f"help {msg['re']} is already answered", msg["re"])
+        info = s.helps.get(msg["re"]) or {}
+        if info.get("reason") in DECISION_HELPS and msg["data"].get("decision") not in DECISIONS:
+            return Refusal("cite", 'this help needs a decision: data.decision "wait" or "skip"', msg["re"])
+        if info.get("reason") in DECISION_HELPS and not self._help_current(info):
+            m = info.get("machine")
+            return Refusal("cite", f"help {msg['re']} no longer applies: {m} is {s.phase.get(m)} now", msg["re"])
         return None
 
     def _check_propose(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -263,13 +487,30 @@ class Referee:
         if s.approved is not None:
             return Refusal("locked", f"schedule version {s.approved} is approved; it no longer changes", msg["re"])
         slot = msg["data"]["slot"]
+        me = msg["from"]
+        fixed = self.cfg.rules.last_slots
+        if fixed:
+            first_fixed = len(self.names) - len(fixed) + 1
+            if me in fixed and slot != first_fixed + fixed.index(me):
+                return Refusal("fixed_slot", f"the person fixed {me}'s slot: slot {first_fixed + fixed.index(me)}", msg["re"])
+            if me not in fixed and slot >= first_fixed:
+                holder = fixed[slot - first_fixed]
+                return Refusal("fixed_slot", f"the person fixed slot {slot} for {holder}", msg["re"])
         holder = s.leases.get(slot)
-        if holder is not None and holder != msg["from"]:
+        if holder is not None and holder != me:
             claim_id = s.claims[holder]["id"]
             t = s.threads.get(self.root_of(claim_id))
             if t is not None and t.escalated:
                 return Refusal("round_limit", f"the clash over slot {slot} waits for the person's answer", t.help_id)
             return Refusal("lease", f"slot {slot} is held by {holder}", claim_id)
+        old = s.claims.get(me)
+        if old is not None and old["slot"] != slot and s.leases.get(old["slot"]) == me and msg["data"].get("move") is not True:
+            return Refusal(
+                "slot_move",
+                f"you hold slot {old['slot']}; to move to slot {slot}, send the same propose with data.move true "
+                "(a note changes nothing, if you only meant to say something)",
+                msg["re"],
+            )
         return None
 
     def _check_agree(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -300,9 +541,23 @@ class Referee:
     def _one_down(self, machine: str, re_id: Optional[int]) -> Optional[Refusal]:
         if not self.cfg.rules.one_machine_down:
             return None
-        clash = [o for o in self.cfg.related(machine) if self.state.phase[o] == DOWN]
+        s = self.state
+        # A machine skipped while down but not known to be lost may still be installing or rebooting: it counts
+        # as down, both ways.
+        clash = [o for o in self.cfg.related(machine) if s.phase[o] == DOWN]
         if clash:
-            return Refusal("one_machine_down", f"{', '.join(clash)} is down and depends on or is needed by {machine}", re_id)
+            return Refusal("one_machine_down", f"{', '.join(sorted(set(clash)))} is down and depends on or is needed by {machine}", re_id)
+        held = [o for o in self.cfg.related(machine) if s.skipped_down.get(o) == "down"]
+        if held:
+            return Refusal("needs_lost", f"{', '.join(held)} was skipped while down and may still be installing or "
+                                         f"rebooting; {machine} depends on it or is needed by it, so it may not go down "
+                                         f"until it comes back. The person decides about {machine}'s slot", re_id)
+        # A lost machine keeps the machines that need it from going down; the machines it needs can do nothing
+        # more to it.
+        lost = self.blocked_by(machine)
+        if lost:
+            return Refusal("needs_lost", f"{', '.join(lost)} was skipped while down and is lost for today; {machine} "
+                                         f"needs it, so it may not go down. The person decides about {machine}'s slot", re_id)
         return None
 
     def _check_going_down(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -318,7 +573,7 @@ class Referee:
         if s.phase[m] != PENDING:
             return Refusal("bad_phase", f"{m} is {s.phase[m]}, not pending", msg["re"])
         my_slot = s.claims[m]["slot"]
-        waiting = [o for slot, o in sorted(s.leases.items()) if slot < my_slot and not self.is_done(o)]
+        waiting = [o for slot, o in sorted(s.leases.items()) if slot < my_slot and not self.released(o)]
         if waiting:
             return Refusal(
                 "checker_first",
@@ -333,6 +588,20 @@ class Referee:
                 f"slot {my_slot} starts at {s.claims[m]['start']} UTC as agreed; it is {_hhmm(now)} UTC",
                 msg["re"],
             )
+        if now is not None:
+            mins = self.expected_minutes(m)
+            hold = job_hold(self.cfg, m, mins, now)
+            if hold is not None:
+                name, w0, w1 = hold
+                job = next(j for j in self.cfg.jobs if j.name == name)
+                return Refusal(
+                    "job_window",
+                    f"{job.runs_on}'s {name} runs {_hhmm(w0)}-{_hhmm(w1)} UTC and needs {', '.join(job.machines)} up; "
+                    f"a {mins}-minute slot starting now (plus {JOB_MARGIN_S // 60} min to spare) would reach it. "
+                    f"Go down from {_hhmm(w1)} UTC",
+                    msg["re"],
+                    {"job": name, "until": w1},
+                )
         return self._one_down(m, msg["re"])
 
     def _check_back(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -340,6 +609,8 @@ class Referee:
         if r:
             return r
         p = self.state.phase[msg["from"]]
+        if p == SKIPPED and self.state.skipped_down.get(msg["from"]):
+            return None  # a machine skipped while down that comes back is checked as usual
         if p != DOWN:
             return Refusal("bad_phase", f"{msg['from']} is {p}, not down", msg["re"])
         return None
@@ -350,8 +621,8 @@ class Referee:
             return r
         m = msg["from"]
         p = self.state.phase[m]
-        if p == PENDING:
-            return Refusal("bad_phase", f"{m} has not changed anything to roll back", msg["re"])
+        if p == PENDING or (p == SKIPPED and m not in self.state.down_ts):
+            return Refusal("bad_phase", f"{m} is {p}: it changed nothing to roll back", msg["re"])
         # A rollback after a passed check (a neighbour found the breakage later) takes the machine
         # down again, so it obeys the same rule as going_down.
         if p != DOWN:
@@ -359,12 +630,21 @@ class Referee:
         return None
 
     def _check_check_result(self, msg: Dict[str, Any]) -> Optional[Refusal]:
+        s = self.state
         target = msg["data"]["machine"]
-        checker = self.cfg.machine(target).checked_by
-        if msg["from"] != checker:
-            return Refusal("not_checker", f"{target} is checked by {checker}", msg["re"])
-        if self.state.phase[target] != AWAITING_CHECK:
-            return Refusal("no_check_pending", f"{target} is {self.state.phase[target]}, not awaiting a check", msg["re"])
+        rid, why = self.request_for(msg)
+        if rid is None:
+            asked = [s.check_requests[r]["checker"] for r in self.open_requests(target)]
+            if why == "closed":
+                return Refusal("stale_check", f"check request {msg['re']} for {target} is already closed", msg["re"])
+            if why == "other":
+                asked = s.check_requests[msg["re"]]["checker"]
+                return Refusal("not_checker", f"check request {msg['re']} for {target} was sent to {asked}, not to you", msg["re"])
+            if asked:
+                return Refusal("not_checker", f"{target}'s check was asked of {', '.join(sorted(set(asked)))}", msg["re"])
+            return Refusal("no_check_pending", f"no check of {target} is asked for ({target} is {s.phase[target]})", msg["re"])
+        if s.check_requests[rid]["kind"] != "overdue" and s.phase[target] != AWAITING_CHECK:
+            return Refusal("no_check_pending", f"{target} is {s.phase[target]}, not awaiting a check", msg["re"])
         if self.cfg.rules.checker_must_pass and not has_evidence(msg["data"]):
             return Refusal("no_evidence", "a check result must carry data.evidence", msg["re"])
         return None
@@ -377,6 +657,8 @@ class Referee:
         mid, mtype, sender, data = msg["id"], msg["type"], msg["from"], msg["data"]
         if mid <= s.last_id:
             raise ValueError(f"message {mid} applied out of order")
+        if s.last_id == 0:
+            s.first_ts = msg["ts"]
         s.last_id = mid
         s.last_ts = max(s.last_ts, msg["ts"])
         s.types[mid] = mtype
@@ -400,13 +682,26 @@ class Referee:
             t.parties.add(sender)
         if mtype == "refused":
             t.parties.update(x for x in msg["to"] if x in self.names)
-        counts = mtype == "object" or (mtype == "refused" and data.get("rule") not in _NOT_A_ROUND)
-        if mtype == "refused" and data.get("rule") == "stale_version":
-            attempt = data.get("attempt") or {}
-            key = [msg["to"][0] if msg["to"] else "", (attempt.get("data") or {}).get("version")]
-            counts = key in s.stale_seen
-            if not counts:
-                s.stale_seen.append(key)
+        # A round is a repeat: an objection from an agent that already proposed or objected in this thread, or a
+        # refusal of an agent already refused for the same rule in it. A first objection or slip is not a loop.
+        counts = False
+        if mtype == "object":
+            counts = sender in t.negotiators
+        elif mtype == "refused" and data.get("rule") not in _NOT_A_ROUND and msg["to"] and msg["to"][0] in self.names:
+            agent = msg["to"][0]
+            if data.get("rule") == "stale_version":
+                attempt = data.get("attempt") or {}
+                key = [agent, (attempt.get("data") or {}).get("version")]
+                counts = key in s.stale_seen
+                if not counts:
+                    s.stale_seen.append(key)
+            else:
+                key = [root, agent, data.get("rule")]
+                counts = key in s.refusal_seen
+                if not counts:
+                    s.refusal_seen.append(key)
+        if mtype in ("object", "propose") and sender in self.names:
+            t.negotiators.add(sender)
         if counts and not t.escalated:
             t.rounds += 1
 
@@ -419,6 +714,8 @@ class Referee:
             s.leases[data["slot"]] = sender
             s.claims[sender] = {"slot": data["slot"], "start": data.get("start"), "minutes": data.get("minutes"), "id": mid}
             s.version += 1
+            s.version_msg[s.version] = mid
+            s.version_ts[s.version] = msg["ts"]
             # An approval request for an older version can no longer be answered.
             self._close(lambda e: "approved" in e.types)
         elif mtype == "agree":
@@ -432,33 +729,77 @@ class Referee:
         elif mtype == "going_down":
             s.phase[sender] = DOWN
             s.down_reason[sender] = "going_down"
+            s.down_ts[sender] = msg["ts"]
+            s.down_id[sender] = mid
+            s.overdue_checks.pop(sender, None)
+            s.down_spans[sender].append([msg["ts"], None])
+            self._close_helps(sender, ("slot",), f"{sender} started its slot")
             self._expect(msg, "down", {sender}, ("back", "rollback"), self.cfg.rules.back_within_s, sender)
         elif mtype == "back":
+            if s.phase[sender] == SKIPPED and sender not in s.after_skip:
+                s.after_skip.append(sender)
             s.phase[sender] = AWAITING_CHECK
             s.down_reason[sender] = None
-            self._close(lambda e: e.machine == sender and "check_result" in e.types)
+            s.skipped_down.pop(sender, None)
+            s.overdue_checks.pop(sender, None)
+            if s.down_spans[sender] and s.down_spans[sender][-1][1] is None:
+                s.down_spans[sender][-1][1] = msg["ts"]
+            s.overdue.pop(sender, None)
+            self._close_requests(sender, lambda r: True)
+            self._close_helps(sender, None, f"{sender} came back")
+            self._close(lambda e: e.machine == sender and ("check_result" in e.types or e.key[1] in ("down", "rollback")))
         elif mtype == "check_request":
-            s.check_attempts[data["machine"]] += 1
+            target = data["machine"]
+            kind = data.get("kind", "back")
+            if kind != "overdue":
+                s.check_attempts[target] += 1
+            if kind == "recheck":
+                self._close_requests(target, lambda r: True)
+            s.check_requests[mid] = {"machine": target, "checker": msg["to"][0] if msg["to"] else "", "kind": kind, "open": True}
         elif mtype == "check_result":
             target = data["machine"]
-            if data["pass"]:
+            rid, _ = self.request_for(msg)
+            req = s.check_requests.get(rid) if rid is not None else None
+            if req is not None:
+                req["open"] = False
+                self._close(lambda e: e.key[0] == rid)
+            if req is not None and req["kind"] == "overdue":
+                # Information for the person: the machine has not come back, so there is nothing to judge yet.
+                s.overdue_checks[target] = {"id": mid, "pass": bool(data.get("pass")),
+                                            "reachable": (data.get("evidence") or {}).get("reachable")}
+            elif data["pass"]:
                 s.phase[target] = DONE
+                s.done_ts[target] = msg["ts"]
+                self._close_helps(target, ("check",), f"{target}'s check was posted")
                 self._expect_open_slot(msg)
             else:
                 s.phase[target] = FAILED
                 s.failed_checks[target] += 1
+                self._close_helps(target, ("check",), f"{target}'s check was posted")
                 self._expect(msg, "failed", {target}, ("rollback",), self.cfg.rules.back_within_s, target)
         elif mtype == "rollback":
             s.phase[sender] = DOWN
             s.down_reason[sender] = "rollback"
             s.rollbacks[sender] += 1
+            s.down_ts[sender] = msg["ts"]
+            s.down_id[sender] = mid
+            s.overdue.pop(sender, None)
+            s.overdue_checks.pop(sender, None)
+            self._close_helps(sender, ("down", "rollback", "failed"), f"{sender} is rolling back")
+            s.skipped_down.pop(sender, None)  # rolling back from skipped: it is down again, in its own right
+            if not (s.down_spans[sender] and s.down_spans[sender][-1][1] is None):
+                s.down_spans[sender].append([msg["ts"], None])
             # A check of the old change is moot; the next `back` asks for a new one.
+            self._close_requests(sender, lambda r: True)
             self._close(lambda e: e.machine == sender and "check_result" in e.types)
             self._close(lambda e: e.key[1] == "slot")
+            self._close(lambda e: e.machine == sender and e.key[1] in ("down", "rollback"))  # one back deadline at a time
             self._expect(msg, "rollback", {sender}, ("back",), self.cfg.rules.back_within_s, sender)
         elif mtype == "help":
             info = self._help_subject(msg, root)
             s.helps[mid] = info
+            if info["reason"] == "job_missed":
+                s.jobs_reported.append(info["subject"])
             s.open_helps[(info["reason"], info["subject"])] = mid
             if info["reason"] in ("rounds", "agent"):
                 ht = s.threads.get(info["thread"])
@@ -476,10 +817,34 @@ class Referee:
                     s.extra_budget[info["subject"]] += self.cfg.rules.message_budget
                 if info["reason"] == "failed_checks":
                     s.failed_checks[info["subject"]] = 0
+                if info["reason"] in DECISION_HELPS:
+                    self._decide(msg, info)
         elif mtype == "timeout":
             e = s.expectations.get((data["for"], data["kind"]))
             if e is not None:
                 e.closed = True
+            m = data.get("machine")
+            s.timeouts[mid] = {"kind": self._timeout_kind(data), "machine": m, "for": data["for"]}
+            if m in s.phase and data["kind"] in ("down", "rollback") and s.phase[m] == DOWN:
+                s.overdue[m] = mid
+            if s.timeouts[mid]["kind"] == "slot" and m in s.phase and s.phase[m] == PENDING:
+                hold = job_hold(self.cfg, m, self.expected_minutes(m), msg["ts"])
+                if hold is not None:
+                    # Held by a job window that began after the slot opened: not late, its deadline moves.
+                    s.timeouts[mid]["held"] = True
+                    self._expect(msg, "slot", {m}, ("going_down",), int(hold[2] - msg["ts"] + self.cfg.rules.slot_within_s), m)
+        elif mtype == "refused":
+            if data.get("rule") == "job_window" and data.get("until") and msg["to"]:
+                # The holder may not start before the job's window ends: its slot deadline starts from there.
+                holder = msg["to"][0]
+                if holder in s.claims and s.phase.get(holder) == PENDING:
+                    self._close(lambda e: e.key[1] == "slot")
+                    within = int(max(0.0, data["until"] - msg["ts"]) + self.cfg.rules.slot_within_s)
+                    self._expect(msg, "slot", {holder}, ("going_down",), within, holder)
+        elif mtype == "note":
+            mins = data.get("minutes")
+            if s.approved is not None and isinstance(mins, int) and s.phase.get(sender) in (PENDING, DOWN):
+                s.estimates[sender] = mins
         elif mtype == "stop":
             s.stopped = True
             self._close(lambda e: True)
@@ -490,6 +855,74 @@ class Referee:
             machine = data.get("machine") if loose else None
             self._expect(msg, "expects", set(ex["from"]), tuple(ex["types"]), ex["within_s"], machine, loose)
 
+    @staticmethod
+    def _timeout_kind(data: Dict[str, Any]) -> str:
+        """What a timeout was about: down, rollback, slot, failed, check, or other (approval, agents' own)."""
+        kind = data.get("kind")
+        if kind in ("down", "rollback", "slot", "failed"):
+            return kind
+        if kind == "expects" and data.get("types") == ["check_result"] and data.get("machine"):
+            return "check"
+        return "other"
+
+    def _decide(self, msg: Dict[str, Any], info: Dict[str, Any]) -> None:
+        """The person's decision on an overdue or timeout help. It acts only while the help is current."""
+        s = self.state
+        m = info.get("machine")
+        decision = msg["data"].get("decision")
+        kind = info.get("kind")
+        if m not in s.phase or decision not in DECISIONS or not self._help_current(info):
+            return
+        if decision == "skip":
+            if s.phase[m] == DOWN:
+                seen = s.overdue_checks.get(m) or {}
+                # Lost only when its checker found it unreachable after it went down; otherwise it may still be
+                # installing or rebooting, and counts as down.
+                s.skipped_down[m] = "lost" if seen.get("reachable") is False and seen.get("id", 0) > s.down_id.get(m, 0) else "down"
+            s.phase[m] = SKIPPED
+            s.overdue.pop(m, None)
+            self._close_requests(m, lambda r: True)
+            self._close(lambda e: e.machine == m)
+            self._expect_open_slot(msg)
+            return
+        within = self.cfg.rules.overdue_wait_s
+        if kind in ("down", "rollback"):
+            self._expect(msg, "down", {m}, ("back", "rollback"), within, m)
+        elif kind == "slot":
+            self._expect(msg, "slot", {m}, ("going_down",), int(self._slot_deadline(m, msg["ts"], within) - msg["ts"]), m)
+        elif kind == "failed":
+            self._expect(msg, "failed", {m}, ("rollback",), within, m)
+        # check: react posts a new check_request
+
+    def _help_current(self, info: Dict[str, Any]) -> bool:
+        """Whether the machine is still in the state the help was about."""
+        s = self.state
+        m = info.get("machine")
+        kind = info.get("kind")
+        p = s.phase.get(m)
+        if kind in ("down", "rollback"):
+            return p == DOWN and s.overdue.get(m) == info.get("timeout")
+        if kind == "slot":
+            return p == PENDING and s.approved is not None and self.open_slot() == (s.claims.get(m) or {}).get("slot")
+        if kind == "failed":
+            return p == FAILED
+        if kind == "check":
+            return p == AWAITING_CHECK
+        return False
+
+    def _close_requests(self, machine: str, pred: Any) -> None:
+        for rid, r in self.state.check_requests.items():
+            if r["open"] and r["machine"] == machine and pred(r):
+                r["open"] = False
+                self._close(lambda e, rid=rid: e.key[0] == rid)
+
+    def _close_helps(self, machine: str, kinds: Optional[Tuple[str, ...]], why: str) -> None:
+        """Decision helps about a machine whose state has moved on are moot (of the given kinds; None: all)."""
+        s = self.state
+        for key in [k for k in s.open_helps if k[0] in DECISION_HELPS and k[1].split(":")[0] == machine
+                    and (kinds is None or k[1].split(":")[1] in kinds)]:
+            s.moot_helps[s.open_helps.pop(key)] = why
+
     def _help_subject(self, msg: Dict[str, Any], root: int) -> Dict[str, Any]:
         data = msg["data"]
         if msg["from"] in self.names:
@@ -499,6 +932,11 @@ class Referee:
             return {"reason": "budget", "subject": data["agent"]}
         if reason == "failed_checks":
             return {"reason": "failed_checks", "subject": data["machine"]}
+        if reason in DECISION_HELPS:
+            return {"reason": reason, "subject": f"{data['machine']}:{data['kind']}", "machine": data["machine"],
+                    "kind": data["kind"], "timeout": data.get("timeout")}
+        if reason == "job_missed":
+            return {"reason": "job_missed", "subject": data["key"]}
         return {"reason": "rounds", "subject": str(data["thread"]), "thread": data["thread"]}
 
     def _expect_open_slot(self, msg: Dict[str, Any]) -> None:
@@ -509,10 +947,31 @@ class Referee:
         holder = self.state.leases[slot]
         if self.state.phase[holder] == PENDING:
             self._close(lambda e: e.key[1] == "slot")
-            # A slot with an agreed start is expected to begin by its start, not by when it opened.
+            # A slot with an agreed start is expected to begin by its start, not by when it opened, and a
+            # job window that holds it moves the start to the window's end.
             start = self.start_at(holder)
-            later = max(0.0, start - msg["ts"]) if start is not None else 0.0
-            self._expect(msg, "slot", {holder}, ("going_down",), int(self.cfg.rules.slot_within_s + later), holder)
+            begin = max(msg["ts"], start if start is not None else msg["ts"])
+            deadline = self._slot_deadline(holder, begin, self.cfg.rules.slot_within_s)
+            self._expect(msg, "slot", {holder}, ("going_down",), int(deadline - msg["ts"]), holder)
+
+    def _slot_deadline(self, holder: str, begin: float, within: float) -> float:
+        """When a slot that may start at `begin` is late: `within` later, moved past every job window that
+        holds the slot meanwhile (a window that starts before the deadline counts too)."""
+        mins = self.expected_minutes(holder)
+        dur = min(mins, MAX_HOLD_MINUTES) * 60 + JOB_MARGIN_S
+        deadline = begin + within
+        for _ in range(20):
+            moved = deadline
+            for job in self.cfg.jobs:
+                if holder not in job.machines:
+                    continue
+                for w0, w1 in job_windows(job, begin) + job_windows(job, begin + 86400):
+                    if w0 < moved + dur and w1 > begin:
+                        moved = max(moved, w1 + within)
+            if moved == deadline:
+                break
+            deadline = moved
+        return deadline
 
     def _expect(
         self,
@@ -551,7 +1010,7 @@ class Referee:
     # ------------------------------------------------------------------- react
 
     def refusal_message(self, msg: Dict[str, Any], refusal: Refusal) -> Dict[str, Any]:
-        attempt = {"type": msg["type"], "re": msg["re"], "data": msg["data"], "body": msg["body"][:200]}
+        attempt = {"type": msg["type"], "re": msg["re"], "data": msg["data"], "body": msg["body"][:2000]}
         re_id = refusal.re
         if re_id is None:
             # Repeated refusals of the same kind form one thread, so a loop reaches the round limit.
@@ -561,8 +1020,28 @@ class Referee:
             [msg["from"]],
             body=f"Refused ({refusal.rule}): {refusal.reason}.",
             re=re_id,
-            data={"rule": refusal.rule, "reason": refusal.reason, "attempt": attempt},
+            data={"rule": refusal.rule, "reason": refusal.reason, "attempt": attempt, **refusal.data},
         )
+
+    def _check_request(self, target: str, re_id: Optional[int], kind: str, body: str) -> Dict[str, Any]:
+        """A check_request to the machine's checker, or to a substitute when the checker is lost; a help to the
+        person when nobody can check it."""
+        s = self.state
+        checker = self.checker_now(target, first_try=(kind == "back"))
+        if checker is None:
+            return draft("help", [PERSON], body=f"Nobody is left to check {target}: every other machine is down or lost. "
+                         'Answer with data.decision "wait" (ask again) or "skip" (its slot is released unchecked).',
+                         re=re_id, data={"reason": "no_checker", "machine": target, "kind": "check"})
+        data: Dict[str, Any] = {"machine": target, "attempt": s.check_attempts[target] + (0 if kind == "overdue" else 1),
+                                "kind": kind}
+        first = self.cfg.machine(target).checked_by
+        if checker != first:
+            data["substitute_for"] = first
+            body += f" {first}, its checker, cannot: you check it instead."
+        if kind == "overdue":
+            data["overdue"] = True
+        return draft("check_request", [checker], body=body, re=re_id, data=data,
+                     expects={"from": [checker], "types": ["check_result"], "within_s": self.cfg.rules.check_within_s})
 
     def react(self, msg: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Messages the channel posts in reply to a logged and applied message."""
@@ -573,25 +1052,30 @@ class Referee:
             return out
         if mtype == "back":
             m = msg["from"]
-            checker = self.cfg.machine(m).checked_by
-            out.append(
-                draft(
-                    "check_request",
-                    [checker],
-                    body=f"{m} is back. Check it from outside and post check_result with evidence.",
-                    re=msg["id"],
-                    data={"machine": m, "attempt": s.check_attempts[m] + 1},
-                    expects={"from": [checker], "types": ["check_result"], "within_s": self.cfg.rules.check_within_s},
-                )
-            )
+            out.append(self._check_request(m, msg["id"], "back",
+                                           f"{m} is back. Check it from outside and post check_result with evidence."))
+        if mtype == "timeout":
+            out.extend(self._react_timeout(msg))
+        if mtype == "answer":
+            info = s.helps.get(msg["re"]) or {}
+            m = info.get("machine")
+            decision = msg["data"].get("decision")
+            if (info.get("reason") in DECISION_HELPS and info.get("kind") == "check" and decision == "wait"
+                    and m in s.phase and s.phase[m] == AWAITING_CHECK):
+                out.append(self._check_request(m, msg["id"], "recheck",
+                                               f"{m} still waits for its check. Check it from outside and post check_result with evidence."))
+            if info.get("reason") in DECISION_HELPS and decision == "skip" and m in s.phase and s.phase[m] == SKIPPED:
+                out.extend(self._reroute(m, msg["id"]))
         if mtype == "agree" and s.approved is None and s.approve_requested != s.version:
             if len(s.leases) == len(self.names) and all(s.agreed.get(m) == s.version for m in self.names):
+                warnings = self.warnings()
                 out.append(
                     draft(
                         "approve_request",
                         [PERSON],
-                        body=f"All {len(self.names)} agents agreed on schedule version {s.version}.",
-                        data={"version": s.version, "schedule": self.schedule()},
+                        body=f"All {len(self.names)} agents agreed on schedule version {s.version}."
+                        + (f" Note: {'; '.join(warnings)}." if warnings else ""),
+                        data={"version": s.version, "schedule": self.schedule(), "warnings": warnings},
                         expects={"from": [PERSON], "types": ["approved"], "within_s": self.cfg.rules.approve_within_s},
                     )
                 )
@@ -622,7 +1106,7 @@ class Referee:
                     )
         if mtype == "check_result" and not msg["data"].get("pass"):
             m = msg["data"]["machine"]
-            if s.failed_checks[m] >= self.cfg.rules.max_rounds and ("failed_checks", m) not in s.open_helps:
+            if s.phase[m] == FAILED and s.failed_checks[m] >= self.cfg.rules.max_rounds and ("failed_checks", m) not in s.open_helps:
                 out.append(
                     draft(
                         "help",
@@ -634,8 +1118,70 @@ class Referee:
                 )
         return out
 
+    def _react_timeout(self, msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """A missed deadline of a machine: ask its checker to look (when it has not come back) and ask the
+        person to decide, wait or skip. Deadlines of the person or of agents' own requests get nothing."""
+        s = self.state
+        info = s.timeouts.get(msg["id"]) or {}
+        kind, m = info.get("kind"), info.get("machine")
+        if kind not in ("down", "rollback", "slot", "failed", "check") or m not in s.phase:
+            return []
+        out: List[Dict[str, Any]] = []
+        mins = int((msg["ts"] - s.down_ts.get(m, msg["ts"])) // 60)
+        if info.get("held"):
+            return []
+        if kind in ("down", "rollback"):
+            if s.phase[m] != DOWN:
+                return []
+            out.extend(self._reroute(m, msg["id"]))
+            out.append(self._check_request(
+                m, msg["id"], "overdue",
+                f"{m} went down at {_hhmm(s.down_ts.get(m, msg['ts']))} UTC and has not come back after {mins} min. "
+                "Check it from outside and post check_result; an unreachable result is expected and accepted."))
+            body = (f"{m} went down at {_hhmm(s.down_ts.get(m, msg['ts']))} UTC and has not come back after {mins} min. "
+                    f"Its checker is asked to check it. Answer with data.decision \"wait\" ({self.cfg.rules.overdue_wait_s // 60} "
+                    "more minutes) or \"skip\" (its slot is released; it can still come back and be checked).")
+        elif kind == "slot":
+            if s.phase[m] != PENDING or self.open_slot() != (s.claims.get(m) or {}).get("slot"):
+                return []
+            lost = self.blocked_by(m)
+            if lost:
+                body = (f"{m}'s slot is open, but {', '.join(lost)} was skipped while down ({', '.join(lost)} is lost, or may "
+                        f"still come back), and {m} may not go down while it is. Answer with data.decision \"skip\" "
+                        f"({m} is not patched today) or \"wait\".")
+            else:
+                body = (f"{m}'s slot is open but it has not started. Answer with data.decision \"wait\" "
+                        f"({self.cfg.rules.overdue_wait_s // 60} more minutes) or \"skip\" (it is not patched today).")
+        elif kind == "failed":
+            if s.phase[m] != FAILED:
+                return []
+            body = (f"{m} failed its check and has not rolled back. Answer with data.decision \"wait\" "
+                    f"({self.cfg.rules.overdue_wait_s // 60} more minutes) or \"skip\" (its slot is released as it is).")
+        else:
+            if s.phase[m] != AWAITING_CHECK:
+                return []
+            body = (f"{m} is back but its check was not posted in time. Answer with data.decision \"wait\" (the check "
+                    "is asked for again) or \"skip\" (its slot is released unchecked).")
+        reason = "overdue" if kind in ("down", "rollback") else "timeout"
+        if (reason, f"{m}:{kind}") not in s.open_helps:
+            data: Dict[str, Any] = {"reason": reason, "machine": m, "kind": kind, "timeout": msg["id"]}
+            if kind == "slot" and self.blocked_by(m):
+                data["blocked_by"] = self.blocked_by(m)
+            out.append(draft("help", [PERSON], body=body, re=msg["id"], data=data))
+        return out
+
+    def _reroute(self, lost: str, re_id: int) -> List[Dict[str, Any]]:
+        """Open check requests that a lost or late machine was asked to answer go to a substitute."""
+        s = self.state
+        out = []
+        for rid, r in sorted(s.check_requests.items()):
+            if r["open"] and r["checker"] == lost and r["kind"] != "overdue" and s.phase.get(r["machine"]) == AWAITING_CHECK:
+                out.append(self._check_request(r["machine"], re_id, "recheck",
+                                               f"{r['machine']} waits for its check. Check it from outside and post check_result with evidence."))
+        return out
+
     def due(self, now: float) -> List[Dict[str, Any]]:
-        """Timeouts for expectations whose deadline has passed."""
+        """Timeouts for expectations whose deadline has passed, and jobs a down machine made miss."""
         if self.state.stopped:
             return []
         out = []
@@ -649,9 +1195,32 @@ class Referee:
                     [ALL],
                     body=f"No {' or '.join(e.types)} from {', '.join(missing)} in time.",
                     re=e.key[0],
-                    data={"for": e.key[0], "kind": e.key[1], "missing": missing, "types": list(e.types)},
+                    data={"for": e.key[0], "kind": e.key[1], "missing": missing, "types": list(e.types),
+                          "machine": e.machine},
                 )
             )
+        out.extend(self._missed_jobs(now))
+        return out
+
+    def _missed_jobs(self, now: float) -> List[Dict[str, Any]]:
+        """A job whose window has ended while a machine it needs was down, by the log (going_down to back)."""
+        s = self.state
+        out = []
+        if not s.first_ts:
+            return out
+        for job in self.cfg.jobs:
+            for w0, w1 in job_windows(job, now):
+                key = f"{job.name}|{_hhmm(w0)}|{int(w0 // 86400)}"
+                if w1 > now or w0 < s.first_ts or key in s.jobs_reported:
+                    continue
+                down = [m for m in job.machines
+                        if any(a < w1 and (b is None or b > w0) for a, b in s.down_spans.get(m, []))]
+                if down:
+                    out.append(draft(
+                        "help", [PERSON] + job.machines,
+                        body=f"{job.runs_on}'s {job.name} ({_hhmm(w0)}-{_hhmm(w1)} UTC) was missed: "
+                             f"{', '.join(down)} was down during it.",
+                        data={"reason": "job_missed", "job": job.name, "key": key, "down": down}))
         return out
 
     # ------------------------------------------------------------------- views
@@ -673,6 +1242,18 @@ class Referee:
             "rollbacks": dict(s.rollbacks),
             # Done, but on the old packages: rolled back and the re-check passed. Its updates stay pending.
             "rolled_back": sorted(m for m in self.names if s.phase[m] == DONE and s.rollbacks[m] > 0),
+            "skipped": sorted(m for m in self.names if s.phase[m] == SKIPPED),
+            "lost": self.lost(),
+            "skipped_down": dict(s.skipped_down),
+            "after_skip": list(s.after_skip),
+            "helps": [{"id": h, **{k: v for k, v in s.helps.get(h, {}).items() if k in ("reason", "machine", "kind")}}
+                      for h in sorted(s.open_helps.values())],
+            "overdue": dict(s.overdue),
+            "overdue_checks": copy.deepcopy(s.overdue_checks),
+            "check_requests": [
+                {"id": rid, "machine": r["machine"], "checker": r["checker"], "kind": r["kind"]}
+                for rid, r in sorted(s.check_requests.items()) if r["open"]
+            ],
             "sent": dict(s.sent),
             "budget": self.cfg.rules.message_budget,
             "budgets": {m: self.budget_of(m) for m in self.names},
@@ -686,6 +1267,7 @@ class Referee:
             "last_id": s.last_id,
             "approved_at": s.approved_ts,
             "starts_at": {m: t for m in self.names if (t := self.start_at(m)) is not None},
+            "expected_minutes": {m: self.expected_minutes(m) for m in self.names},
         }
 
 
@@ -695,7 +1277,8 @@ def snapshot(referee: Referee) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in vars(s).items():
         if k == "threads":
-            v = {r: {"rounds": t.rounds, "parties": sorted(t.parties), "help_id": t.help_id} for r, t in v.items()}
+            v = {r: {"rounds": t.rounds, "parties": sorted(t.parties), "help_id": t.help_id,
+                     "negotiators": sorted(t.negotiators)} for r, t in v.items()}
         elif k == "expectations":
             v = {
                 f"{key[0]}:{key[1]}": {"waiting": sorted(e.waiting), "types": list(e.types), "deadline": e.deadline,
@@ -745,7 +1328,7 @@ def may_act_summary(
             return True, ""
         return False, "apply_updates is allowed only in your own approved slot, after going_down"
     if action == "reboot":
-        if phase == DOWN:
+        if phase in (DOWN, SKIPPED):
             return True, ""
         return False, "reboot is allowed only while your machine is down in its own slot"
     if action == "rollback":
@@ -755,8 +1338,10 @@ def may_act_summary(
     if action == "check":
         if target is None or target not in cfg.names:
             return False, "check needs args.target, a machine"
-        if cfg.machine(target).checked_by != machine:
-            return False, f"you do not check {target}"
+        asked = [r["checker"] for r in summary.get("check_requests", []) if r["machine"] == target]
+        if cfg.machine(target).checked_by != machine and machine not in asked:
+            who = ", ".join(sorted(set(asked))) or cfg.machine(target).checked_by
+            return False, f"you do not check {target}; {who} does"
         return True, ""
     return False, f"unknown action {action}"
 

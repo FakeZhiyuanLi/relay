@@ -299,9 +299,8 @@ class Hub:
         busy = (DOWN, AWAITING_CHECK, FAILED)
         if st.phase.get(agent) in busy:
             return 0
-        for m in self.cfg.machines:
-            if m.checked_by == agent and st.phase.get(m.name) == AWAITING_CHECK:
-                return 0
+        if any(r["open"] and r["checker"] == agent for r in st.check_requests.values()):
+            return 0
         return 1
 
     def serve(self, host: str, port: int) -> Tuple[str, int]:

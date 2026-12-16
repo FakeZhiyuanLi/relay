@@ -56,7 +56,7 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(res.rollbacks, 1)
         fails = [m for m in store.messages(res.run) if m["type"] == "check_result" and not m["data"]["pass"]]
         self.assertEqual([(m["from"], m["data"]["machine"]) for m in fails], [("rack1", "vps1")])
-        self.assertEqual(fails[0]["data"]["evidence"]["backup_pull"], "rsync exit 23")
+        self.assertEqual(fails[0]["data"]["evidence"]["backup_source"], "rsync exit 23")
 
     def test_crash_mid_reboot_resumes_from_the_log(self):
         res, _ = self.run_scenario("crash-mid-reboot")

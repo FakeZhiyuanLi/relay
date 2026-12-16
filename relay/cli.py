@@ -107,8 +107,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     unscheduled = [m for m in st["phases"] if m not in {r['machine'] for r in st['schedule']}]
     for m in unscheduled:
         print(f"  no slot: {m:<12} {st['phases'][m]}")
-    if st["help_open"]:
-        print("  help waiting: " + ", ".join(str(h) for h in st["help_open"]))
+    for h in st.get("helps") or [{"id": x} for x in st["help_open"]]:
+        if h.get("reason") in ("overdue", "timeout", "no_checker"):
+            print(f"  help {h['id']} ({h['reason']}, {h.get('machine')}): relay answer {h['id']} \"...\" --decision wait|skip")
+        else:
+            print(f"  help {h['id']}" + (f" ({h['reason']})" if h.get("reason") else "") + f": relay answer {h['id']} \"...\"")
     if st["stopped"]:
         print("  STOPPED")
     return 0
@@ -125,7 +128,8 @@ def cmd_approve(args: argparse.Namespace) -> int:
 
 
 def cmd_answer(args: argparse.Namespace) -> int:
-    out = _client(args, "person").send("answer", ["all"], re=args.help_id, body=args.text)
+    data = {"decision": args.decision} if args.decision else None
+    out = _client(args, "person").send("answer", ["all"], re=args.help_id, body=args.text, data=data)
     print(json.dumps(out["message"], indent=2))
     return 0 if out["accepted"] else 1
 
@@ -173,7 +177,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
     while True:
         try:
             st = client.state()
-            if st["stopped"] or all(p == "done" for p in st["phases"].values()):
+            if st["stopped"] or all(p in ("done", "skipped") for p in st["phases"].values()):
                 print(f"relay agent {args.machine}: run {'stopped' if st['stopped'] else 'finished'}", flush=True)
                 return 0
             rec = agent.step(wait=args.wait)
@@ -266,7 +270,8 @@ def cmd_sim(args: argparse.Namespace) -> int:
               f"model turns {res.model_turns} (skipped {res.skipped_turns}, lost {res.lost_decisions}), "
               f"jobs {res.jobs}, {res.wall_seconds:.0f} s" + (f", stopped by {res.stop_reason}" if res.stop_reason else ""),
               flush=True)
-    return 0 if all(r["outcome"] == "done" for r in results) else 1
+    # A day that skipped a machine the person gave up on ("partial") ended as designed.
+    return 0 if all(r["outcome"] in ("done", "partial") for r in results) else 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -299,6 +304,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     s = sub.add_parser("answer", help="answer a help message")
     s.add_argument("help_id", type=int)
     s.add_argument("text")
+    s.add_argument("--decision", choices=["wait", "skip"],
+                   help="for a machine that is late or did not act in time: wait longer, or skip it for today")
     s.set_defaults(func=cmd_answer)
 
     s = sub.add_parser("stop", help="halt every agent")

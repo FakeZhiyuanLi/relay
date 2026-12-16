@@ -32,10 +32,14 @@ checker_must_pass = true
 check_within_s = 900
 back_within_s = 2700
 approve_within_s = 3600
+overdue_wait_s = 900        # one more wait for a machine that is late, when the person says "wait"
+job_guard_minutes = 30      # slot length assumed for job windows when nothing better is known
+# last_slots = ["ms1"]      # the person fixes the last slots (ms1 hosts the hub and the model)
 
 # Every agent uses the model and the hub on ms1, so every machine depends on ms1.
 # rack1 pulls vps1's backup, so the two depend on each other.
 
+# patch_minutes: what the machine's last patch day took (apply and restart); 0 if unknown.
 # checks: what the checker runs from its own machine. tcp:HOST:PORT, an http(s) URL (2xx/3xx passes),
 # or cmd:COMMAND (run on the checker; exit 0 passes), e.g. a dry run of the backup pull.
 
@@ -70,3 +74,11 @@ name = "ms1"
 checked_by = "rack1"
 checks = ["tcp:ms1:22"]
 depends_on = []
+
+# rack1 pulls vps1's LCP Sync backup every night; neither may be down then.
+[[job]]
+name = "backup-pull"
+runs_on = "rack1"
+needs = ["vps1"]
+at_utc = "06:15"
+minutes = 9

@@ -29,7 +29,7 @@ def dump(d: sqlite3.Connection, run: str) -> str:
         rows.append((m["ts"], 1, m["id"], "msg", dict(m)))
     for a in d.execute("SELECT * FROM actions WHERE run = ? ORDER BY id", (run,)):
         # The model's rejected or repaired answers come before the message they led to in the same second.
-        answer = json.loads(a["record"]).get("action") in ("invalid_answer", "repaired_answer")
+        answer = json.loads(a["record"]).get("action") in ("invalid_answer", "repaired_answer", "contradicted_check")
         rows.append((a["ts"], 0 if answer else 2, a["id"], "act", dict(a)))
     rows.sort(key=lambda r: (r[0], r[1], r[2]))
     out = [f"# {run}", ""]

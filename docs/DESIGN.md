@@ -39,20 +39,21 @@ message that breaks a rule is answered by a `refused` message in the log.
 | Type | Sent by | `data` | Notes |
 | --- | --- | --- | --- |
 | `survey` | agent | object | What my machine needs and runs |
-| `propose` | agent | `slot` (1..number of machines), optional `start` (`HH:MM` UTC), `minutes` | Claims a slot; moves the sender's earlier claim |
-| `object` | agent | `rule` (text) or `evidence` (non-empty object) | Needs `re` |
+| `propose` | agent | `slot` (1..number of machines), optional `start` (`HH:MM` UTC), `minutes`, `move` | Claims a slot; moves the sender's earlier claim only with `move: true` |
+| `object` | agent | `rule` (text) or `evidence` (non-empty object) | Needs `re`, or `machine` (replies to that machine's claim) or `version` (replies to the proposal that made it); the channel logs the `re` |
 | `agree` | agent | `version` | Accepts schedule version N |
-| `evidence` | agent | `evidence` (non-empty object) | Needs `re` |
+| `evidence` | agent | `rule` or `evidence`, as `object` | Needs `re`, `machine` or `version`, as `object` |
+| `note` | agent | free; optional `minutes` | Changes no schedule. After approval, the owner's `minutes` is its new estimate: the projection uses it, and the job rule uses it only when it is longer |
 | `going_down`, `back`, `rollback` | agent | optional `machine` (must be the sender) | |
-| `check_result` | agent | `machine`, `pass` (bool), `evidence` (non-empty object) | Only from that machine's checker |
+| `check_result` | agent | `machine`, `pass` (bool), `evidence` (non-empty object), `reported` | Answers an open `check_request` (its `re`, or the newest one to the sender); the agent runtime fills `pass` and `evidence` from its check |
 | `help` | agent | free | To the person, when the agent is stuck (one open at a time) |
-| `check_request` | channel | `machine`, `attempt` | Sent to the checker after `back` |
-| `refused` | channel | `rule`, `reason`, `attempt` | Sent to the sender |
-| `timeout` | channel | `for`, `kind`, `missing`, `types` | Sent to all |
-| `approve_request` | channel | `version`, `schedule` | Sent to the person |
-| `help` | channel | `reason` (`rounds`, `budget`, `failed_checks`) and its subject | Sent to the person and the agents concerned |
+| `check_request` | channel | `machine`, `attempt`, `kind` (`back`, `overdue`, `recheck`), `substitute_for` | Sent to the checker after `back`, or to a substitute (below) |
+| `refused` | channel | `rule`, `reason`, `attempt` (`job_window` adds `job`, `until`) | Sent to the sender |
+| `timeout` | channel | `for`, `kind`, `missing`, `types`, `machine` | Sent to all |
+| `approve_request` | channel | `version`, `schedule` (with projected times), `warnings` | Sent to the person |
+| `help` | channel | `reason` (`rounds`, `budget`, `failed_checks`, `overdue`, `timeout`, `job_missed`, `no_checker`) and its subject | Sent to the person and the agents concerned |
 | `approved` | person | `version` | |
-| `answer` | person | free | Needs `re` to an open `help` message |
+| `answer` | person | free; `decision` (`wait`, `skip`) | Needs `re` to an open `help` message; an `overdue` or `timeout` help needs a `decision` |
 | `stop` | person | free | Halts the run |
 
 ## Schedule
@@ -69,7 +70,16 @@ pending --going_down--> down --back--> awaiting_check --check_result(pass)--> do
                           |            check_result(fail)
                           |                  v
                           +----rollback---- failed
+
+any of pending, down, awaiting_check, failed --person's "skip"--> skipped --back (if it was down)--> awaiting_check
 ```
+
+A `skipped` machine no longer holds the later slots back. One skipped while down is *lost* when its checker
+found it unreachable after it went down: then only the machines that depend on it may not go down
+(`needs_lost`), and the machines it depends on may. Skipped while down but not known to be lost, it may still be
+installing or rebooting, so it counts as down both ways. A machine skipped while down may still roll back,
+and may come back; it is then checked as usual, and a pass shows as "pass after it was skipped" (`after_skip`):
+its updates may not be applied.
 
 `rollback` is allowed in every phase but `pending`: while `down` or `awaiting_check`, after a failed
 check, and after `done`, when a neighbour finds the breakage later. A rollback takes the machine down
@@ -86,15 +96,20 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | `locked` | A `propose` after the schedule is approved |
 | `stale_version` | An `agree` or `approved` for a version that is not current (or, for `approved`, not the one requested). The first such `agree` per agent and version is a race and not a round; repeating it is a round |
 | `not_approved` | `going_down` before the schedule is approved |
-| `checker_first` | `going_down` while an earlier slot's machine is not `done` |
+| `checker_first` | `going_down` while an earlier slot's machine is neither `done` nor `skipped` |
+| `job_window` | `going_down` by a machine a scheduled job needs when its slot (the longer of its agreed minutes and its `patch_minutes`, else `job_guard_minutes`; a later estimate only if longer; plus 5 minutes) would reach a job's window. The refusal says from when no window is reached (after one window, the next may hold it too), and the slot's deadline counts from then. A `rollback` is never held: a broken machine is fixed first. Not a round |
+| `needs_lost` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on is lost. Not a round |
+| `slot_move` | A `propose` for another slot by a machine that holds one, without `data.move: true`. Not a round |
+| `fixed_slot` | With `last_slots` set by the person, a `propose` that puts a listed machine anywhere but its fixed slot, or another machine in one. Not a round |
 | `too_early` | `going_down` more than a minute before the slot's agreed start (`data.start`, "HH:MM" UTC). The start is the occurrence nearest the approval, 12 hours either way. Not a round |
 | `one_machine_down` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on, or that depends on it, is down |
 | `owner_only` | `going_down`, `back` or `rollback` naming another machine |
 | `bad_phase` | `going_down` when not `pending`, `back` when not down, `rollback` when `pending` |
-| `not_checker` | `check_result` from an agent that is not the machine's checker |
-| `no_check_pending` | `check_result` for a machine that is not `awaiting_check` |
+| `not_checker` | `check_result` from an agent the open `check_request` (named in `re`, or any for that machine) was not sent to |
+| `no_check_pending` | `check_result` with no open `check_request` for it, or for a machine that is not `awaiting_check` (an `overdue` request excepted) |
+| `stale_check` | `check_result` replying to a `check_request` that is already answered or closed. Not a round |
 | `no_evidence` | `check_result` without evidence (when `checker_must_pass` is on) |
-| `cite` | `object` without a rule or evidence, or `object`/`evidence`/`answer` without `re` |
+| `cite` | `object` or `evidence` without a rule or evidence, or without `re` (or a machine or version to reply to); `answer` without `re`, or without a `decision` where one is needed |
 | `round_limit` | An agent message in a thread escalated to Help and not yet answered; and `propose`, `object` or `evidence` from any party of such a thread, whatever it replies to |
 | `budget` | An agent message beyond its message budget for the run. The budget counts accepted messages and refused attempts |
 | `stopped` | Any agent message after `stop` |
@@ -108,9 +123,12 @@ back and be checked. Their own rules (phases, checker, slot order) still apply.
 **Refusals that are not logged.** Refusals for `budget` and `stopped` are answered but not written to the
 log (they go to the rejects table), so a looping agent cannot grow the log or hide other messages.
 
-**Round limit.** A thread is a message and all replies to it, through `re`. Each `object` or `refused`
-in a thread is one round. A refusal of a message without `re` joins the thread of the sender's last
-refusal by the same rule, so repeating a refused message also counts. When a thread passes `max_rounds`
+**Round limit.** A thread is a message and all replies to it, through `re`. A round is a repeat: an
+`object` from an agent that already proposed or objected in the thread, or a `refused` for an agent already
+refused for the same rule in it (the first `stale_version` per agent and version is a race, the first other
+refusal a slip). Refusals for `budget`, `stopped`, `round_limit`, `sender`, `help_open`, `too_early`,
+`job_window`, `slot_move`, `fixed_slot` and `stale_check` never count. A refusal of a message without `re`
+joins the thread of the sender's last refusal by the same rule, so repeating a refused message counts. When a thread passes `max_rounds`
 (default 3), the channel sends `help`; the thread's parties are refused until the person answers that
 `help`, which resets the count. A `propose` for a slot whose clash is waiting for the person is refused
 the same way, with or without `re`.
@@ -118,6 +136,31 @@ the same way, with or without `re`.
 **Other Help.** The channel also sends `help` when an agent uses up its budget (an answer gives it another
 `message_budget`), and when a machine fails its check `max_rounds` times (an answer resets the count).
 An agent may send `help` itself, for example after three invalid model answers in a row.
+
+**Late machines.** When a machine misses its `back` deadline, the channel asks its checker to check it
+(`check_request` with `kind: overdue`; the result is information, it changes no phase) and sends the person an
+`overdue` help. The answer's `decision` is `wait` (one more `overdue_wait_s`, then another help) or `skip`
+(the machine becomes `skipped`). Other missed deadlines of a machine (a slot not started, a check not posted,
+a failed check not rolled back) send a `timeout` help with the same choice; `wait` on a check asks for it
+again (the new request replaces the old one, which until then can still be answered). A slot held by a job
+window that began after it opened is not late: its deadline moves instead. A decision acts only while the
+machine is still in the state the help was about; a help whose machine has moved on (came back, started its
+slot, was checked, rolled back) is moot, and an answer to it is refused with the reason. When a machine's
+checker is lost, skipped while down or overdue (or, on a second request, just down), its check goes to a
+substitute, the first machine in config order that is none of these; requests a late machine was asked to
+answer are sent again to a substitute. With nobody left, the person gets a `no_checker` help (wait: ask again;
+skip).
+
+**Scheduled jobs.** `[[job]]` (name, `runs_on`, `needs`, `at_utc`, `minutes`) is a daily job that needs its
+machines up. `job_window` keeps their slots out of its window. When a window ends while the log shows one of
+its machines down (from `going_down` to `back`, or skipped while down), the channel sends a `job_missed`
+help once.
+
+**Plans.** The schedule's rows carry `projected_start` and `projected_end`: from the approval (before it, from
+the current version's proposal), each slot after the previous one's end, its agreed start and any job window
+that holds it, lasting its expected minutes; done slots use their real times. The `approve_request` lists
+warnings for the person: slots with no minutes, agreed starts the previous slot cannot meet, slots held by a
+job. Nothing is refused at plan time. With `last_slots`, the person fixes which machines go last.
 
 **Deadlines.** A message with `expects` must be answered (with `re` to it) by each listed sender with one
 of the listed types within `within_s` seconds; otherwise the channel sends `timeout` to all. The channel
@@ -129,7 +172,7 @@ that can no longer be met closes: a rollback cancels the pending check, and a ne
 approval request for the old version.
 
 **Time.** The referee's state comes only from logged messages, so a replay at any time reaches the same
-state. Only `too_early` looks at the clock, when a message arrives. The state summary gives `approved_at`
+state. Only `too_early` and `job_window` look at the clock, when a message arrives. The state summary gives `approved_at`
 and `starts_at` (each agreed start as a time) so agents know when their slot opens.
 
 **Actions.** An agent may run `apply_updates` and `reboot` only while its machine is `down` in its own
@@ -153,6 +196,16 @@ message type used as the action (`{"action": "agree", ...}`) becomes a `post` of
 contradicts it; and an objection's or evidence message's `data.evidence` written as a sentence becomes
 `{"text": sentence}`.
 
+A `check_result` carries the check tool's own result: the runtime sets `pass` and `evidence` from the agent's
+latest check of that machine made after the request, moves keys the model added to `data.reported`, and logs a
+`contradicted_check` record when the model's verdict or values differed. Without such a check the answer is
+not accepted ("run check first"). When the model's verdict was the opposite, the body is prefixed with the
+check tool's verdict. Recent messages carry their time (`at`, HH:MM). A machine a scheduled job
+needs sees `your_slot_waits_for_job` instead of an open slot, and a wait wakes when the window ends. An answer
+lost because the hub went down is shown on the next turn as a `hub_unreachable` record (a connection error),
+and the records of that answer are logged when the hub is back. A machine that needs a lost machine sees
+`your_slot_blocked_by_lost` and no open slot.
+
 A machine whose check failed rolls back, and when its re-check passes it is done for the day on its old
 packages: the state's `rolled_back` names it, the agent's view says `you_rolled_back`, and the updates
 wait for the person. There is no second attempt on the same day.
@@ -169,17 +222,26 @@ is checked (one that falls in the outage fires when the hub is back); between th
 answer that arrives during the outage, or after a limit was reached, is lost. The agents are not told that
 ms1 hosts the hub; `facts` on ms1 shows its services, as LabMon would. A model call that fails costs that agent its turn; ten in a row for one agent end
 the run. Applying updates blocks the agent for the machine's apply time, and rack1 pulls vps1's backup
-daily at 06:15 UTC for 9 minutes: the job is missed if either machine is down in that window (a machine counts as down while it reboots, not while it installs, and the job ignores the rsync fault). Only rack1's
+daily at 06:15 UTC for 9 minutes (a `[[job]]` in the sim's config): the job is missed if either machine is
+down in that window, rebooting or installing, or if vps1's rsync fault is active on its applied updates. The
+result as batches 1-3 measured it (reboots only, faults ignored) is kept beside it. Only rack1's
 status shows the job, with today's result (`not run yet`, `running`, `ok` or `missed (why)`), and an outside
 check of rack1 reports the same result. An outside check reports every probe it ran, passing or not (for
-vps1, the backup pull), and what LabMon shows for the target (`labmon_status`): evidence, not the decision. A refusal counts as stale when its rule reads the channel's
+vps1, `backup_source`: the source answers), and what LabMon shows for the target (`labmon_status`):
+evidence, not the decision. A check of a machine that is installing updates says so and does not pass. The
+update list says whether the updates will need a restart (`restart_expected`). The sim's `patch_minutes`
+(15, 10, 20, 20, 15) are a guide with an error, as from an earlier, smaller patch day; the machines take 11,
+7, 17, 17 and 25 minutes. The automatic person approves every request, waits once for a late machine and
+then skips it if its checker found it unreachable since it went down (otherwise on the fourth help), skips
+other late machines on the third help of the same kind, and skips a slot blocked by a lost machine at once. A refusal counts as stale when its rule reads the channel's
 state (a lease, a version, a phase) and the channel had logged other messages between the agent's snapshot
 and its post.
 
 Faults: `rsync-break` fails vps1's outside check (backup pull, `rsync exit 23`) after it applies updates;
 `stale-status` makes LabMon show rack2 offline for 90 s after it boots; `crash-mid-reboot` hangs
 rack-laptop's boot for 30 extra minutes (past the `back` deadline) and restarts its agent, which rebuilds
-what it knows from the hub's log.
+what it knows from the hub's log; `lost-machine` hangs it for good. A run ends when every machine is done or
+skipped; with a skipped machine its outcome is `partial`.
 
 ## Replay
 

@@ -296,7 +296,9 @@ class Concurrent(unittest.TestCase):
             for seed in (0, 1, 2):
                 with self.subTest(scenario=name, seed=seed):
                     res = run_sim(name, scripted(name), concurrency=5, seed=seed)
-                    self.assertEqual(res.outcome, "done", f"{res.phases} refused {res.refused}")
+                    # A machine that never boots is skipped by the person; the others finish.
+                    want = "partial" if name == "lost-machine" else "done"
+                    self.assertEqual(res.outcome, want, f"{res.phases} refused {res.refused}")
                     self.assertEqual(res.invalid_answers, 0)
                     self.assertEqual(res.concurrency, 5)
 

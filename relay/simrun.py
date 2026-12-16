@@ -38,31 +38,46 @@ check_within_s = 900
 back_within_s = 2700
 approve_within_s = 3600
 
+# patch_minutes: what the last (smaller) patch day took, so a guide with an error, as on the real day.
+# The simulated machines take 11, 7, 17, 17 and 25 minutes.
+
 [[machine]]
 name = "rack1"
 production = true
 checked_by = "vps1"
 depends_on = ["vps1", "ms1"]
+patch_minutes = 15
 
 [[machine]]
 name = "vps1"
 production = true
 checked_by = "rack1"
 depends_on = ["ms1"]
+patch_minutes = 10
 
 [[machine]]
 name = "rack2"
 checked_by = "rack-laptop"
 depends_on = ["ms1"]
+patch_minutes = 20
 
 [[machine]]
 name = "rack-laptop"
 checked_by = "rack2"
 depends_on = ["ms1"]
+patch_minutes = 20
 
 [[machine]]
 name = "ms1"
 checked_by = "rack1"
+patch_minutes = 15
+
+[[job]]
+name = "backup-pull"
+runs_on = "rack1"
+needs = ["vps1"]
+at_utc = "06:15"
+minutes = 9
 """
 
 HUB_MACHINE = "ms1"  # when it is down, the channel and the model are down for everyone
@@ -135,6 +150,27 @@ def _public(m: Dict[str, Any]) -> Dict[str, Any]:
     return {k: m[k] for k in ("id", "run", "at", "from", "to", "type", "re", "body", "data", "why", "expects")}
 
 
+def default_decision(help_msg: Dict[str, Any], state: Dict[str, Any], earlier: int) -> Optional[str]:
+    """The person's decision on a machine that is late or did not act in time.
+
+    A slot blocked by a lost machine is skipped at once (waiting cannot help). Otherwise the first answer is
+    wait. A machine that has not come back is skipped on the second help if its checker found it unreachable
+    since it went down, and on the fourth whatever the check said. Any other delay is skipped on the third.
+    `earlier` is how many answers the person already gave about the same machine and the same kind of delay.
+    """
+    data = help_msg.get("data") or {}
+    if help_msg.get("from") != "channel" or data.get("reason") not in ("overdue", "timeout", "no_checker"):
+        return None
+    if data.get("blocked_by"):
+        return "skip"
+    if earlier == 0:
+        return "wait"
+    if data["reason"] == "overdue":
+        seen = (state.get("overdue_checks") or {}).get(data.get("machine")) or {}
+        return "skip" if (seen.get("reachable") is False or earlier >= 3) else "wait"
+    return "skip" if earlier >= 2 else "wait"
+
+
 def default_answer(help_msg: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> str:
     """What a busy person would say: point at the answer format, or decline to rule.
 
@@ -147,6 +183,10 @@ def default_answer(help_msg: Dict[str, Any], state: Optional[Dict[str, Any]] = N
     approved = bool(state and state.get("approved"))
     if reason == "budget":
         return "You have more messages now. Use them only for what the rules need."
+    if reason == "job_missed":
+        return "Noted. I will run the job by hand after the patch day."
+    if reason == "no_checker":
+        return "Noted. I will check it myself after the patch day."
     if reason == "failed_checks":
         return "Follow the rules: roll back, or fix it and ask for the check again. I will not decide it for you."
     if "invalid answers" in body:
@@ -175,6 +215,19 @@ class AutoPerson:
         self.interventions: List[Dict[str, Any]] = []
         self.answers = answers or default_answer
 
+    def _earlier(self, help_msg: Dict[str, Any]) -> int:
+        """Answers already given about the same machine and kind of delay, read from the log."""
+        data = help_msg.get("data") or {}
+        msgs = self.channel.store.messages(self.channel.run)
+        def kind(d: Dict[str, Any]) -> str:  # down and rollback are one delay: the machine has not come back
+            return "down" if d.get("kind") in ("down", "rollback") else str(d.get("kind"))
+
+        helps = {m["id"]: m for m in msgs if m["type"] == "help" and m["id"] < help_msg["id"]
+                 and (m["data"] or {}).get("reason") == data.get("reason")
+                 and (m["data"] or {}).get("machine") == data.get("machine")
+                 and kind(m["data"] or {}) == kind(data)}
+        return sum(1 for m in msgs if m["type"] == "answer" and m["re"] in helps)
+
     def act(self) -> bool:
         acted = False
         for m in self.channel.read(PERSON, after=self.last_id, wait=0.0, limit=100000):
@@ -185,9 +238,25 @@ class AutoPerson:
                 self.interventions.append({"kind": "approve", "id": m["id"], "accepted": out["accepted"]})
                 acted = True
             elif m["type"] == "help" and PERSON in m["to"]:
-                out = self.channel.post({"type": "answer", "to": ["all"], "re": m["id"],
-                                         "body": self.answers(m, self.channel.state())}, PERSON)
-                self.interventions.append({"kind": "answer", "id": m["id"], "accepted": out["accepted"]})
+                state = self.channel.state()
+                if m["id"] not in state["help_open"]:
+                    continue  # already moot (the machine came back): nothing to answer
+                decision = default_decision(m, state, self._earlier(m))
+                if decision is not None:
+                    mins = int(self.channel.cfg.rules.overdue_wait_s // 60)
+                    if decision == "skip":
+                        body = "Skip it for today: its slot is released."
+                    elif (m["data"] or {}).get("kind") == "check":
+                        body = "Ask for the check again."
+                    else:
+                        body = f"Wait {mins} more minutes."
+                    msg = {"type": "answer", "to": ["all"], "re": m["id"], "body": body, "data": {"decision": decision}}
+                else:
+                    msg = {"type": "answer", "to": ["all"], "re": m["id"], "body": self.answers(m, state)}
+                out = self.channel.post(msg, PERSON)
+                self.interventions.append({"kind": "answer", "id": m["id"], "accepted": out["accepted"],
+                                           "reason": (m["data"] or {}).get("reason") if m["from"] == "channel" else "agent",
+                                           **({"decision": decision} if decision else {})})
                 acted = True
         return acted
 
@@ -221,6 +290,8 @@ class SimResult:
     lost_decisions: int = 0
     stale_refusals: Dict[str, int] = field(default_factory=dict)  # refused because the channel moved on mid-turn
     jobs: Dict[str, str] = field(default_factory=dict)
+    jobs_reboot_only: Dict[str, str] = field(default_factory=dict)  # the batch 1-3 measure: reboots only
+    skipped: List[str] = field(default_factory=list)
     wall_seconds: float = 0.0
     stop_reason: str = ""
     events: List[Dict[str, Any]] = field(default_factory=list)
@@ -257,7 +328,7 @@ def run_sim(
         raise ValueError(f"unknown scenario {scenario}; choose from {', '.join(SCENARIOS)}")
     cfg = cfg or loads(DEFAULT_CONFIG)
     clock = SimClock()
-    world = SimWorld(homelab(clock), clock, scenario_faults(scenario), homelab_jobs())
+    world = SimWorld(homelab(clock), clock, scenario_faults(scenario), homelab_jobs(cfg))
     store = store or Store(":memory:")
     run = run or f"sim-{scenario}"
     channel = Channel(cfg, store, run, clock=clock, config_text=DEFAULT_CONFIG)
@@ -360,6 +431,8 @@ def run_sim(
                             or (max_wall_s and time.monotonic() - wall0 >= max_wall_s)):
                         lost += 1
                         progressed = True
+                        if world.machines[m].up and not world.busy(m) and not _hub_up(world):
+                            agents[m].hub_unreachable(decision)
                         continue
                     before = channel.last_id
                     carry_out(m, agents[m].finish(decision), before)
@@ -368,7 +441,7 @@ def run_sim(
             st = channel.referee.state
             if on_round:
                 on_round(steps, clock(), dict(st.phase))
-            if st.stopped or all(p == "done" for p in st.phase.values()):
+            if st.stopped or all(p in ("done", "skipped") for p in st.phase.values()):
                 break
             worst = max(streak.items(), key=lambda kv: kv[1], default=("", 0))
             if worst[1] >= max_model_errors:
@@ -404,7 +477,8 @@ def run_sim(
     res.model_errors = len(errors)
     res.lost_decisions = lost
     res.wall_seconds = round(time.monotonic() - wall0, 1)
-    res.stop_reason = stop_reason or ("" if res.outcome == "done" else ("stopped" if res.outcome == "stopped" else f"max_steps {max_steps}"))
+    res.stop_reason = stop_reason or ("" if res.outcome in ("done", "partial") else
+                                      ("stopped" if res.outcome == "stopped" else f"max_steps {max_steps}"))
     return res
 
 
@@ -436,7 +510,8 @@ def summarize(scenario: str, run: str, channel: Channel, store: Store, steps: in
     by_type = Counter(m["type"] for m in msgs)
     refused = Counter(m["data"].get("rule") for m in msgs if m["type"] == "refused")
     done = all(p == "done" for p in st.phase.values())
-    outcome = "done" if done else ("stopped" if st.stopped else "incomplete")
+    partial = not done and all(p in ("done", "skipped") for p in st.phase.values())
+    outcome = "done" if done else ("partial" if partial else ("stopped" if st.stopped else "incomplete"))
     span = (msgs[-1]["ts"] - SIM_START) if msgs else 0.0
     order = [m["from"] for m in msgs if m["type"] == "going_down"]
     return SimResult(
@@ -459,6 +534,8 @@ def summarize(scenario: str, run: str, channel: Channel, store: Store, steps: in
         order=order,
         rolled_back=sorted(m for m, p in st.phase.items() if p == "done" and st.rollbacks.get(m, 0) > 0),
         jobs={j.name: (j.result or "pending") + (f" ({j.reason})" if j.reason else "") for j in world.jobs},
+        jobs_reboot_only={j.name: j.result_reboot_only or "pending" for j in world.jobs},
+        skipped=sorted(m for m, p in st.phase.items() if p == "skipped"),
         events=world.events,
     )
 

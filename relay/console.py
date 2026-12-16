@@ -107,7 +107,7 @@ CONSOLE_JS = r"""'use strict';
     check_result: OK, rollback: WARN, help: BAD, check_request: IDLE, refused: BAD, timeout: BAD,
     approve_request: WARN, approved: OK, answer: OK, stop: BAD};
   const PHASE = {pending: ['Waiting', IDLE], down: ['Down', INFO], awaiting_check: ['Being checked', INFO],
-    failed: ['Check failed', BAD], done: ['Done', OK]};
+    failed: ['Check failed', BAD], done: ['Done', OK], skipped: ['Skipped', BAD]};
   const CONFLICT = new Set(['object', 'refused', 'help', 'timeout', 'answer']);
   const CHECKS = new Set(['check_request', 'check_result', 'rollback', 'going_down', 'back']);
   let token = '', last = 0, filter = 'all', state = null;
@@ -228,7 +228,9 @@ CONSOLE_JS = r"""'use strict';
     const card = document.getElementById('needs-card');
     const items = [];
     if (state.approve_requested && !state.approved) items.push('Approve schedule version ' + state.approve_requested + ': relay approve ' + state.approve_requested);
-    (state.help_open || []).forEach(h => items.push('Answer help #' + h + ': relay answer ' + h + ' "…"'));
+    (state.helps || (state.help_open || []).map(id => ({id}))).forEach(h => items.push(
+      'Answer help #' + h.id + ': relay answer ' + h.id + ' "…"' +
+      (['overdue', 'timeout', 'no_checker'].includes(h.reason) ? ' --decision wait|skip' : '')));
     if (state.stopped) items.push('The run is stopped.');
     card.classList.toggle('needs', items.length > 0);
     if (!items.length) needs.append(el('p', {style: 'margin:0', text: 'Nothing right now.'}));
@@ -236,7 +238,7 @@ CONSOLE_JS = r"""'use strict';
     const conflicts = msgs.filter(m => m.type === 'object' || m.type === 'refused').length;
     const person = msgs.filter(m => m.from === 'person').length;
     const first = msgs.length ? Date.parse(msgs[0].at) : Date.now();
-    const finished = state.stopped || Object.values(state.phases).every(p => p === 'done');
+    const finished = state.stopped || Object.values(state.phases).every(p => p === 'done' || p === 'skipped');
     const end = finished && msgs.length ? Date.parse(msgs[msgs.length - 1].at) : Date.now();
     const mins = Math.max(0, Math.round((end - first) / 60000));
     const stats = document.getElementById('stats');

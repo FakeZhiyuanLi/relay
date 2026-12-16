@@ -89,20 +89,27 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
     end = msgs[-1]["ts"] if msgs else 0.0
 
     surveys = {m["from"]: m["data"] for m in msgs if m["type"] == "survey"}
+    # A check of a machine that has not come back answers an "overdue" request: information, not a verdict.
+    overdue_reqs = {m["id"] for m in msgs if m["type"] == "check_request" and (m["data"] or {}).get("kind") == "overdue"}
+    verdicts = [m for m in msgs if m["type"] == "check_result" and m["re"] not in overdue_reqs]
     machines = []
     for mc in cfg.machines:
         name = mc.name
         downs = [m for m in msgs if m["type"] == "going_down" and m["from"] == name]
-        checks = [m for m in msgs if m["type"] == "check_result" and m["data"].get("machine") == name]
+        checks = [m for m in verdicts if m["data"].get("machine") == name]
         last_check = checks[-1] if checks else None
         rollbacks = st.rollbacks[name]
         phase = st.phase[name]
-        if phase == "done":
+        if phase == "done" and name in st.after_skip:
+            result, color = "Pass after it was skipped (updates may not be applied)", WARN
+        elif phase == "done":
             result, color = ("Pass after rollback", WARN) if rollbacks else ("Pass", OK)
         elif phase == "failed":
             result, color = "Check failed", BAD
         elif phase in ("down", "awaiting_check"):
             result, color = phase.replace("_", " ").capitalize(), INFO
+        elif phase == "skipped":
+            result, color = "Skipped by the person", WARN
         else:
             result, color = "Not started", IDLE
         slot = st.claims.get(name, {}).get("slot")
@@ -150,10 +157,11 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
 
     # A failed outside check is a disagreement between the checker and the machine's owner.
     for i, c in enumerate(msgs):
-        if c["type"] != "check_result" or c["data"].get("pass"):
+        if c["type"] != "check_result" or c["data"].get("pass") or c["re"] in overdue_reqs:
             continue
         target = c["data"].get("machine")
-        later = [m for m in msgs[i + 1:] if (m["type"] == "check_result" and m["data"].get("machine") == target)
+        later = [m for m in msgs[i + 1:] if (m["type"] == "check_result" and m["data"].get("machine") == target
+                                             and m["re"] not in overdue_reqs)
                  or (m["type"] == "rollback" and m["from"] == target)]
         rolled = any(m["type"] == "rollback" for m in later)
         nxt = next((m for m in later if m["type"] == "check_result"), None)

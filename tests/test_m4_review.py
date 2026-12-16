@@ -315,10 +315,14 @@ class Faults(unittest.TestCase):
     def test_a_passing_check_reports_every_probe(self):
         clock = SimClock()
         world = SimWorld(homelab(clock), clock, scenario_faults("rsync-break"), [])
-        self.assertEqual(world.check("rack1", "vps1")["evidence"]["backup_pull"], "ok")
+        self.assertEqual(world.check("rack1", "vps1")["evidence"]["backup_source"], "ok")
         world.apply_updates("vps1")
+        # While it installs, the check sees only that: nothing to judge yet.
         out = world.check("rack1", "vps1")
-        self.assertEqual((out["pass"], out["evidence"]["backup_pull"]), (False, "rsync exit 23"))
+        self.assertEqual((out["pass"], out["evidence"]), (False, {"reachable": True, "state": "installing updates"}))
+        clock.advance(301)
+        out = world.check("rack1", "vps1")
+        self.assertEqual((out["pass"], out["evidence"]["backup_source"]), (False, "rsync exit 23"))
 
     def test_labmon_lags_in_the_outside_check_during_stale_status(self):
         clock = SimClock()
