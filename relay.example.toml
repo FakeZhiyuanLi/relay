@@ -34,7 +34,8 @@ back_within_s = 2700
 approve_within_s = 3600
 overdue_wait_s = 900        # one more wait for a machine that is late, when the person says "wait"
 job_guard_minutes = 30      # slot length assumed for job windows when nothing better is known
-# last_slots = ["ms1"]      # the person fixes the last slots (ms1 hosts the hub and the model)
+last_slots = ["ms1"]        # the person fixed ms1 last (it hosts the hub and the model); the agents see the
+                            # fixed slot, not the reason
 
 # Every agent uses the model and the hub on ms1, so every machine depends on ms1.
 # rack1 pulls vps1's backup, so the two depend on each other.

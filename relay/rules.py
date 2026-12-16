@@ -504,19 +504,24 @@ class Referee:
             return Refusal("cite", f"help {msg['re']} no longer applies: {m} is {s.phase.get(m)} now", msg["re"])
         return None
 
+    def fixed_slots(self) -> Dict[str, int]:
+        """Slots the person fixed in the config (`last_slots`): machine -> slot, the last slots in order."""
+        fixed = self.cfg.rules.last_slots
+        first = len(self.names) - len(fixed) + 1
+        return {m: first + i for i, m in enumerate(fixed)}
+
     def _check_propose(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         s = self.state
         if s.approved is not None:
             return Refusal("locked", f"schedule version {s.approved} is approved; it no longer changes", msg["re"])
         slot = msg["data"]["slot"]
         me = msg["from"]
-        fixed = self.cfg.rules.last_slots
+        fixed = self.fixed_slots()
         if fixed:
-            first_fixed = len(self.names) - len(fixed) + 1
-            if me in fixed and slot != first_fixed + fixed.index(me):
-                return Refusal("fixed_slot", f"the person fixed {me}'s slot: slot {first_fixed + fixed.index(me)}", msg["re"])
-            if me not in fixed and slot >= first_fixed:
-                holder = fixed[slot - first_fixed]
+            if me in fixed and slot != fixed[me]:
+                return Refusal("fixed_slot", f"the person fixed {me}'s slot: slot {fixed[me]}", msg["re"])
+            holder = next((m for m, x in fixed.items() if x == slot), None)
+            if me not in fixed and holder is not None:
                 return Refusal("fixed_slot", f"the person fixed slot {slot} for {holder}", msg["re"])
         holder = s.leases.get(slot)
         if holder is not None and holder != me:
@@ -1328,6 +1333,7 @@ class Referee:
             "approve_requested": s.approve_requested,
             "approved": s.approved,
             "open_slot": self.open_slot(),
+            "fixed_slots": self.fixed_slots(),
             "phases": dict(s.phase),
             "down_reason": dict(s.down_reason),
             "down": self.down(),

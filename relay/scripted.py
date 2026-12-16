@@ -136,6 +136,11 @@ class ScriptedModel:
         me = ctx["machine"]
         st = ctx["state"]
         taken = {r["slot"]: r["machine"] for r in st["schedule"]}
+        fixed = st.get("fixed_slots") or {}
+        if me in fixed:
+            return fixed[me]
+        for m, x in fixed.items():  # slots the person fixed are not free for anyone else
+            taken.setdefault(x, m)
         want = PREFERRED[me]
         if me == "rack-laptop" and self.scenario in ("slot-clash", "stubborn"):
             refused = [r for r in ctx["recent"] if r["type"] == "refused" and r["from"] == "channel"]

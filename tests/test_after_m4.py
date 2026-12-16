@@ -985,3 +985,39 @@ minutes = 10
         hold = job_hold(cfg, "vps1", 720, day + 4 * 3600)  # 04:00, inside nightly
         self.assertEqual((hold[0], hold[2]), ("nightly", day + 5 * 3600 + 50 * 60))  # its end plus the margin
         self.assertIsNone(job_hold(cfg, "vps1", 720, day + 6 * 3600))  # between windows: nothing to protect
+
+
+class FixedLastSlot(unittest.TestCase):
+    """The person chose ms1 last for the real day (last_slots in relay.example.toml)."""
+
+    def test_the_example_config_puts_ms1_last(self):
+        import os
+        from relay.config import loads
+        with open(os.path.join(os.path.dirname(__file__), "..", "relay.example.toml")) as f:
+            cfg = loads(f.read())
+        self.assertEqual(cfg.rules.last_slots, ["ms1"])
+        self.assertEqual(Referee(cfg).fixed_slots(), {"ms1": 5})
+
+    def test_agents_are_told_the_fixed_slot_but_not_why(self):
+        clock = SimClock()
+        from relay.config import loads
+        cfg = loads(DEFAULT_CONFIG)
+        cfg.rules.last_slots = ["ms1"]
+        world = SimWorld(homelab(clock), clock, [], [])
+        ch = channel(cfg, clock=clock)
+        for me, line in (("ms1", "ms1 claims slot 5."), ("vps1", "The other machines claim slots 1-4.")):
+            agent = Agent(me, cfg, LocalClient(ch, world, me), SimDriver(world, me), lambda m, c: "", clock=clock)
+            system = agent.prompt(agent.prepare().ctx, None)[0]["content"]
+            self.assertIn("The person fixed these slots before the day: ms1 slot 5", system)
+            self.assertIn(line, system)
+            self.assertNotIn("hub", system.split("fixed these slots")[1].split("\n")[0])
+        self.assertEqual(ch.state()["fixed_slots"], {"ms1": 5})
+
+    def test_a_scripted_day_keeps_the_fixed_slot(self):
+        from relay.config import loads
+        cfg = loads(DEFAULT_CONFIG)
+        cfg.rules.last_slots = ["rack2"]  # rack2 would rather go first
+        res = run_sim("clean", lambda m: ScriptedModel("clean"), cfg=cfg)
+        self.assertEqual(res.outcome, "done")
+        self.assertEqual(res.order[-1], "rack2")
+        self.assertEqual(res.refused.get("fixed_slot", 0), 0)

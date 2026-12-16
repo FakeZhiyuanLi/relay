@@ -332,6 +332,16 @@ class Agent:
         held = [m for m, k in (st.get("skipped_down") or {}).items() if k == "down" and m in self.cfg.related(self.machine)]
         return sorted(set([m for m in self.me.depends_on if m in lost] + held))
 
+    def _fixed_line(self) -> str:
+        """Slots the person fixed before the day (a rule the channel enforces); the reason is not given."""
+        fixed = {m: len(self.cfg.names) - len(self.cfg.rules.last_slots) + 1 + i for i, m in enumerate(self.cfg.rules.last_slots)}
+        if not fixed:
+            return ""
+        free = len(self.cfg.names) - len(fixed)
+        return ("\nThe person fixed these slots before the day: " + ", ".join(f"{m} slot {x}" for m, x in fixed.items())
+                + (f". {self.machine} claims slot {fixed[self.machine]}." if self.machine in fixed
+                   else f". The other machines claim slots 1-{free}."))
+
     def _jobs_line(self) -> str:
         """The scheduled jobs this machine must stay up for (a rule the channel enforces)."""
         mine = [j for j in self.cfg.jobs if self.machine in j.machines]
@@ -455,7 +465,7 @@ schedule rows show projected_start and projected_end: when each slot will likely
 slots and any job window. After approval, an owner whose slot will take longer than planned may post a note
 with data.minutes (its new estimate).
 A machine the person skipped is out of today's order (lost: skipped while down and unreachable). If yours was
-skipped and comes back, post back; do not apply updates: they stay pending for the person.{self._jobs_line()}
+skipped and comes back, post back; do not apply updates: they stay pending for the person.{self._fixed_line()}{self._jobs_line()}
 
 Answer with exactly one JSON object and nothing else:
 {{"action": "{'|'.join(self.allowed)}", "args": {{...}}, "why": "one short sentence", "reasoning": "brief"}}
