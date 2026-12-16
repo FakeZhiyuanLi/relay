@@ -166,7 +166,7 @@ class Rules(unittest.TestCase):
         st = self.ch.state()
         self.assertEqual(st["services"]["env-faas"]["host"], "rack-laptop")
         self.assertEqual(st["phases"]["rack-laptop"], "pending")  # a service check is not a machine check
-        self.assertEqual(st["room"], {"rack2": 1, "rack-laptop": 0})  # rack2 keeps 1 for env-faas coming back
+        self.assertEqual(st["room"], {"rack2": 2, "rack-laptop": 0})  # room is kept for env-faas once rack2 is done
         self.s.ok("rack2", "going_down")
 
     def test_moves_need_a_host_room_and_a_target_that_can_take_it(self):
@@ -412,3 +412,100 @@ class Agents(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Liveness(unittest.TestCase):
+    """Every unsettled service state has a deadline or a Help (the review of the first build), each pinned."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.ch = channel(loads(SVC), clock=self.clock)
+        self.s = Script(self.ch)
+        self.s.scheduled_and_approved(ORDER2)
+
+    def helps(self, out):
+        return [(m["data"].get("reason"), m["data"].get("kind")) for m in out if m["type"] == "help"]
+
+    def test_an_unanswered_service_check_is_asked_at_most_three_more_times(self):
+        self.s.ok("rack2", "move_service", data={"service": "env-faas", "to": "rack-laptop"})
+        self.s.ok("rack-laptop", "service_moved", data={"service": "env-faas"})
+        seen = []
+        for _ in range(6):
+            self.clock.advance(601)
+            seen += self.ch.tick()
+        self.assertEqual(len(of_type(seen, "check_request")), 3)
+        self.assertIn(("move", "move"), self.helps(seen))
+
+    def test_a_failed_copy_has_a_rollback_deadline(self):
+        Rules.push(self, passes=False)
+        self.clock.advance(1201)
+        self.assertIn(("move", "stray"), self.helps(self.ch.tick()))
+
+    def test_a_home_that_cannot_take_its_service_back_asks_the_person(self):
+        Rules.push(self)
+        self.s.patch("rack2")
+        self.s.ok("rack2", "move_back", data={"service": "env-faas"})
+        out = self.s.ok("rack2", "service_moved", data={"service": "env-faas"})
+        req = of_type(out["derived"], "check_request")[0]
+        out = self.s.ok(req["to"][0], "check_result", re=req["id"],
+                        data={"machine": "rack2", "service": "env-faas", "pass": False, "evidence": {"env-faas": "failed"}})
+        out = self.s.ok("rack-laptop", "move_back", data={"service": "env-faas"})  # rolls the failed copy back
+        h = [m for m in out["derived"] if m["type"] == "help" and m["data"]["reason"] == "services_away"]
+        self.assertEqual([x["data"]["services"] for x in h], [["env-faas"]])
+        # rack-laptop's slot is held by env-faas too, and no machine has room for it: a second decision.
+        self.assertIn("services_held", [m["data"]["reason"] for m in out["derived"] if m["type"] == "help"])
+        self.s.ok("person", "answer", re=h[0]["id"], data={"decision": "skip"}, body="Leave it.")
+        self.assertTrue(self.ch.state()["services"]["env-faas"]["left"])
+
+    def test_a_late_move_help_is_moot_once_the_copy_is_reported(self):
+        self.s.ok("rack2", "move_service", data={"service": "env-faas", "to": "rack-laptop"})
+        self.clock.advance(601)
+        h = [m for m in of_type(self.ch.tick(), "help") if m["data"]["reason"] == "move"][0]
+        self.s.ok("rack-laptop", "service_moved", data={"service": "env-faas"})
+        self.assertNotIn(h["id"], self.ch.state()["help_open"])
+
+    def test_the_slot_deadline_waits_while_a_service_moves(self):
+        self.s.ok("rack2", "move_service", data={"service": "env-faas", "to": "rack-laptop"})
+        self.s.ok("rack-laptop", "service_moved", data={"service": "env-faas"})
+        self.clock.advance(1801)
+        self.assertNotIn(("timeout", "slot"), self.helps(self.ch.tick()))
+
+    def test_a_skipped_machine_holding_a_service_is_not_rebooted(self):
+        from relay.rules import may_act
+        h = [m for m in self.s.refused("rack2", "going_down", "services_held")["derived"] if m["type"] == "help"]
+        self.assertEqual(h, [])  # rack-laptop has room: no Help yet
+        self.clock.advance(1801)
+        slot = [m for m in of_type(self.ch.tick(), "help") if m["data"].get("kind") == "slot"][0]
+        self.s.ok("person", "answer", re=slot["id"], data={"decision": "skip"}, body="Skip it.")
+        ok, why = may_act(self.ch.referee, "rack2", "reboot")
+        self.assertFalse(ok)
+        self.assertIn("env-faas", why)
+
+    def test_a_guest_handed_back_to_its_pending_home_uses_the_room_kept_for_it(self):
+        cfg = loads(SVC.replace('name = "rack-laptop"\ncapacity = 2', 'name = "rack-laptop"\ncapacity = 1'))
+        ch = channel(cfg, clock=self.clock)
+        s = Script(ch)
+        s.scheduled_and_approved(["vps1", "rack1", "rack-laptop", "rack2", "ms1"])
+        s.patch("vps1")
+        s.patch("rack1")
+        # rack-laptop's slot: env-diayn goes to rack2 (room 2), and comes back after rack-laptop is done.
+        s.ok("rack-laptop", "move_service", data={"service": "env-diayn", "to": "rack2"})
+        out = s.ok("rack2", "service_moved", data={"service": "env-diayn"})
+        req = of_type(out["derived"], "check_request")[0]
+        s.ok(req["to"][0], "check_result", re=req["id"],
+             data={"machine": "rack2", "service": "env-diayn", "pass": True, "evidence": {"env-diayn": "ok"}})
+        s.patch("rack-laptop")
+        s.ok("rack-laptop", "move_back", data={"service": "env-diayn"})  # room 1 of 1, kept for it
+
+    def test_a_start_record_counts_for_its_move_even_when_the_move_was_not_addressed_to_it(self):
+        ag = Agents("test_start_service_needs_a_move_and_service_moved_needs_start_service")
+        ag.setUp()
+        ag.say("rack2", action="post", args={"type": "move_service", "to": ["person"],
+                                             "data": {"service": "env-faas", "to": "rack-laptop"}, "body": "move"})
+        ag.say("rack-laptop", action="start_service", args={"service": "env-faas"})
+        ag.clock.advance(200)
+        ag.world.tick()
+        out = ag.say("rack-laptop", action="post", args={"type": "service_moved", "to": ["all"],
+                                                         "data": {"service": "env-faas"}, "body": "moved"})
+        self.assertNotIn("run start_service", str(out))
+        self.assertEqual(len(ag.ch.state()["service_checks"]), 1)

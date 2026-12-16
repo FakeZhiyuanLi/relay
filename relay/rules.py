@@ -15,8 +15,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .config import Config, Job
 from .protocol import AGENT_TYPES, ALL, CHANNEL, PERSON, PERSON_TYPES, InvalidMessage, has_evidence
-from .services import (SERVICE_HELPS, SERVICE_RACE_RULES, SERVICE_RULES, SERVICE_TYPES, ServiceRules,
-                       init_service_state)
+from .services import (SERVICE_HELPS, SERVICE_RACE_RULES, SERVICE_RULES, SERVICE_TIMEOUTS, SERVICE_TYPES,
+                       ServiceRules, init_service_state)
 
 PENDING, DOWN, AWAITING_CHECK, FAILED, DONE = "pending", "down", "awaiting_check", "failed", "done"
 # The person released the machine's slot: the day goes on without it. It may still come back and be checked.
@@ -834,7 +834,6 @@ class Referee(ServiceRules):
             elif data["pass"]:
                 s.phase[target] = DONE
                 s.done_ts[target] = msg["ts"]
-                self._expect_return(msg, target)
                 self._close_helps(target, ("check",), f"{target}'s check was posted")
                 self._expect_open_slot(msg)
             else:
@@ -890,7 +889,7 @@ class Referee(ServiceRules):
                 e.closed = True
             m = data.get("machine")
             tkind = self._timeout_kind(data)
-            if data["kind"] in ("move", "return"):
+            if data["kind"] in SERVICE_TIMEOUTS:
                 tkind = data["kind"]
             elif data["for"] in s.service_checks:
                 tkind = "service_check"
@@ -899,7 +898,11 @@ class Referee(ServiceRules):
                 s.overdue[m] = mid
             if s.timeouts[mid]["kind"] == "slot" and m in s.phase and s.phase[m] == PENDING:
                 hold = job_hold(self.cfg, m, self.expected_minutes(m), msg["ts"])
-                if hold is not None:
+                if hold is None and self.services_blocking_slot(m):
+                    # Waiting for services to move (or for the person's decision on them): not late either.
+                    s.timeouts[mid]["held"] = True
+                    self._expect(msg, "slot", {m}, ("going_down",), self.cfg.rules.slot_within_s, m)
+                elif hold is not None:
                     # Held by a job window that began after the slot opened: not late, its deadline moves.
                     s.timeouts[mid]["held"] = True
                     self._expect(msg, "slot", {m}, ("going_down",), int(hold[2] - msg["ts"] + self.cfg.rules.slot_within_s), m)
@@ -926,6 +929,8 @@ class Referee(ServiceRules):
         elif mtype == "stop":
             s.stopped = True
             self._close(lambda e: True)
+
+        self._sync_service_deadlines(msg)
 
         if msg.get("expects"):
             ex = msg["expects"]
@@ -1236,7 +1241,7 @@ class Referee(ServiceRules):
         s = self.state
         info = s.timeouts.get(msg["id"]) or {}
         kind, m = info.get("kind"), info.get("machine")
-        if kind in ("move", "service_check", "return"):
+        if kind in SERVICE_TIMEOUTS:
             return self._react_service_timeout(msg, info)
         if kind not in ("down", "rollback", "slot", "failed", "check") or m not in s.phase:
             return []
@@ -1407,7 +1412,8 @@ class Referee(ServiceRules):
                 "service_checks": [{"id": rid, "machine": r["machine"], "service": r["service"], "checker": r["checker"]}
                                    for rid, r in sorted(s.service_checks.items()) if r["open"]],
                 "room": {m: self.push_room(m) for m in self.names if self.capacity(m) > 0},
-                "waivers": {m: list(v) for m, v in s.waivers.items()}} if s.svc else {}),
+                "waivers": {m: list(v) for m, v in s.waivers.items()},
+                "service_blockers": self.service_blockers()} if s.svc else {}),
             "last_id": s.last_id,
             "approved_at": s.approved_ts,
             "starts_at": {m: t for m in self.names if (t := self.start_at(m)) is not None},
@@ -1457,6 +1463,18 @@ def draft(
     }
 
 
+def _summary_held(summary: Dict[str, Any], machine: str) -> List[str]:
+    """Movable services that hold `machine`, judged from the state summary (as the channel counts them)."""
+    waived = (summary.get("waivers") or {}).get(machine, [])
+    out = []
+    for name, v in sorted((summary.get("services") or {}).items()):
+        mv = v.get("move")
+        if v["movable"] and name not in waived and (v["host"] == machine or v.get("stray") == machine
+                                                     or (mv and machine in (mv["to"], mv["from"]))):
+            out.append(name)
+    return out
+
+
 def may_act_summary(
     summary: Dict[str, Any], cfg: Config, machine: str, action: str, target: Optional[str] = None,
     service: Optional[str] = None,
@@ -1476,6 +1494,9 @@ def may_act_summary(
         if cfg.machine(machine).restart_with_apply and not (phase == DOWN and reason == "rollback"):
             # Its update step restarts it; a second restart would be a second outage of the hub.
             return False, f"apply_updates restarts {machine} itself; reboot only after a rollback"
+        if phase == SKIPPED and _summary_held(summary, machine):
+            return False, (f"{machine} still runs {', '.join(_summary_held(summary, machine))}: it is not rebooted while "
+                           "it holds a service")
         if phase in (DOWN, SKIPPED):
             return True, ""
         return False, "reboot is allowed only while your machine is down in its own slot"

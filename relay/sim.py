@@ -78,6 +78,7 @@ class SimInstance:
     """One copy of a service on a host: ready from `ready_at` (after its data is copied)."""
 
     ready_at: float
+    moved: bool = False  # made by a move (not the copy the service started the day with)
 
 
 @dataclass
@@ -180,7 +181,9 @@ class SimWorld:
         return m.busy_until > self.clock() or m.copying_until > self.clock()
 
     def _broken(self, svc: SimService, host: str) -> bool:
+        inst = svc.instances.get(host)
         return any(f.active and f.kind == "breaks_service" and f.machine == host and f.detail.get("service") == svc.name
+                   and (not f.detail.get("new_only") or (inst is not None and inst.moved))
                    for f in self.faults)
 
     def _instance_state(self, svc: SimService, host: str) -> str:
@@ -197,7 +200,8 @@ class SimWorld:
         return "broken" if self._broken(svc, host) else "ready"
 
     def usage(self, host: str) -> int:
-        return sum(s.size for s in self.services.values() if host in s.instances)
+        """Environments of movable services on the host (as the config and the channel count them)."""
+        return sum(s.size for s in self.services.values() if s.movable and host in s.instances)
 
     def _failover(self, host: str) -> None:
         """The host stops serving (it installs or reboots): its services' traffic goes to a ready standby."""
@@ -246,7 +250,7 @@ class SimWorld:
             if not sources:
                 return {"ok": False, "error": f"no running copy of {service} to copy its data from"}
         now = self.clock()
-        svc.instances[name] = SimInstance(ready_at=now + copy_s)
+        svc.instances[name] = SimInstance(ready_at=now + copy_s, moved=True)
         m.copying_until = max(m.copying_until, now + copy_s)
         self._log(name, "service_started", service=service, copy_s=copy_s)
         self._eval_services()
@@ -270,8 +274,10 @@ class SimWorld:
                 self._log(h, "service_stopped", service=name)
         self._eval_services()
 
-    def services_summary(self) -> Dict[str, Any]:
-        end = self.clock()
+    def services_summary(self, end: Optional[float] = None) -> Dict[str, Any]:
+        """Per service; down intervals still open are closed at `end` (the run's last message), not at
+        whatever time the simulation loop stopped."""
+        end = self.clock() if end is None else end
         out = {}
         for name, svc in self.services.items():
             down: Dict[str, float] = {}

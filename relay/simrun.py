@@ -100,7 +100,8 @@ def _sync_services(world: SimWorld, channel: Channel) -> None:
 def services_result(world: SimWorld, channel: Channel) -> Dict[str, Any]:
     """Per service: downtime (by cause) from the world, and its moves from the channel."""
     st = channel.referee.state
-    out = world.services_summary()
+    msgs = channel.store.messages(channel.run)
+    out = world.services_summary(msgs[-1]["ts"] if msgs else None)
     for name, v in out.items():
         moves = [mv for mv in st.moves.values() if mv["service"] == name]
         v["moves"] = {k: sum(1 for mv in moves if mv["kind"] in ("push", "back") and mv["result"] == k)
@@ -341,8 +342,16 @@ class AutoPerson:
                     who = (m["data"] or {}).get("machine") or "it"
                     if decision == "down":
                         body = f"Let {', '.join((m['data'] or {}).get('services') or [])} go down with {who} during its slot."
-                    elif decision == "skip" and (m["data"] or {}).get("reason") in ("move", "services_away"):
-                        body = f"Leave it: {who} stays where it is today."
+                    elif decision == "skip" and (m["data"] or {}).get("reason") == "services_away":
+                        body = f"Leave {', '.join((m['data'] or {}).get('services') or [])} where they run today."
+                    elif decision == "skip" and (m["data"] or {}).get("kind") == "stray":
+                        body = f"Drop {who}'s failed copy."
+                    elif decision == "skip" and (m["data"] or {}).get("reason") == "move":
+                        body = f"Drop the move of {who}; it stays where it runs."
+                    elif (m["data"] or {}).get("reason") == "move":
+                        body = f"Ask again about {who}."
+                    elif (m["data"] or {}).get("reason") == "services_away":
+                        body = f"Wait {mins} more minutes for {who} to take its services back."
                     elif decision == "skip":
                         body = f"Skip {who} for today: its slot is released."
                     elif (m["data"] or {}).get("kind") == "check":

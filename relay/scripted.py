@@ -176,16 +176,15 @@ class ScriptedModel:
             # A copy asked of me.
             if mv and mv["to"] == me and not mv["moved"]:
                 started = [x for x in records if x["action"] == "start_service" and x["args"].get("service") == name
-                           and x.get("ok") and (x.get("seen") or 0) >= mv["id"]]
+                           and x.get("ok") and x.get("move") == mv["id"]]
                 if started:
                     return _post("service_moved", data={"service": name}, body=f"{name} now runs on {me}.",
                                  why="My copy is ready.")
                 return _answer("start_service", {"service": name}, f"Take {name} as asked.")
         # Mine back, once my check passed (between slots: no machine down).
-        if ctx["my_phase"] == "done" and "down" not in st["phases"].values():
+        if "down" not in st["phases"].values():
             for name, v in sorted(svcs.items()):
-                if v["home"] == me and v["host"] != me and v["movable"] and not v.get("move") and not v.get("left") \
-                        and me not in v.get("failed_on", []):
+                if v["home"] == me and v.get("returning"):
                     return _post("move_back", data={"service": name}, body=f"{me} is done; taking {name} back.",
                                  why="My check passed: my service comes home.")
         # Moving mine out when my slot is open.
@@ -193,8 +192,7 @@ class ScriptedModel:
         if st["approved"] is not None and st["open_slot"] == mine and ctx["my_phase"] == "pending":
             if any(v.get("move") for v in svcs.values()):
                 return _answer("wait", {"seconds": 60}, "A move is in flight.")
-            guests = [n for n, v in svcs.items() if v["host"] == me and v["home"] != me
-                      and st["phases"].get(v["home"]) == "done"]
+            guests = [n for n, v in svcs.items() if v["host"] == me and v.get("returning")]
             if guests:
                 return _answer("wait", {"seconds": 60}, f"{', '.join(guests)} goes home first.")
             waived = (st.get("waivers") or {}).get(me, [])

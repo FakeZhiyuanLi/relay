@@ -146,7 +146,7 @@ def _repair(obj: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
     if args is not None and not isinstance(args, dict):
         return obj, ""  # args that is text or a list has no single reading; parse_action says why
     done: List[str] = []
-    if isinstance(args, dict) and not _text(obj.get("why")) and obj.get("action") in ACTIONS + AGENT_TYPES:
+    if isinstance(args, dict) and not _text(obj.get("why")) and obj.get("action") in ACTIONS + SERVICE_ACTIONS + AGENT_TYPES:
         args = dict(args)
         holder: Optional[Dict[str, Any]] = args if _text(args.get("why")) else None
         if holder is None and isinstance(args.get("message"), dict) and _text(args["message"].get("why")):
@@ -346,11 +346,14 @@ class Agent:
             elif mv and mv["to"] == me and not mv["moved"]:
                 todo.append(f"take {name}: run start_service with args.service \"{name}\", then post service_moved "
                             f"with data.service \"{name}\"")
-            elif v["home"] == me and v["host"] != me and not mv and v["movable"] and not v.get("left") \
-                    and ctx["my_phase"] == "done":
+            elif v["home"] == me and v.get("returning") and "down" not in st["phases"].values():
                 todo.append(f"take {name} back from {v['host']}: post move_back with data.service \"{name}\", then "
                             "start_service and service_moved")
-        if self._slot_open(ctx, ignore_job=True, ignore_services=True):
+            elif v["host"] == me and v.get("returning"):
+                todo.append(f"{name} goes home first: wait for {v['home']}'s move_back (do not move it yourself)")
+        guests_home = any(v.get("returning") and v["host"] == me for v in svcs.values())
+        if self._slot_open(ctx, ignore_job=True, ignore_services=True) and not guests_home \
+                and not st.get("service_blockers"):
             for name in self._services_held(st):
                 v = svcs[name]
                 if v["host"] != me or v.get("move") or v.get("stray"):
@@ -369,6 +372,7 @@ class Agent:
                          for n, v in sorted((st.get("services") or {}).items())},
             "room": st.get("room") or {},
             "your_slot_waits_for_services": self._services_held(st) or None,
+            "services_moving": st.get("service_blockers") or None,
             "service_todo": self._service_todo(ctx),
         }
 
@@ -385,7 +389,7 @@ class Agent:
             return False
         if self._blocked_by(ctx):
             return False
-        if not ignore_services and self.cfg.services and self._services_held(st):
+        if not ignore_services and self.cfg.services and (self._services_held(st) or st.get("service_blockers")):
             return False
         return ignore_job or not ctx.get("job_hold")
 
@@ -474,7 +478,7 @@ your_slot_waits_for_services."""
         if not mv or mv.get("to") != self.machine:
             return  # the channel refuses it and says why
         started = [r for r in self.records if r.get("action") == "start_service" and r.get("ok")
-                   and (r.get("args") or {}).get("service") == name and (r.get("seen") or 0) >= mv["id"]]
+                   and (r.get("args") or {}).get("service") == name and r.get("move") == mv["id"]]
         if not started:
             raise ActionError(f"run start_service with args.service \"{name}\" first: service_moved reports a copy "
                               "you started")
@@ -535,7 +539,9 @@ your_slot_waits_for_services."""
         out = {**raw, "data": data}
         if flipped:  # the body the model wrote says the opposite: say first what the check found
             verdict = "passes" if tool_pass else "FAILS"
-            out["body"] = (f"[check tool: {target} {verdict} the outside check] " + str(raw.get("body") or ""))[:2000]
+            what = (f"{service} on {target} {verdict} its check (the machine itself was not checked)" if service
+                    else f"{target} {verdict} the outside check")
+            out["body"] = (f"[check tool: {what}] " + str(raw.get("body") or ""))[:2000]
         if out.get("re") not in reqs:
             out["re"] = reqs[-1]  # answer the request that is open, not an older one
         return out
@@ -629,7 +635,13 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
                     + (f" (found only: {', '.join(sorted(k for k in raw if k not in ('to', 'why', 'reasoning')))[:80]})"
                        if any(k not in ("to", "why", "reasoning") for k in raw) else ""))
             if raw.get("type") not in AGENT_TYPES:
-                raise ActionError(f"message type {str(raw.get('type'))[:40]!r} does not exist; you may post only: {', '.join(AGENT_TYPES)}")
+                types = [t for t in AGENT_TYPES if self.cfg.services or t not in SERVICE_TYPES]
+                hint = (' (start_service is an action: {"action": "start_service", "args": {"service": ...}})'
+                        if raw.get("type") == "start_service" and self.cfg.services else "")
+                raise ActionError(f"message type {str(raw.get('type'))[:40]!r} does not exist; you may post only: "
+                                  f"{', '.join(types)}{hint}")
+            if raw.get("type") in SERVICE_TYPES and not self.cfg.services:
+                raise ActionError(f"{raw.get('type')}: this run has no services to move")
             if raw.get("type") == "check_result":
                 raw = self._tool_evidence(raw, state, act)
             if raw.get("type") == "service_moved":
@@ -641,7 +653,13 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
             return raw
         target = act["args"].get("target") if a == "check" else None
         service = act["args"].get("service") if a in ("check", "start_service") else None
+        svcs = state.get("services") or {}
+        if a == "check" and target in svcs and service is None:
+            raise ActionError(f"{target} is a service: check it where it runs, with args "
+                              f"{{\"target\": \"{svcs[target]['host']}\", \"service\": \"{target}\"}}")
         ok, reason = may_act_summary(state, self.cfg, self.machine, a, target, service)
+        if ok and a == "start_service":
+            act["move_id"] = ((svcs.get(service) or {}).get("move") or {}).get("id")
         if not ok:
             raise ActionError(reason)
         return None
@@ -822,6 +840,8 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
                   "result": _trim_check(result) if a == "check" else _trim(result), "why": act["why"]}
         if a in ("check", "start_service"):
             record["seen"] = self.last_id  # which check requests (or moves) this action can answer
+        if a == "start_service" and act.get("move_id") is not None:
+            record["move"] = act["move_id"]  # the move it starts the copy for (from the state, not the inbox)
         try:
             self.client.log_action(record)
         except Exception:  # the machine may be going down (reboot); the record is best effort
