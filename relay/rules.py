@@ -1338,11 +1338,13 @@ class Referee(ServiceRules):
             if e.closed or e.deadline > now:
                 continue
             missing = sorted(e.waiting)
+            special = self.service_timeout_draft(e) if self.state.svc else None
             out.append(
                 draft(
                     "timeout",
-                    [ALL],
-                    body=(f"No {' or '.join(e.types)} about {e.machine} from {', '.join(missing)} in time."
+                    special[0] if special else [ALL],
+                    body=special[1] if special else
+                         (f"No {' or '.join(e.types)} about {e.machine} from {', '.join(missing)} in time."
                           if e.machine and e.machine not in missing else
                           f"No {' or '.join(e.types)} from {', '.join(missing)} in time."),
                     re=e.key[0],
@@ -1420,6 +1422,8 @@ class Referee(ServiceRules):
                 "service_checks": [{"id": rid, "machine": r["machine"], "service": r["service"], "checker": r["checker"]}
                                    for rid, r in sorted(s.service_checks.items()) if r["open"]],
                 "room": {m: max(0, self.push_room(m)) for m in self.names if self.capacity(m) > 0},
+                "moves_closed": self.moves_closed(),
+                "targets": {n: self.move_targets(n) for n, v in self.state.svc.items() if v["movable"]},
                 "waivers": {m: list(v) for m, v in s.waivers.items()},
                 "service_blockers": self.service_blockers()} if s.svc else {}),
             "last_id": s.last_id,

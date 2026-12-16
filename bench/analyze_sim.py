@@ -254,6 +254,11 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
     contradicted = [a["record"] for a in acts if a["record"].get("action") == "contradicted_check"
                     and a["record"].get("accepted") is not False]
     unreachable = sum(1 for a in acts if a["record"].get("action") == "hub_unreachable")
+    # Wait answers (recorded from iteration 2 of service migration on): how often agents waited while a service
+    # step was theirs, and how often the runtime cut such a wait short with a reminder.
+    waits = [a["record"] for a in acts if a["record"].get("action") == "wait_answer"]
+    wait_stats = {"answers": len(waits), "with_step": sum(1 for w in waits if w.get("steps")),
+                  "reminded": sum(1 for w in waits if w.get("forced"))} if waits else None
     req = [m for m in msgs if m["type"] == "approve_request"
            and (approved is None or m["data"].get("version") == approved["data"]["version"])]
     warnings = req[-1]["data"].get("warnings", []) if req else []
@@ -402,6 +407,7 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
         "contradicted_pass": sum(1 for c in contradicted if _as_bool(c.get("model_pass")) is not None
                                  and _as_bool(c.get("model_pass")) != c.get("tool_pass")),
         "unreachable_shown": unreachable,
+        "waits": wait_stats,
         "warnings": warnings,
         # Schedules from before warnings existed carry no "warnings" key at all.
         "has_warnings": bool(req) and "warnings" in req[-1]["data"],
@@ -548,6 +554,10 @@ def main() -> None:
           + (f" ({errors} more calls failed and gave no answer)" if errors else ""))
     print("Messages where an agent mentions the hub or the model:",
           {x["run"]: x["hub_said"] for x in rows if x["hub_said"]} or "none")
+    wrows = [x["waits"] for x in rows if x.get("waits")]
+    print("Wait answers (all; while service_todo listed the agent's own step; cut short with a reminder):",
+          (f"{sum(w['answers'] for w in wrows)}; {sum(w['with_step'] for w in wrows)}; {sum(w['reminded'] for w in wrows)}"
+           if wrows else "n/a (not recorded before iteration 2)"))
     print("facts calls (machine asked about):", {x["run"]: x["facts_calls"] for x in rows if x["facts_calls"]} or "none")
     print_services(rows, bool(a.jsonl))
     print()

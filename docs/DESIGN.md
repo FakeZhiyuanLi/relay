@@ -217,9 +217,10 @@ machine again that day.
 | `moves_open` | `going_down` while any move is open, a failed copy is not rolled back, or a service can go home to a done home now (the home has room for it); a move while any machine is down. Services move between slots. Not a round |
 | `capacity` | A move whose target has no room: hosted services, open moves to it and failed copies on it count, and a home keeps room for its own services coming back (a push of another machine's service may not use it; any of the home's own may). Not a round |
 | `not_host` | `move_service` by an agent whose machine does not host the service; `move_back` by an agent that is not the service's home (or, for a failed copy, its host). Not a round |
-| `move_target` | A move to a machine that is not pending or done, is the open slot's holder, has capacity 0 or already hosts it; a service that is not movable; `move_back` before the home's own check passes. Not a round |
+| `move_target` | A move to a machine that is not pending or done, is the open slot's holder, has capacity 0 or already hosts it; a service that is not movable; a service that goes home to anything but its home; a service on a done or skipped machine to anything but its home (it moves only to free a machine for its slot); `move_back` before the home's own check passes. Not a round |
 | `move_open` | A second move of a service with one open, or of one with a failed copy not rolled back. Not a round |
 | `move_failed` | A move to a machine where the service failed its check today. Not a round |
+| `move_early` | `move_service` by a pending machine whose own slot is not open, except a service sent to its home once the home is done. A service parked on a machine that goes down earlier would have to move again. Not a round |
 | `guests_first` | `move_service` from a machine that still holds a service whose home is done. Not a round |
 | `no_move_pending` | `service_moved`, or a service check result, with no matching open move or request. Not a round |
 
@@ -237,6 +238,10 @@ Every state that is not settled has a deadline or a Help, so a day never stops i
   then the person (`services_away`: `wait`, or `skip` to leave it where it runs today).
 - A service that cannot go home (its copy failed there, the home is down or lost, or the home stays full
   while nothing moves and the service's host has no slot left): the person at once (`services_away`).
+- A slot whose machine could move a service out but has not, while nothing moves: after `check_within_s` a
+  `held_move` timeout addressed to it names the service and the machines that may take it, and comes again
+  every `check_within_s` while it stays idle. It is never a Help: the person is asked only when no machine can
+  take a service (below), and the usual slot deadline still applies.
 - A slot whose machine is held by a service no machine has room for, while nothing moves: the person
   (`services_held`: `down` lets those services go down with the machine for its slot, `wait` asks again after
   `overdue_wait_s`, `skip` skips the slot).
@@ -247,9 +252,17 @@ check takes the machine down again, so it obeys the same service rules as `going
 rollback of a machine is never held: a broken machine is fixed first, and its services' downtime is measured
 as such.
 
-The agent's view shows `services` (home, host, open move, failed copy), `room` (environments a push may use per
-machine, never below 0; moves on their way count), `your_slot_waits_for_services`, `services_moving` (what keeps
-every machine from going down) and `service_todo`, a few concrete next steps. `check` takes an
+The agent's view shows `services` (home, host, open move, failed copy, machines it may not move to today),
+`moves_allowed_now` (true, or why no service may move: not approved yet, a machine is down), `your_room` (free
+environments a push to its machine may use; moves on their way count), `your_targets` (for each service on its
+machine, the machines a `move_service` would be accepted to now: a dry run of the channel's rules),
+`your_slot_waits_for_services` (only once its slot is open), `services_moving` (what keeps every machine from
+going down), service checks in `checks_asked`, and `service_todo`: its part in every service state, including
+the ones where another agent acts ("nothing to do"), so an empty list never reads as "nothing blocks me". A wait
+answered while `service_todo` lists a step only that agent can take ends after 5 minutes with a reminder of the
+step, at most twice for the same steps. Service messages written as actions with their fields in `args` are
+repaired when their meaning is clear (`service args`). Wait answers are recorded (`wait_answer`), never shown to
+the agent as actions. `check` takes an
 optional `service`, and a check result for a service is filled from a check of that service on that host.
 
 ## Agent turns

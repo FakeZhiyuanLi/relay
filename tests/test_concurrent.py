@@ -284,7 +284,8 @@ class InvalidAnswers(unittest.TestCase):
         w.answers = ["not json", json.dumps({"action": "wait", "args": {"seconds": 60}, "why": "w"})]
         w.agent.step()
         recs = w.ch.actions("rack2")
-        self.assertEqual([r["action"] for r in recs], ["invalid_answer"])
+        # The wait is recorded too (when and how long the agent chose to wait), and neither is shown as an action.
+        self.assertEqual([r["action"] for r in recs], ["invalid_answer", "wait_answer"])
         self.assertIn("no JSON object", recs[0]["error"])
         fresh = Agent("rack2", w.cfg, LocalClient(w.ch, w.world, "rack2"), SimDriver(w.world, "rack2"), lambda m, c: "", clock=w.clock)
         self.assertEqual(fresh.records, [])
