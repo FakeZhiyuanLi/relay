@@ -38,7 +38,12 @@ root_only() {  # root_only DIR: DIR is root's and only root can write it
 if [ "${1:-}" = "--remove" ]; then
   [ $# = 1 ] || die "usage: sudo sh $0 USER | --remove"
   holds="" open="" timers="" temp=""
-  if [ -f "$STATE" ] && [ -x /usr/bin/python3 ]; then
+  if [ -d /var/lib/relay-priv ]; then
+    # relay-priv's own lock, held until this script ends: no relay-priv call can start or write meanwhile
+    exec 9>>/var/lib/relay-priv/lock
+    flock -n 9 || die "a relay-priv call is running here; try again when it has finished"
+  fi
+  if [ -f "$STATE" ]; then
     # one line each: the open change's state (if any), stopped timers, temporary holds, rollback holds
     info=$(/usr/bin/python3 -I -c '
 import json, re, sys
@@ -48,7 +53,7 @@ ok = lambda xs: " ".join(x for x in xs if re.fullmatch(r"[A-Za-z0-9@._+:-]+", x)
 print(t.get("state", "") if t.get("state") in ("applying", "applied", "rolling_back", "rollback_failed") else "")
 print(ok(d.get("stopped_timers", [])))
 print(ok(d.get("temp_holds", [])))
-print(ok(d.get("relay_holds", [])))' "$STATE" 2>/dev/null || true)
+print(ok(d.get("relay_holds", [])))' "$STATE") || die "cannot read $STATE, so it is unknown whether a change is open; nothing removed"
     open=$(printf '%s\n' "$info" | sed -n 1p)
     timers=$(printf '%s\n' "$info" | sed -n 2p)
     temp=$(printf '%s\n' "$info" | sed -n 3p)
@@ -60,19 +65,23 @@ print(ok(d.get("relay_holds", [])))' "$STATE" 2>/dev/null || true)
   ask "Remove $SUDOERS and $TARGET?" || die "nothing changed"
   rm -f "$SUDOERS" "$TARGET" "$TARGET.new"
   echo "removed $SUDOERS and $TARGET"
-  for timer in $timers; do  # stopped by relay-priv during a change; only its done would start them again
-    systemctl start "$timer" && echo "started $timer again (relay-priv had stopped it)"
+  # What relay-priv left in the middle of its work: lift it, and keep a record only of what could not be.
+  temp_left="" timers_left=""
+  for h in $temp; do  # holds first: a restarted apt timer may take the dpkg lock
+    if apt-mark unhold "$h" >/dev/null 2>&1; then echo "lifted relay-priv's temporary hold on $h"
+    else temp_left="$temp_left $h"; echo "could not lift the hold on $h: sudo apt-mark unhold $h" >&2; fi
   done
-  if [ -n "$temp" ] && command -v apt-mark >/dev/null; then
-    # shellcheck disable=SC2086
-    apt-mark unhold $temp >/dev/null && echo "lifted relay-priv's temporary holds: $temp"
-  fi
+  for timer in $timers; do  # stopped by relay-priv during a change; only its done would start them again
+    if systemctl start "$timer"; then echo "started $timer again (relay-priv had stopped it)"
+    else timers_left="$timers_left $timer"; echo "could not start $timer: sudo systemctl start $timer" >&2; fi
+  done
   if [ -n "$timers$temp" ]; then
     /usr/bin/python3 -I -c '
 import json, os, sys
-p = sys.argv[1]; d = json.load(open(p)); d["stopped_timers"] = []; d["temp_holds"] = []
+p = sys.argv[1]; d = json.load(open(p))
+d["stopped_timers"] = sys.argv[2].split(); d["temp_holds"] = sys.argv[3].split()
 with open(p + ".tmp", "w") as f: json.dump(d, f)
-os.replace(p + ".tmp", p)' "$STATE" || true
+os.replace(p + ".tmp", p)' "$STATE" "$timers_left" "$temp_left" || echo "note: could not update $STATE" >&2
   fi
   if [ -n "$holds" ]; then
     echo "relay-priv held these packages after its last rollback: $holds"
