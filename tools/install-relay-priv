@@ -1,49 +1,94 @@
 #!/bin/sh
-# Install (or remove) relay-priv and its sudoers rule. The person runs this, as root, on each Linux machine:
+# Install (or remove) relay-priv and its sudoers rule. The person runs this, as root, from a terminal, on
+# each Linux machine:
 #
 #   sudo sh tools/install-relay-priv USER          install for the account the relay agent runs as
-#   sudo sh tools/install-relay-priv --remove      remove both
+#   sudo sh tools/install-relay-priv --remove      remove both (and, if asked, lift relay-priv's apt holds)
 #
-# It shows what it installs (commit, sha256, a diff against an installed copy) and asks before changing
-# anything. relay-priv then checks, as root, that its interpreter, its library paths and itself are owned by
-# root and not writable by anyone else; if not, the install is undone. The sudoers rule lists each
-# subcommand exactly, so no other argument can be passed through sudo.
+# It copies relay-priv into a directory only root can write, shows that copy (commit, sha256, a diff against
+# an installed copy) and the sudoers rule, and asks before changing anything. The copy it showed is the copy
+# it installs. relay-priv then checks, as root, that its interpreter, its library paths and itself are owned
+# by root and not writable by anyone else; if not, or if it reports another sha256, the install is undone.
+# The sudoers rule lists each subcommand exactly, so no other argument can be passed through sudo.
+# docs/RELAY-PRIV.md explains each subcommand.
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH LC_ALL=C
+umask 077
 TARGET=/usr/local/sbin/relay-priv
 SUDOERS=/etc/sudoers.d/relay-priv
+STATE=/var/lib/relay-priv/state.json
 SUBS="list stage apply rollback reboot status done"
 
 die() { echo "install-relay-priv: $*" >&2; exit 1; }
+ask() {  # ask QUESTION: true only for y or Y typed at the terminal
+  printf '%s [y/N] ' "$1"
+  read -r answer || die "no answer; nothing changed"
+  [ "$answer" = y ] || [ "$answer" = Y ]
+}
 [ "$(id -u)" = 0 ] || die "run as root (sudo sh $0 ...)"
 [ "$(uname -s)" = Linux ] || die "relay-priv is for the Linux machines only (macOS updates are a person's step)"
+[ -t 0 ] || die "run this from a terminal: it shows what it installs and asks first"
+
+root_only() {  # root_only DIR: DIR is root's and only root can write it
+  [ "$(stat -Lc %u "$1")" = 0 ] || die "$1 is not owned by root"
+  case "$(stat -Lc %A "$1")" in ?????w????|????????w?) die "$1 can be written by others than root" ;; esac
+}
 
 if [ "${1:-}" = "--remove" ]; then
+  [ $# = 1 ] || die "usage: sudo sh $0 USER | --remove"
+  holds=""
+  if [ -f "$STATE" ] && [ -x /usr/bin/python3 ]; then
+    holds=$(/usr/bin/python3 -I -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1])).get("relay_holds", [])))' "$STATE" 2>/dev/null || true)
+  fi
+  ask "Remove $SUDOERS and $TARGET?" || die "nothing changed"
   rm -f "$SUDOERS" "$TARGET"
-  echo "removed $SUDOERS and $TARGET (its state in /var/lib/relay-priv is kept; remove it by hand if wanted)"
+  echo "removed $SUDOERS and $TARGET"
+  if [ -n "$holds" ]; then
+    echo "relay-priv held these packages after its last rollback: $holds"
+    if command -v apt-mark >/dev/null && ask "Lift these holds now (apt-mark unhold)?"; then
+      # shellcheck disable=SC2086
+      apt-mark unhold $holds
+    else
+      echo "kept. To lift them later: sudo apt-mark unhold $holds"
+    fi
+  fi
+  echo "its state in /var/lib/relay-priv is kept (staged packages, log); remove it by hand if wanted"
   exit 0
 fi
-USER_NAME=${1:-}
-[ -n "$USER_NAME" ] || die "usage: sudo sh $0 USER | --remove"
+[ $# = 1 ] || die "usage: sudo sh $0 USER | --remove"
+USER_NAME=$1
+case "$USER_NAME" in ""|-*|*[!a-z0-9_.-]*) die "unexpected characters in the user name" ;; esac
 id "$USER_NAME" >/dev/null 2>&1 || die "no such user: $USER_NAME"
-case "$USER_NAME" in *[!a-z0-9_.-]*) die "unexpected characters in the user name" ;; esac
+[ "$(id -u "$USER_NAME")" != 0 ] || die "the relay agent must not run as root"
 
-SRC=$(cd "$(dirname "$0")" && pwd)/relay-priv
+SRC_DIR=$(cd "$(dirname "$0")" && pwd)
+SRC=$SRC_DIR/relay-priv
 [ -f "$SRC" ] || die "missing $SRC"
-head -1 "$SRC" | grep -qx '#!/usr/bin/python3 -I' || die "unexpected first line in $SRC"
 [ -x /usr/bin/python3 ] || die "/usr/bin/python3 is missing"
 command -v visudo >/dev/null || die "visudo is missing"
+for d in /usr /usr/local /usr/local/sbin /etc/sudoers.d; do
+  [ -d "$d" ] && root_only "$d"
+done
+
+WORK=$(mktemp -d)  # root's, mode 0700: nobody else can change what is shown and installed
+trap 'rm -rf "$WORK"' EXIT
+cp "$SRC" "$WORK/relay-priv"
+COPY=$WORK/relay-priv
+head -1 "$COPY" | grep -qx '#!/usr/bin/python3 -I' || die "unexpected first line in $SRC"
+SHA=$(sha256sum "$COPY" | cut -d' ' -f1)
 
 echo "== relay-priv to install"
-( cd "$(dirname "$SRC")" && git log -1 --format='commit %H %s' 2>/dev/null ) || echo "commit: (not a git checkout)"
-echo "sha256 $(sha256sum "$SRC" | cut -d' ' -f1)  $SRC"
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v git >/dev/null && command -v runuser >/dev/null; then
+  # git runs as the person, not as root: their checkout's configuration is theirs to trust
+  runuser -u "$SUDO_USER" -- git -C "$SRC_DIR" --no-pager log -1 --no-show-signature --format='commit %H %s' 2>/dev/null \
+    || echo "commit: (not shown)"
+fi
+echo "sha256 $SHA"
 if [ -f "$TARGET" ]; then
   echo "== changes against the installed $TARGET"
-  diff -u "$TARGET" "$SRC" || true
+  diff -u "$TARGET" "$COPY" || true
 fi
-TMP=$(mktemp)
-trap 'rm -f "$TMP"' EXIT
 {
   echo "# relay-priv: installed by tools/install-relay-priv. Each subcommand is listed exactly."
   printf 'Cmnd_Alias RELAY_PRIV ='
@@ -51,21 +96,23 @@ trap 'rm -f "$TMP"' EXIT
   for s in $SUBS; do printf '%s%s %s' "$sep" "$TARGET" "$s"; sep=', '; done
   echo
   echo "$USER_NAME ALL=(root) NOPASSWD: RELAY_PRIV"
-} > "$TMP"
+} > "$WORK/sudoers"
 echo "== sudoers rule ($SUDOERS)"
-cat "$TMP"
-visudo -cf "$TMP" >/dev/null || die "the sudoers rule does not validate"
-printf 'Install these? [y/N] '
-read -r answer
-[ "$answer" = y ] || [ "$answer" = Y ] || die "nothing changed"
+cat "$WORK/sudoers"
+visudo -cf "$WORK/sudoers" >/dev/null || die "the sudoers rule does not validate"
+ask "Install these?" || die "nothing changed"
 
 install -d -o root -g root -m 0755 /usr/local/sbin
-install -o root -g root -m 0755 "$SRC" "$TARGET"
+install -o root -g root -m 0755 "$COPY" "$TARGET"
 if ! out=$("$TARGET" status); then
   rm -f "$TARGET"
   die "relay-priv refused to run, so it was removed again: $out"
 fi
-install -o root -g root -m 0440 "$TMP" "$SUDOERS"
+case "$out" in
+  *"\"sha256\": \"$SHA\""*) ;;
+  *) rm -f "$TARGET"; die "the installed relay-priv reports another sha256 than the one shown; removed again" ;;
+esac
+install -o root -g root -m 0440 "$WORK/sudoers" "$SUDOERS"
 visudo -c >/dev/null || { rm -f "$SUDOERS"; die "sudoers no longer validates; the rule was removed"; }
-echo "installed. Check as $USER_NAME: sudo -n $TARGET status"
-echo "$out"
+echo "installed $TARGET (sha256 $SHA) and $SUDOERS."
+echo "Check as $USER_NAME: sudo -n $TARGET status"

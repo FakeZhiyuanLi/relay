@@ -228,6 +228,7 @@ class Agent:
         self.repairs: Dict[str, int] = {}  # answers accepted after a repair, by kind (see _repair)
         self._held: List[Dict[str, Any]] = []  # messages read while sleeping, not yet shown to the model
         self._unlogged: List[Dict[str, Any]] = []  # records made while the hub could not be reached
+        self._last_status: Dict[str, Any] = {}  # the driver's status as the model last saw it
         self._wait_key: Optional[str] = None
         self._wait_until = 0.0
         self._resume()
@@ -273,7 +274,7 @@ class Agent:
             "new": new,
             "recent": mine[-CONTEXT_MESSAGES:],
             "records": self.records[-10:],
-            "status": self.driver.status(),
+            "status": self._read_status(),
             "now": now,
             "my_start_at": (state.get("starts_at") or {}).get(self.machine),
             "my_minutes": my_minutes,
@@ -332,7 +333,14 @@ class Agent:
         held = [m for m, k in (st.get("skipped_down") or {}).items() if k == "down" and m in self.cfg.related(self.machine)]
         return sorted(set([m for m in self.me.depends_on if m in lost] + held))
 
+    def _read_status(self) -> Dict[str, Any]:
+        self._last_status = self.driver.status()
+        return self._last_status
+
     def _apply_step(self) -> str:
+        if getattr(self.driver, "person_step_apply", False):
+            return ("on this machine the update is the person's step: ask the person (help) to install it at the "
+                    "console, then post back once the machine is up and you are running again.")
         if self.me.restart_with_apply:
             return (f"apply_updates (on {self.machine} it also restarts the machine: do not reboot it yourself), "
                     "then, when your machine is up again, post back. After a rollback (step 6), do reboot if required.")
@@ -524,6 +532,10 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
                 raise ActionError(f"message type {str(raw.get('type'))[:40]!r} does not exist; you may post only: {', '.join(AGENT_TYPES)}")
             if raw.get("type") == "check_result":
                 raw = self._tool_evidence(raw, state, act)
+            if raw.get("type") == "back" and (state.get("phases") or {}).get(self.machine) == "down" \
+                    and (self._last_status or {}).get("reboot_required"):
+                raise ActionError("your machine still needs a reboot (your_machine_now.reboot_required is true): "
+                                  "reboot first, then post back")
             try:
                 normalize(raw, self.machine, self.cfg.names)
             except InvalidMessage as e:
@@ -547,14 +559,21 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
         (relay-priv `done`), once. Best effort: a failure only leaves the change open for the next run to see."""
         if getattr(self, "_closed", False) or (state.get("phases") or {}).get(self.machine) != "done":
             return
-        self._closed = True
         done = getattr(self.driver, "done", None)
-        if done is not None:
-            try:
-                rec = {"action": "close_change", "args": {}, "ok": True, "result": _trim(done())}
-                self.client.log_action(rec)
-            except Exception:
-                pass
+        if done is None:
+            self._closed = True
+            return
+        try:
+            res = done()
+        except Exception as e:  # tried again next turn
+            res = {"ok": False, "error": type(e).__name__}
+        # Closed, or nothing left to close (an earlier process of this agent closed it).
+        self._closed = bool(res.get("ok")) or res.get("error") == "nothing_to_close"
+        rec = {"action": "close_change", "args": {}, "ok": bool(res.get("ok")), "result": _trim(res)}
+        try:
+            self.client.log_action(rec)
+        except Exception:
+            self._unlogged.append(rec)
 
     def prepare(self) -> Prepared:
         """Read new messages and the hub's state, and decide whether the model needs to be asked at all.

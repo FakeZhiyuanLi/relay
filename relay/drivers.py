@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -53,16 +54,12 @@ def list_updates_native(manager: str) -> Dict[str, Any]:
     pkgs: List[Dict[str, str]] = []
     reboot: Optional[bool] = None
     if manager == "apt":
-        out = _run(["apt", "list", "--upgradable"], 120).stdout
+        # What `upgrade` would really do (held, phased and kept-back packages excluded), as relay-priv counts it.
+        out = _run(["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"], 300).stdout
         for line in out.splitlines():
-            # name/suite new-version arch [upgradable from: old-version]
-            if "/" not in line or "upgradable from" not in line:
-                continue
-            name = line.split("/", 1)[0]
-            parts = line.split()
-            new = parts[1] if len(parts) > 1 else ""
-            old = line.rsplit("upgradable from: ", 1)[-1].rstrip("]")
-            pkgs.append({"name": name, "from": old, "to": new})
+            m = re.match(r"^Inst (\S+) (?:\[([^\]]+)\] )?\((\S+) ", line)
+            if m:
+                pkgs.append({"name": m.group(1), "from": m.group(2) or "", "to": m.group(3)})
         reboot = os.path.exists("/var/run/reboot-required")
     elif manager == "dnf":
         p = _run(["dnf", "-q", "check-upgrade"], 300)
@@ -110,6 +107,11 @@ class RealDriver:
     def _privileged(self) -> bool:
         return not self.dry_run and self.manager in ("apt", "dnf")
 
+    @property
+    def person_step_apply(self) -> bool:
+        """On macOS for real, applying the update is the person's step (the agent's prompt says so)."""
+        return not self.dry_run and self.manager == "macos"
+
     def list_updates(self) -> Dict[str, Any]:
         if self._privileged() and os.path.exists(PRIV_PATH):
             out = self._priv("list", 1800)
@@ -146,19 +148,29 @@ class RealDriver:
 
     def _change(self, sub: str) -> Dict[str, Any]:
         """apply or rollback. If the call outlives its timeout, relay-priv carries on (it ignores the caller's
-        signals): follow its state until the transaction settles."""
+        signals and never kills a package transaction): follow it until it stops running, then report how the
+        transaction ended."""
         out = self._priv(sub, 3600)
         if out.get("error") != "timeout":
             return out
-        for _ in range(120):
+        failures = 0
+        for _ in range(240):
             time.sleep(30)
             st = self._priv("status", 120)
-            state = (st.get("txn") or {}).get("state")
-            if state not in ("applying", "rolling_back", "planning", "staged"):
-                ok = (sub == "apply" and state == "applied") or (sub == "rollback" and state == "rolled_back")
-                return {"ok": ok, "state": state, "txn": st.get("txn"),
-                        **({} if ok else {"error": f"{sub} ended in state {state}"})}
-        return {"ok": False, "error": f"{sub} still running after 60 minutes more"}
+            if not st.get("ok"):
+                failures += 1
+                if failures >= 5:
+                    return {"ok": False, "error": f"{sub}: status cannot be read after the timeout ({st.get('error')})"}
+                continue
+            failures = 0
+            if st.get("running"):
+                continue
+            txn = st.get("txn") or {}
+            state, outcome = txn.get("state"), txn.get("outcome")
+            ok = (sub == "apply" and state == "applied" and outcome == "ok") or (sub == "rollback" and state == "rolled_back")
+            return {"ok": ok, "state": state, "txn": txn, "reboot_required": bool(st.get("reboot_required")),
+                    **({} if ok else {"error": f"{sub} ended in state {state} ({outcome or 'no outcome'})"})}
+        return {"ok": False, "error": f"{sub} still running after 120 minutes more"}
 
     def apply_updates(self) -> Dict[str, Any]:
         restart = self.cfg.machine(self.machine).restart_with_apply
@@ -177,7 +189,7 @@ class RealDriver:
             return {"ok": True, "dry_run": True, "would_reboot": True}
         if self.manager == "macos":
             return {"ok": False, "person_step": True, "error": PERSON_STEP}
-        return self._priv("reboot", 60)
+        return self._priv("reboot", 300)
 
     def rollback(self) -> Dict[str, Any]:
         if self.dry_run:
@@ -195,18 +207,29 @@ class RealDriver:
         return self._priv("done", 120)
 
     def status(self) -> Dict[str, Any]:
-        """What the agent needs to decide its next step in its own slot."""
+        """What the agent needs to decide its next step in its own slot: always numbers and booleans, with
+        relay-priv's error (if any) and the state of its open change beside them."""
+        listed = self._cache.get("last_list", {})
+        fallback = {
+            "up": True,
+            "pending": 0 if self._dry_state["applied"] else int(listed.get("count") or 0),
+            "reboot_required": False if self.dry_run else bool(listed.get("reboot_required")),
+            "changed": self._dry_state["applied"],
+        }
         if self.dry_run or not self._privileged():
-            listed = self._cache.get("last_list", {})
-            return {
-                "up": True,
-                "pending": 0 if self._dry_state["applied"] else listed.get("count", 0),
-                "reboot_required": False if self.dry_run else bool(listed.get("reboot_required")),
-                "changed": self._dry_state["applied"],
-                **({"dry_run": True} if self.dry_run else {}),
-            }
+            return {**fallback, **({"dry_run": True} if self.dry_run else {})}
         out = self._priv("status", 120)
-        return {k: out.get(k) for k in ("pending", "reboot_required", "changed")} | {"up": True}
+        if not out.get("ok"):
+            return {**fallback, "error": out.get("error", "relay-priv status failed")}
+        txn = out.get("txn") or {}
+        res = {"up": True, "pending": int(out.get("pending") or 0), "reboot_required": bool(out.get("reboot_required")),
+               "changed": bool(out.get("changed")), "change": txn.get("state", "none")}
+        for k in ("held", "interrupted", "dpkg_broken", "running"):
+            if out.get(k):
+                res[k] = out[k]
+        if txn.get("outcome") and txn.get("outcome") != "ok":
+            res["change_outcome"] = txn["outcome"]
+        return res
 
     # ---- outside checks of another machine
 

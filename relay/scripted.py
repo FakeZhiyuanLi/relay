@@ -141,7 +141,13 @@ class ScriptedModel:
             return fixed[me]
         for m, x in fixed.items():  # slots the person fixed are not free for anyone else
             taken.setdefault(x, m)
-        want = PREFERRED[me]
+        want = PREFERRED.get(me)
+        if want is None or want > len(st["phases"]):  # a machine it does not know (a rehearsal): its slot, or the first free one
+            mine = [s for s, m in taken.items() if m == me]
+            if mine:
+                return mine[0]
+            free = [s for s in range(1, len(st["phases"]) + 1) if s not in taken]
+            return free[0] if free else None
         if me == "rack-laptop" and self.scenario in ("slot-clash", "stubborn"):
             refused = [r for r in ctx["recent"] if r["type"] == "refused" and r["from"] == "channel"]
             if self.scenario == "stubborn" and not self._answered(ctx):

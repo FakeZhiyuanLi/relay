@@ -4,15 +4,15 @@
 Installed root-owned at /usr/local/sbin/relay-priv by tools/install-relay-priv, and allowed through one sudoers
 rule that lists each subcommand exactly. It takes exactly one argument, the subcommand, and nothing else:
 every package, path and URL it acts on it works out itself. It prints one JSON object on stdout and exits 0
-when "ok" is true, 1 otherwise (2 for a bad call).
+when "ok" is true, 1 otherwise (2 for a bad call). docs/RELAY-PRIV.md describes it for people.
 
   list      pending updates, held packages, reboot need, running guests (refreshes the package index)
   stage     plan the upgrade and stage a verified copy of every installed version it would replace
-  apply     stage (or reuse a staged plan), then apply exactly that plan
-  rollback  put back the staged versions of the last transaction and remove what it newly installed
-  reboot    schedule a reboot 5 seconds ahead and answer first
+  apply     stage (or reuse a fresh staged plan), then apply exactly that plan
+  rollback  put back the staged versions of the open transaction and remove what it newly installed
+  reboot    schedule a reboot 5 seconds ahead and answer first (only after a change, or when one is needed)
   status    cheap: pending count, reboot need, the transaction's state, boot id, this script's sha256
-  done      the transaction's outside check passed: close it (staged copies are pruned after 7 days)
+  done      the change was checked and the machine rebooted as needed: close the transaction
 
 Supported: Debian/Ubuntu (apt, dpkg) and Fedora (dnf5, rpm). macOS updates need a volume owner and, with
 FileVault, the person at the console; relay-priv refuses them (person_step). Standard library only, Python
@@ -21,13 +21,16 @@ FileVault, the person at the console; relay-priv refuses them (person_step). Sta
 
 from __future__ import annotations
 
+import configparser
 import fcntl
+import glob
 import hashlib
 import io
 import json
 import os
 import platform
 import re
+import resource
 import shutil
 import signal
 import stat
@@ -43,22 +46,33 @@ import urllib.request
 SELF = os.path.realpath(__file__)
 SUBCOMMANDS = ("list", "stage", "apply", "rollback", "reboot", "status", "done")
 STATE_DIR = "/var/lib/relay-priv"
-KEEP_DAYS = 7
+KEEP_DAYS = 7  # a closed transaction's staged copies are kept this long
+STAGE_FRESH_S = 6 * 3600  # a staged plan older than this is planned again
+REBOOT_COOLDOWN_S = 600
 LAUNCHPAD = "https://launchpad.net/ubuntu/+archive/primary/+files/"
 LAUNCHPAD_HOSTS = ("launchpad.net", "launchpadlibrarian.net")
 KOJI = "https://kojipkgs.fedoraproject.org/packages/"
 KOJI_HOSTS = ("kojipkgs.fedoraproject.org",)
 MAX_DOWNLOAD = 2 * 1024 ** 3  # one package
 APT_OPTS = ["-y", "-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
-            "-o", "DPkg::Lock::Timeout=600", "-o", "APT::Sandbox::User=root"]
-APT_OFFLINE = ["-o", "Dir::Etc::SourceList=/dev/null", "-o", "Dir::Etc::SourceParts=/dev/null"]
+            "-o", "DPkg::Lock::Timeout=600"]
+# Rollback installs only the staged files: no repo is read (a broken network must not stop it), and apt reads
+# them as root because the state directory is root's alone.
+APT_OFFLINE = ["-o", "Dir::Etc::SourceList=/dev/null", "-o", "Dir::Etc::SourceParts=/dev/null",
+               "-o", "APT::Sandbox::User=root"]
 APT_TIMERS = ("apt-daily.timer", "apt-daily-upgrade.timer")
 KERNEL_DEB = re.compile(r"^linux-(image|modules|modules-extra|headers|objects|signatures)-\d")
 KERNEL_RPM = {"kernel", "kernel-core", "kernel-modules", "kernel-modules-core", "kernel-modules-extra",
               "kernel-devel", "kernel-PAE", "kernel-uki-virt"}
 CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C", "HOME": "/root",
              "DEBIAN_FRONTEND": "noninteractive", "APT_LISTCHANGES_FRONTEND": "none", "TERM": "dumb",
-             "NEEDRESTART_SUSPEND": "1"}  # a reboot follows every apply: services restart once, then
+             # A reboot follows every change (status says so): services restart once, then.
+             "NEEDRESTART_SUSPEND": "1"}
+# Signals sudo relays from the calling user, and the stop signals: ignored while relay-priv works, and put back
+# to their defaults in every child.
+CALLER_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP", "SIGPIPE", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGALRM",
+                  "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGXFSZ", "SIGXCPU")
+UNRESOLVED = ("applying", "applied", "rolling_back", "rollback_failed")
 
 
 class Fail(Exception):
@@ -75,6 +89,13 @@ class Result:
         self.rc, self.out, self.err = rc, out, err
 
 
+def _child_defaults() -> None:
+    for name in CALLER_SIGNALS:
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            signal.signal(sig, signal.SIG_DFL)
+
+
 # ---------------------------------------------------------------------------------------------- the host
 
 class Host:
@@ -85,80 +106,78 @@ class Host:
         self.log_path = os.path.join(state_dir, "log")
 
     def log(self, text: str) -> None:
-        line = time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + redact(text) + "\n"
-        fd = os.open(self.log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-                     | getattr(os, "O_CLOEXEC", 0), 0o600)
+        """Best effort: a log that cannot be written never stops the work or the JSON answer."""
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
-                raise Fail("unsafe_log")
-            os.write(fd, line.encode("utf-8", "replace"))
-        finally:
-            os.close(fd)
+            line = time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + redact(text) + "\n"
+            fd = os.open(self.log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0), 0o600)
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid():
+                    os.write(fd, line.encode("utf-8", "replace"))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
 
-    def run(self, argv, timeout: float = 600, stdout_path: str = "", text: bool = True) -> Result:
-        """Run a tool by absolute path with a clean environment, in its own session, stdin from /dev/null,
-        never on the caller's terminal or pipes. Output is returned (or written to stdout_path) and logged."""
+    def run(self, argv, timeout=600, stdout_path: str = "") -> Result:
+        """Run a tool by absolute path with a clean environment, in its own session with default signals,
+        stdin from /dev/null, never on the caller's terminal or pipes. timeout=None: wait as long as it takes
+        (a package transaction is never killed half way); otherwise the whole process group is killed."""
         argv = [resolve(argv[0])] + list(argv[1:])
         self.log("run " + " ".join(argv)[:2000])
         out_f = open(stdout_path, "wb") if stdout_path else subprocess.PIPE
         try:
-            p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=out_f, stderr=subprocess.PIPE, env=CLEAN_ENV,
-                               cwd="/", timeout=timeout, start_new_session=True)
-        except subprocess.TimeoutExpired:
-            self.log(f"timeout after {timeout}s: {argv[0]}")
-            return Result(124, "", "timeout")
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out_f, stderr=subprocess.PIPE, env=CLEAN_ENV,
+                                 cwd="/", start_new_session=True, preexec_fn=_child_defaults)
+            try:
+                out, err = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.communicate()
+                self.log(f"timeout after {timeout}s: {argv[0]} (its process group was killed)")
+                return Result(124, "", "timeout")
         finally:
             if stdout_path:
                 out_f.close()
-        out = "" if stdout_path else p.stdout.decode("utf-8", "replace")
-        err = p.stderr.decode("utf-8", "replace")
+        out = "" if stdout_path else (out or b"").decode("utf-8", "replace")
+        err = (err or b"").decode("utf-8", "replace")
         self.log(f"rc={p.returncode} out={out[-1500:]!r} err={err[-1500:]!r}")
         return Result(p.returncode, out, err)
 
     def fetch(self, url: str, path: str, hosts) -> str:
         """Download over HTTPS from one of `hosts` (after redirects) into `path`; returns its sha256."""
         if not url.startswith("https://"):
-            raise Fail("not_https", url=url)
+            raise Fail("not_https")
         req = urllib.request.Request(url, headers={"User-Agent": "relay-priv"})
         with urllib.request.urlopen(req, timeout=120) as r:
             final = urllib.parse.urlparse(r.geturl())
             if final.scheme != "https" or final.hostname not in hosts:
-                raise Fail("bad_redirect", url=url)
-            h = hashlib.sha256()
-            n = 0
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "wb") as f:
-                while True:
-                    chunk = r.read(1 << 20)
-                    if not chunk:
-                        break
-                    n += len(chunk)
-                    if n > MAX_DOWNLOAD:
-                        raise Fail("too_big", url=url)
-                    h.update(chunk)
-                    f.write(chunk)
-        self.log(f"fetched {url} {n} bytes")
-        return h.hexdigest()
+                raise Fail("bad_redirect")
+            sha = _save(r, path)
+        self.log(f"fetched {url}")
+        return sha
 
     def fetch_http_checked(self, url: str, path: str, algo: str, digest: str) -> str:
-        """A plain-http mirror download (most Ubuntu mirrors), accepted only with the hash apt took from the
+        """A plain-http mirror download (most Ubuntu mirrors), accepted only with the hash apt read from the
         signed index. Returns the file's sha256."""
         if not url.startswith("http://") or not digest:
             raise Fail("not_allowed")
         req = urllib.request.Request(url, headers={"User-Agent": "relay-priv"})
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with urllib.request.urlopen(req, timeout=120) as r, os.fdopen(fd, "wb") as f:
-            n = 0
-            for chunk in iter(lambda: r.read(1 << 20), b""):
-                n += len(chunk)
-                if n > MAX_DOWNLOAD:
-                    raise Fail("too_big")
-                f.write(chunk)
+        with urllib.request.urlopen(req, timeout=120) as r:
+            sha = _save(r, path)
         if file_digest(path, algo) != digest:
             raise Fail("hash_mismatch")
         self.log(f"fetched {url} (index hash ok)")
-        return sha256_file(path)
+        return sha
+
+    def copy_regular(self, src: str, path: str) -> str:
+        """A local file copied without following a symlink; returns the copy's sha256."""
+        fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as r:
+            if not stat.S_ISREG(os.fstat(r.fileno()).st_mode):
+                raise Fail("not_a_regular_file")
+            return _save(r, path)
 
     def read(self, path: str) -> bytes:
         with open(path, "rb") as f:
@@ -188,6 +207,42 @@ class Host:
     def system(self) -> str:
         return platform.system()
 
+    def kernels(self) -> list:
+        return sorted(os.path.basename(p)[len("vmlinuz-"):] for p in glob.glob("/boot/vmlinuz-*"))
+
+    def dpkg_interrupted(self) -> bool:
+        return bool(glob.glob("/var/lib/dpkg/updates/*"))
+
+    def repo_configs(self) -> dict:
+        """dnf repo id -> gpgcheck, from /etc/yum.repos.d (a repo that does not say is checked)."""
+        out = {}
+        for path in sorted(glob.glob("/etc/yum.repos.d/*.repo")):
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                cp.read(path)
+            except configparser.Error:
+                continue
+            for sec in cp.sections():
+                out[sec] = cp.get(sec, "gpgcheck", fallback="1").strip().lower() not in ("0", "false", "no")
+        return out
+
+
+def _save(stream, path: str) -> str:
+    h = hashlib.sha256()
+    n = 0
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        while True:
+            chunk = stream.read(1 << 20)
+            if not chunk:
+                break
+            n += len(chunk)
+            if n > MAX_DOWNLOAD:
+                raise Fail("too_big")
+            h.update(chunk)
+            f.write(chunk)
+    return h.hexdigest()
+
 
 def resolve(tool: str) -> str:
     if tool.startswith("/"):
@@ -200,8 +255,13 @@ def resolve(tool: str) -> str:
 
 
 def redact(text: str) -> str:
-    """URLs keep scheme, host and path only: no user:password@ and no query string."""
-    return re.sub(r"(https?://)([^/\s@]*@)?([^\s?'\"]*)(\?[^\s'\"]*)?", r"\1\3", text)
+    """A URL is logged as scheme://host/.../file: no user information, path secrets or query string."""
+    def one(m):
+        u = urllib.parse.urlparse(m.group(0))
+        host = u.netloc.rsplit("@", 1)[-1]
+        base = u.path.rstrip("/").rsplit("/", 1)[-1]
+        return f"{u.scheme}://{host}/.../{base}" if base else f"{u.scheme}://{host}/"
+    return re.sub(r"(?:https?|file)://[^\s'\"]+", one, text)
 
 
 def file_digest(path: str, algo: str) -> str:
@@ -213,18 +273,21 @@ def file_digest(path: str, algo: str) -> str:
 
 
 def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return file_digest(path, "sha256")
+
+
+def check_staged_file(path: str, sha: str) -> None:
+    """Just before root installs it: a regular file of root's, not linked elsewhere, with the recorded hash."""
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or sha256_file(path) != sha:
+        raise Fail("staged_file_changed", file=os.path.basename(path))
 
 
 # --------------------------------------------------------------------------------------------- the state
 
 class State:
-    """state.json in the state directory: the current transaction and what relay-priv changed outside it
-    (holds, stopped timers). Written atomically; read without the lock by `status`."""
+    """state.json in the state directory: the current transaction, the last listing, and what relay-priv
+    changed outside a transaction (holds, stopped timers). Written atomically; `status` reads it unlocked."""
 
     def __init__(self, host: Host) -> None:
         self.host = host
@@ -233,10 +296,9 @@ class State:
             self.data = json.loads(host.read(self.path))
         except (OSError, ValueError):
             self.data = {}
-        self.data.setdefault("txn", None)
-        self.data.setdefault("relay_holds", [])
-        self.data.setdefault("stopped_timers", [])
-        self.data.setdefault("last_list", None)
+        for k, v in (("txn", None), ("relay_holds", []), ("temp_holds", []), ("stopped_timers", []),
+                     ("last_list", None), ("closed", []), ("last_reboot", None)):
+            self.data.setdefault(k, v)
 
     @property
     def txn(self):
@@ -256,11 +318,6 @@ class State:
         self.save()
 
 
-# Transaction states. Only `none`, `done` and `rolled_back` let a new transaction start.
-OPEN = ("staged",)
-UNRESOLVED = ("applying", "applied", "rolling_back", "rollback_failed")
-
-
 def txn_dir(host: Host, txn) -> str:
     return os.path.join(host.state_dir, "txn-" + txn["id"])
 
@@ -268,9 +325,9 @@ def txn_dir(host: Host, txn) -> str:
 def new_txn(host: Host, manager: str) -> dict:
     tid = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + os.urandom(3).hex()
     os.mkdir(os.path.join(host.state_dir, "txn-" + tid), 0o700)
-    return {"id": tid, "created": int(time.time()), "manager": manager, "state": "planning",
-            "plan": {"upgrade": {}, "install": {}, "remove": {}}, "held": [], "staged": {},
-            "running_kernel": host.uname_r(), "boot_id": host.boot_id()}
+    return {"id": tid, "created": int(time.time()), "state_at": int(time.time()), "manager": manager,
+            "state": "planning", "plan": {"upgrade": {}, "install": {}, "remove": {}}, "held": [], "staged": {},
+            "running_kernel": host.uname_r(), "boot_id": host.boot_id(), "excludes": []}
 
 
 # ------------------------------------------------------------------------------------------------ apt
@@ -285,23 +342,25 @@ class Apt:
 
     def refresh(self) -> None:
         r = self.h.run(["apt-get", "-q", "-o", "DPkg::Lock::Timeout=600", "update"], 900)
-        if r.rc != 0:
+        # apt-get update exits 0 even when every fetch failed: its warnings say so.
+        if r.rc != 0 or re.search(r"^(W: Failed to fetch|W: Some index files failed|E: )", r.out + r.err, re.M):
             raise Fail("index_refresh_failed", rc=r.rc)
 
-    def simulate(self, holds=()):
-        """The upgrade apt would run, from its own simulation: what is upgraded, newly installed, removed and
-        kept back (held, phased or blocked)."""
-        argv = ["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"]
-        r = self.h.run(argv, 600)
+    def simulate(self):
+        """The upgrade apt would run, from its own simulation: upgraded, newly installed, removed and kept back
+        (held, phased or blocked)."""
+        r = self.h.run(["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"], 600)
         if r.rc != 0:
             raise Fail("simulate_failed", rc=r.rc)
         return parse_apt_simulation(r.out)
 
-    def installed(self, names) -> dict:
-        if not names:
-            return {}
-        r = self.h.run(["dpkg-query", "-W", "-f", "${binary:Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\n"]
-                       + sorted(names), 120)
+    def installed(self, names=None) -> dict:
+        argv = ["dpkg-query", "-W", "-f", "${binary:Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\n"]
+        if names is not None:
+            if not names:
+                return {}
+            argv += sorted(names)
+        r = self.h.run(argv, 300)
         out = {}
         for line in r.out.splitlines():
             parts = line.split("\t")
@@ -316,195 +375,240 @@ class Apt:
                 "packages": [{"name": n, "from": v["old"], "to": v["new"], "arch": v["arch"]}
                              for n, v in sorted(sim["upgrade"].items())][:50],
                 "new": sorted(sim["install"]), "remove": sorted(sim["remove"]), "kept_back": sim["kept_back"],
-                "reboot_required": self.reboot_required()}
+                "reboot_required": self.reboot_required(), **self.kernel_state()}
 
     def reboot_required(self):
         return self.h.exists("/var/run/reboot-required")
 
+    def kernel_state(self) -> dict:
+        """A kernel newer than the running one already installed: the next boot runs it, whatever relay does."""
+        running = self.h.uname_r()
+        newer = [k for k in self.h.kernels() if k != running and k > running]
+        return {"running_kernel": running, **({"kernel_pending_reboot": newer[-1]} if newer else {})}
+
     def broken(self) -> str:
-        r = self.h.run(["dpkg", "--audit"], 120)
-        return r.out.strip()
+        if self.h.dpkg_interrupted():
+            return "dpkg was interrupted (/var/lib/dpkg/updates is not empty)"
+        return self.h.run(["dpkg", "--audit"], 120).out.strip()
+
+    def snapshot(self) -> dict:
+        return {n: (v["version"], v["status"]) for n, v in self.installed().items()}
 
     # ---- plan and stage
 
     def plan(self, txn) -> None:
         sim = self.simulate()
+        plan = {"upgrade": {}, "install": {}, "remove": {}}
         inst = self.installed(set(sim["upgrade"]) | set(sim["remove"]))
         for name, v in sim["upgrade"].items():
-            info = inst.get(name) or {}
-            txn["plan"]["upgrade"][name] = {"old": v["old"], "new": v["new"], "arch": info.get("arch", v["arch"])}
+            plan["upgrade"][name] = {"old": v["old"], "new": v["new"], "arch": (inst.get(name) or {}).get("arch", v["arch"])}
         for name, v in sim["install"].items():
-            txn["plan"]["install"][name] = {"new": v["new"], "arch": v["arch"], "kernel": bool(KERNEL_DEB.match(name))}
+            plan["install"][name] = {"new": v["new"], "arch": v["arch"], "kernel": bool(KERNEL_DEB.match(name))}
         for name, v in sim["remove"].items():
-            info = inst.get(name) or {}
-            txn["plan"]["remove"][name] = {"old": v["old"], "arch": info.get("arch", "")}
+            plan["remove"][name] = {"old": v["old"], "arch": (inst.get(name) or {}).get("arch", "")}
+        txn["plan"] = plan
         txn["kept_back"] = sim["kept_back"]
 
-    def stage(self, txn) -> None:
+    def stage(self, txn, state) -> None:
         """A verified copy of every installed version the plan replaces or removes: from the repos (checked
-        against the signed index's hash), else from Launchpad; either way checked file by file against the
-        dpkg database. What cannot be staged is held back and left pending."""
-        d = txn_dir(self.h, txn)
-        old = os.path.join(d, "old")
+        against the signed index's hash), else from Launchpad; either way checked member by member against
+        the dpkg database. What cannot be staged is held back for this transaction and left pending."""
+        old = os.path.join(txn_dir(self.h, txn), "old")
         os.makedirs(old, 0o700, exist_ok=True)
-        wanted = {}
-        wanted.update({n: v["old"] for n, v in txn["plan"]["upgrade"].items()})
-        wanted.update({n: v["old"] for n, v in txn["plan"]["remove"].items()})
-        for name, version in sorted(wanted.items()):
-            if name in txn["staged"]:
-                continue
-            arch = (txn["plan"]["upgrade"].get(name) or txn["plan"]["remove"].get(name) or {}).get("arch", "")
-            got = self._stage_one(name, version, arch, old)
-            if got:
-                txn["staged"][name] = got
-            else:
-                txn["held"].append({"name": name, "reason": "no verified copy of the installed version"})
-        if txn["held"]:
-            # Re-plan with the held packages kept back: apt may then also keep back what depends on them.
-            names = [x["name"] for x in txn["held"]]
-            self._hold(names, temporary=True)
-            try:
-                txn["plan"] = {"upgrade": {}, "install": {}, "remove": {}}
+        for _ in range(3):
+            wanted = {n: v["old"] for n, v in txn["plan"]["upgrade"].items()}
+            wanted.update({n: v["old"] for n, v in txn["plan"]["remove"].items()})
+            fresh = []
+            for name, version in sorted(wanted.items()):
+                if name in txn["staged"] and txn["staged"][name]["version"] == version:
+                    continue
+                arch = (txn["plan"]["upgrade"].get(name) or txn["plan"]["remove"].get(name) or {}).get("arch", "")
+                got = self._stage_one(name, version, arch, old)
+                if got:
+                    txn["staged"][name] = got
+                else:
+                    fresh.append(name)
+                    txn["held"].append({"name": name, "reason": "no verified copy of the installed version"})
+            if not fresh:
+                break
+            # Plan again with the held packages kept back: apt may then also keep back what depends on them.
+            with self.temp_holds([x["name"] for x in txn["held"]], state):
                 self.plan(txn)
-            finally:
-                self._unhold(names)
-            for n in list(txn["staged"]):
-                if n not in txn["plan"]["upgrade"] and n not in txn["plan"]["remove"]:
-                    del txn["staged"][n]
+        for n in list(txn["staged"]):
+            if n not in txn["plan"]["upgrade"] and n not in txn["plan"]["remove"]:
+                del txn["staged"][n]
 
     def _stage_one(self, name: str, version: str, arch: str, old: str):
         spec = (name if arch in ("all", "") or ":" in name else f"{name}:{arch}") + "=" + version
         bare = name.split(":")[0]
         fname = f"{bare}_{version.split(':', 1)[-1]}_{arch or 'all'}.deb"
         path = os.path.join(old, fname)
-        r = self.h.run(["apt-get", "download", "--print-uris", "-q", "-o", "APT::Sandbox::User=root", spec], 120)
+        r = self.h.run(["apt-get", "download", "--print-uris", "-q", spec], 120)
         m = re.search(r"^'(\S+)' \S+ \d+ (SHA512|SHA256):([0-9a-f]+)", r.out, re.M) if r.rc == 0 else None
         tries = []
-        if m and m.group(1).startswith("https://"):
-            tries.append(("repo", m.group(1), m.group(2), m.group(3)))
-        elif m:  # most Ubuntu mirrors serve http: the signed index's hash makes it safe; fetch over http only here
-            tries.append(("repo-http", m.group(1), m.group(2), m.group(3)))
+        if m:
+            url = m.group(1)
+            kind = "repo-file" if url.startswith("file:") else "repo" if url.startswith("https://") else "repo-http"
+            tries.append((kind, url, m.group(2), m.group(3)))
         tries.append(("launchpad", LAUNCHPAD + fname, "", ""))
         for source, url, algo, digest in tries:
-            if self.h.exists(path):
+            if os.path.lexists(path):
                 os.unlink(path)
             try:
                 if source == "repo-http":
                     sha = self.h.fetch_http_checked(url, path, algo, digest)
+                elif source == "repo-file":
+                    sha = self.h.copy_regular(urllib.parse.unquote(urllib.parse.urlparse(url).path), path)
                 else:
-                    sha = self.h.fetch(url, path, LAUNCHPAD_HOSTS if source == "launchpad" else (urllib.parse.urlparse(url).hostname,))
-                    if algo and self._digest(path, algo) != digest:
-                        raise Fail("hash_mismatch")
+                    hosts = LAUNCHPAD_HOSTS if source == "launchpad" else (urllib.parse.urlparse(url).hostname,)
+                    sha = self.h.fetch(url, path, hosts)
+                if algo and file_digest(path, algo) != digest:
+                    raise Fail("hash_mismatch")
                 problems = verify_deb(self.h, path, name, version, arch)
                 if problems:
                     self.h.log(f"verify {name} {version} from {source}: " + "; ".join(problems[:10]))
                     continue
                 return {"file": path, "sha256": sha, "source": source, "version": version}
-            except (Fail, OSError, urllib.error.URLError) as e:
+            except (Fail, OSError, urllib.error.URLError, ValueError) as e:
                 self.h.log(f"stage {name} {version} from {source}: {e!r}")
-        if self.h.exists(path):
+        if os.path.lexists(path):
             os.unlink(path)
         return None
 
-    @staticmethod
-    def _digest(path: str, algo: str) -> str:
-        return file_digest(path, algo)
+    # ---- holds
+
+    def temp_holds(self, names, state):
+        return _HoldCtx(self, names, state)
+
+    def held_now(self):
+        r = self.h.run(["apt-mark", "showhold"], 60)
+        return [x.strip() for x in r.out.splitlines() if x.strip()]
+
+    def release_holds(self, state) -> None:
+        """Holds left by an interrupted call, and the last rollback's holds when a new patch day starts."""
+        names = sorted(set(state.data["temp_holds"]) | set(state.data["relay_holds"]))
+        if names:
+            self.h.run(["apt-mark", "unhold"] + names, 120)
+        state.data["temp_holds"] = []
+        state.data["relay_holds"] = []
+        state.save()
+
+    def plan_matches(self, txn, state) -> bool:
+        """apt resolves again when it runs: what it would do now must still be exactly the staged plan."""
+        with self.temp_holds([x["name"] for x in txn["held"]], state):
+            sim = self.simulate()
+        now_plan = ({n: v["new"] for n, v in sim["upgrade"].items()}, set(sim["install"]), set(sim["remove"]))
+        staged_plan = ({n: v["new"] for n, v in txn["plan"]["upgrade"].items()}, set(txn["plan"]["install"]),
+                       set(txn["plan"]["remove"]))
+        return now_plan == staged_plan
 
     # ---- apply and roll back
 
-    def preflight(self, state: State) -> None:
+    def preflight(self, state) -> None:
         if self.broken():
-            raise Fail("dpkg_broken", detail="dpkg --audit reports problems; the person runs dpkg --configure -a")
-        for unit in ("apt-daily.service", "apt-daily-upgrade.service", "unattended-upgrades-run.service"):
+            raise Fail("dpkg_broken", detail="dpkg reports problems; the person runs dpkg --configure -a")
+        for unit in ("apt-daily.service", "apt-daily-upgrade.service"):
             r = self.h.run(["systemctl", "is-active", unit], 30)
             if r.out.strip() in ("active", "activating"):
                 raise Fail("busy", detail=f"{unit} is running")
         for timer in APT_TIMERS:
             r = self.h.run(["systemctl", "is-active", timer], 30)
             if r.out.strip() == "active":
-                self.h.run(["systemctl", "stop", timer], 60)  # at runtime only: started again at done/rollback
+                self.h.run(["systemctl", "stop", timer], 60)  # at runtime only: started again when it closes
                 if timer not in state.data["stopped_timers"]:
                     state.data["stopped_timers"].append(timer)
         state.save()
 
-    def _hold(self, names, temporary: bool = False) -> None:
-        if names:
-            self.h.run(["apt-mark", "hold"] + sorted(names), 120)
+    def apply(self, txn, state) -> dict:
+        with self.temp_holds([x["name"] for x in txn["held"]], state):
+            r = self.h.run(["apt-get"] + APT_OPTS + ["--with-new-pkgs", "upgrade"], None)
+        return {"rc": r.rc}
 
-    def _unhold(self, names) -> None:
-        if names:
-            self.h.run(["apt-mark", "unhold"] + sorted(names), 120)
+    def outside_plan(self, txn, before: dict, after: dict) -> dict:
+        """Every package whose version or state changed, checked against the plan."""
+        wrong = {}
+        plan = txn["plan"]
+        for n in set(before) | set(after):
+            b, a = before.get(n), after.get(n)
+            if b == a:
+                continue
+            if n in plan["upgrade"]:
+                ok = a == (plan["upgrade"][n]["new"], "ii")
+            elif n in plan["install"]:
+                ok = a == (plan["install"][n]["new"], "ii")
+            elif n in plan["remove"]:
+                ok = a is None or a[1] in ("rc", "un", "pn")
+            else:
+                ok = False
+            if not ok:
+                wrong[n] = a[0] if a else "removed"
+        for n, v in plan["upgrade"].items():
+            if after.get(n) != (v["new"], "ii") and n not in wrong:
+                wrong[n] = (after.get(n) or ("missing",))[0]
+        return wrong
 
-    def apply(self, txn, state: State) -> dict:
-        self.preflight(state)
-        self._unhold(state.data["relay_holds"])  # the person's new patch day lifts the last rollback's holds
-        state.data["relay_holds"] = []
-        state.save()
-        held = [x["name"] for x in txn["held"]]
-        already = set(self._held_now())
-        temp = [n for n in held if n not in already]
-        self._hold(temp, temporary=True)
-        try:
-            r = self.h.run(["apt-get"] + APT_OPTS + ["--with-new-pkgs", "upgrade"], 3000)
-        finally:
-            self._unhold(temp)
-        names = set(txn["plan"]["upgrade"]) | set(txn["plan"]["install"])
-        now = self.installed(names)
-        wrong = {n: (now.get(n) or {}).get("version") for n, v in txn["plan"]["upgrade"].items()
-                 if (now.get(n) or {}).get("version") != v["new"] or (now.get(n) or {}).get("status") != "ii"}
-        return {"rc": r.rc, "not_as_planned": wrong}
-
-    def plan_matches(self, txn) -> bool:
-        """apt resolves again when it runs: what it would do now must still be exactly the staged plan."""
-        held = [x["name"] for x in txn["held"]]
-        temp = [n for n in held if n not in set(self._held_now())]
-        self._hold(temp, temporary=True)
-        try:
-            sim = self.simulate()
-        finally:
-            self._unhold(temp)
-        now_plan = ({n: v["new"] for n, v in sim["upgrade"].items()}, set(sim["install"]), set(sim["remove"]))
-        staged_plan = ({n: v["new"] for n, v in txn["plan"]["upgrade"].items()}, set(txn["plan"]["install"]),
-                       set(txn["plan"]["remove"]))
-        return now_plan == staged_plan
-
-    def _held_now(self):
-        r = self.h.run(["apt-mark", "showhold"], 60)
-        return [x.strip() for x in r.out.splitlines() if x.strip()]
-
-    def rollback(self, txn, state: State) -> dict:
+    def rollback(self, txn, state) -> dict:
         if self.broken():
-            self.h.run(["dpkg", "--configure", "-a"], 1800)
+            self.h.run(["dpkg", "--configure", "-a"], None)
+        now = self.installed()
         files = []
         for name, s in sorted(txn["staged"].items()):
-            if sha256_file(s["file"]) != s["sha256"]:
-                raise Fail("staged_file_changed", package=name)
-            files.append(s["file"])
-        remove = [n + "-" for n, v in sorted(txn["plan"]["install"].items()) if not v.get("kernel")]
-        argv = ["apt-get"] + APT_OPTS + APT_OFFLINE + ["--allow-downgrades", "install"] + files + remove
-        r = self.h.run(argv, 3000)
-        # A package left half-installed by an interrupted apply keeps its old version number: put it back by
+            check_staged_file(s["file"], s["sha256"])
+            cur = now.get(name) or {}
+            if cur.get("version") != s["version"] or cur.get("status") != "ii":
+                files.append(s["file"])
+        remove = [n + "-" for n, v in sorted(txn["plan"]["install"].items())
+                  if not v.get("kernel") and (now.get(n) or {}).get("status", "").startswith("i")]
+        if files or remove:
+            self.h.run(["apt-get"] + APT_OPTS + APT_OFFLINE + ["--allow-downgrades", "install"] + files + remove, None)
+        # A package left half-installed by an interrupted apply can keep its old version number: put it back by
         # file, then let apt finish anything left.
-        now = self.installed(set(txn["staged"]))
+        now = self.installed()
         redo = [s["file"] for n, s in txn["staged"].items()
                 if (now.get(n) or {}).get("version") != s["version"] or (now.get(n) or {}).get("status") != "ii"]
         if redo:
-            self.h.run(["dpkg", "-i", "--force-confdef", "--force-confold"] + redo, 3000)
-            self.h.run(["apt-get"] + APT_OPTS + APT_OFFLINE + ["-f", "install"], 3000)
-        now = self.installed(set(txn["staged"]) | set(txn["plan"]["install"]))
-        wrong = {n: (now.get(n) or {}).get("version") for n, s in txn["staged"].items()
+            self.h.run(["dpkg", "-i", "--force-confdef", "--force-confold"] + redo, None)
+            self.h.run(["apt-get"] + APT_OPTS + APT_OFFLINE + ["-f", "install"], None)
+            now = self.installed()
+        wrong = {n: (now.get(n) or {}).get("version", "missing") for n, s in txn["staged"].items()
                  if (now.get(n) or {}).get("version") != s["version"] or (now.get(n) or {}).get("status") != "ii"}
         left = [n for n, v in txn["plan"]["install"].items() if not v.get("kernel") and (now.get(n) or {}).get("status") == "ii"]
         restored = sorted(set(txn["staged"]) - set(wrong))
-        # unattended-upgrades and the next apply must not quietly put the rejected versions back
-        self._hold(restored)
-        state.data["relay_holds"] = sorted(set(state.data["relay_holds"]) | set(restored))
+        if restored:  # unattended-upgrades must not quietly put the rejected versions back
+            self.h.run(["apt-mark", "hold"] + restored, 120)
+            state.data["relay_holds"] = sorted(set(state.data["relay_holds"]) | set(restored))
+            state.save()
         kernels = sorted(n for n, v in txn["plan"]["install"].items() if v.get("kernel"))
-        return {"rc": r.rc, "not_restored": wrong, "not_removed": left, "broken": self.broken(),
-                "kernel_reverted": not kernels,
-                **({"kernel_note": "a newer kernel stays installed and boots by default (GRUB_DEFAULT is not "
-                                   "changed); the person picks the previous one in the boot menu if needed",
+        return {"changed": bool(files or remove or redo), "not_restored": wrong, "not_removed": left,
+                "broken": self.broken(), "kernel_reverted": not kernels, "held": restored,
+                **({"kernel_note": "the new kernel stays installed and boots by default (GRUB_DEFAULT is not "
+                                   "changed): the person picks the previous kernel in the boot menu if needed",
                     "new_kernels": kernels} if kernels else {})}
+
+
+class _HoldCtx:
+    """apt-mark hold for the length of a block, recorded in the state first so a call that dies before the
+    unhold leaves nothing behind: the next call lifts it."""
+
+    def __init__(self, apt: Apt, names, state):
+        self.apt, self.names, self.state = apt, names, state
+        self.temp = []
+
+    def __enter__(self):
+        held = set(self.apt.held_now()) if self.names else set()
+        self.temp = sorted(n for n in self.names if n not in held)
+        if self.temp:
+            self.state.data["temp_holds"] = sorted(set(self.state.data["temp_holds"]) | set(self.temp))
+            self.state.save()
+            self.apt.h.run(["apt-mark", "hold"] + self.temp, 120)
+        return self
+
+    def __exit__(self, *exc):
+        if self.temp:
+            self.apt.h.run(["apt-mark", "unhold"] + self.temp, 120)
+            self.state.data["temp_holds"] = sorted(set(self.state.data["temp_holds"]) - set(self.temp))
+            self.state.save()
+        return False
 
 
 def parse_apt_simulation(text: str) -> dict:
@@ -536,31 +640,56 @@ def parse_apt_simulation(text: str) -> dict:
     return {"upgrade": up, "install": inst, "remove": rem, "kept_back": kept}
 
 
+def _parse_stanza(text: str) -> dict:
+    out, key = {}, None
+    for line in text.splitlines():
+        if line[:1] in (" ", "\t") and key:
+            out[key] += "\n" + line.strip()
+        elif ":" in line:
+            key, val = line.split(":", 1)
+            out[key] = val.strip()
+    return out
+
+
+BAD_EXTRA_BITS = stat.S_ISUID | stat.S_ISGID | stat.S_IWGRP | stat.S_IWOTH | stat.S_ISVTX
+
+
 def verify_deb(host: Host, path: str, name: str, version: str, arch: str):
     """Problems found comparing a .deb with the installed package it should be a copy of; [] = identical.
 
-    Name, version and architecture; every control member (maintainer scripts and the rest) byte for byte
-    against /var/lib/dpkg/info; md5sums byte for byte; every regular file against md5sums, or against the
-    conffile md5 dpkg recorded; nothing unlisted; every md5sums entry present; symlinks point where the
-    installed ones do; no setuid or setgid bit the installed file lacks. The deb is read as a stream, never
-    unpacked as root."""
+    The control stanza field by field against dpkg's record; the control members against what dpkg keeps
+    for the package, each byte for byte (regular files only, none missing); md5sums and the conffiles list;
+    every data member: only files, directories, symlinks and hard links, owned as on disk (root unless the
+    disk says otherwise), with no setuid, setgid, sticky or group/other write bit the installed path lacks;
+    files against md5sums or the conffile md5 dpkg recorded, nothing unlisted, every md5sums entry present;
+    symlinks pointing where the installed ones do; hard links listed and identical to an earlier file. Read
+    as a stream (dpkg-deb to a tar file), never unpacked as root. Staging runs before the upgrade, so the disk
+    holds exactly this version."""
     problems = []
     bare = name.split(":")[0]
     pkgref = name if ":" in name or arch in ("all", "") else f"{name}:{arch}"
+    r = host.run(["dpkg-deb", "-f", path], 60)
+    deb_fields = _parse_stanza(r.out) if r.rc == 0 else {}
     for fld, want in (("Package", bare), ("Version", version), ("Architecture", arch or "all")):
-        r = host.run(["dpkg-deb", "-f", path, fld], 60)
-        if r.rc != 0 or r.out.strip() != want:
-            problems.append(f"field {fld}: {r.out.strip()!r} != {want!r}")
+        if deb_fields.get(fld) != want:
+            problems.append(f"field {fld}: {deb_fields.get(fld)!r} != {want!r}")
     if problems:
         return problems
+    r = host.run(["dpkg-query", "-s", pkgref], 60)
+    inst_fields = _parse_stanza(r.out) if r.rc == 0 else {}
+    for k in sorted(set(deb_fields) | set(inst_fields)):
+        if k not in ("Status", "Conffiles", "Config-Version") and deb_fields.get(k) != inst_fields.get(k):
+            problems.append(f"control field {k} differs from the installed one")
 
     def control_path(member: str) -> str:
         r = host.run(["dpkg-query", "--control-path", pkgref, member], 60)
         return r.out.strip() if r.rc == 0 else ""
 
+    r = host.run(["dpkg-query", "--control-list", pkgref], 60)
+    installed_members = {x.strip() for x in r.out.splitlines() if x.strip()} if r.rc == 0 else set()
     md5_path = control_path("md5sums")
     if not md5_path:
-        return ["the installed package has no md5sums: cannot verify"]
+        return problems + ["the installed package has no md5sums: cannot verify"]
     md5_text = host.read(md5_path)
     md5s = {}
     for line in md5_text.decode("utf-8", "replace").splitlines():
@@ -578,16 +707,26 @@ def verify_deb(host: Host, path: str, name: str, version: str, arch: str):
     try:
         ctl, data = os.path.join(tmp, "ctl.tar"), os.path.join(tmp, "data.tar")
         if host.run(["dpkg-deb", "--ctrl-tarfile", path], 300, stdout_path=ctl).rc != 0:
-            return ["cannot read control members"]
+            return problems + ["cannot read control members"]
+        deb_members = set()
         with tarfile.open(ctl) as t:
-            seen_ctl = set()
             for m in t:
-                n = os.path.basename(m.name)
-                if not m.isreg():
+                n = os.path.basename(m.name.rstrip("/"))
+                if m.isdir() and n in ("", "."):
                     continue
-                seen_ctl.add(n)
+                if not m.isreg():
+                    problems.append(f"control member {m.name} is not a regular file")
+                    continue
+                if n in deb_members:
+                    problems.append(f"control member {n} appears twice")
+                deb_members.add(n)
                 body = t.extractfile(m).read()
-                if n in ("control", "conffiles"):
+                if n == "control":
+                    continue
+                if n == "conffiles":
+                    names = {x.strip() for x in body.decode("utf-8", "replace").splitlines() if x.strip()}
+                    if {"." + x for x in names if x.startswith("/")} != set(conff):
+                        problems.append("the conffiles list differs from the installed one")
                     continue
                 if n == "md5sums":
                     if body != md5_text:
@@ -598,14 +737,43 @@ def verify_deb(host: Host, path: str, name: str, version: str, arch: str):
                     problems.append(f"control member {n} is not installed")
                 elif host.read(live) != body:
                     problems.append(f"control member {n} differs from the installed one")
-        if host.run(["dpkg-deb", "--fsys-tarfile", path], 1800, stdout_path=data).rc != 0:
+        if conff and "conffiles" not in deb_members:
+            problems.append("the conffiles list is missing")
+        missing_ctl = installed_members - deb_members
+        if missing_ctl:
+            problems.append(f"control members missing from the deb: {', '.join(sorted(missing_ctl))}")
+        if host.run(["dpkg-deb", "--fsys-tarfile", path], None, stdout_path=data).rc != 0:
             return problems + ["cannot read the data members"]
-        seen = set()
+        seen, names_seen = set(), set()
         with tarfile.open(data) as t:
             for m in t:
-                n = m.name if m.name.startswith("./") else "./" + m.name.lstrip("/")
-                live = n[1:]
-                if m.isreg():
+                stripped = m.name.lstrip("/")
+                while stripped.startswith("./"):
+                    stripped = stripped[2:]
+                n = "./" + stripped.rstrip("/") if stripped not in ("", ".") else "./"
+                live = n[1:] or "/"
+                if n in names_seen and not m.isdir():
+                    problems.append(f"member {n} appears twice")
+                names_seen.add(n)
+                if not (m.isreg() or m.isdir() or m.issym() or m.islnk()):
+                    problems.append(f"member {n} is a special file")
+                    continue
+                try:
+                    disk = host.lstat(live)
+                except OSError:
+                    disk = None
+                if (m.uid, m.gid) != (0, 0) or (m.uname or "root") != "root" or (m.gname or "root") != "root":
+                    if disk is None or (m.uid, m.gid) != (disk.st_uid, disk.st_gid):
+                        problems.append(f"member {n} is owned by {m.uid}:{m.gid}, not as installed")
+                if not m.issym():
+                    have = stat.S_IMODE(disk.st_mode) if disk is not None else 0
+                    extra = (m.mode & 0o7777) & ~have & BAD_EXTRA_BITS
+                    if extra:
+                        problems.append(f"member {n} has mode bits {oct(extra)} the installed path lacks")
+                if m.isdir():
+                    if disk is None or not stat.S_ISDIR(disk.st_mode):
+                        problems.append(f"directory {n} is not installed")
+                elif m.isreg():
                     h = hashlib.md5()
                     f = t.extractfile(m)
                     for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -619,25 +787,21 @@ def verify_deb(host: Host, path: str, name: str, version: str, arch: str):
                             problems.append(f"file {n} differs from md5sums")
                     else:
                         problems.append(f"file {n} is not in md5sums or conffiles")
-                    if m.mode & (stat.S_ISUID | stat.S_ISGID):
-                        try:
-                            disk = host.lstat(live).st_mode
-                        except OSError:
-                            disk = 0
-                        if (m.mode & (stat.S_ISUID | stat.S_ISGID)) & ~disk:
-                            problems.append(f"file {n} has a setuid/setgid bit the installed file lacks")
                 elif m.issym():
                     try:
                         if host.readlink(live) != m.linkname:
                             problems.append(f"symlink {n} points elsewhere than the installed one")
                     except OSError:
                         problems.append(f"symlink {n} is not installed")
-                elif m.islnk():
-                    target = "./" + m.linkname.lstrip("./") if not m.linkname.startswith("./") else m.linkname
-                    if target not in md5s and target not in conff:
-                        problems.append(f"hard link {n} points at an unlisted file")
-                elif m.ischr() or m.isblk() or m.isfifo():
-                    problems.append(f"member {n} is a special file")
+                else:  # a hard link
+                    target = m.linkname.lstrip("/")
+                    while target.startswith("./"):
+                        target = target[2:]
+                    target = "./" + target
+                    if n not in md5s or target not in md5s or md5s[n] != md5s[target] or target not in seen:
+                        problems.append(f"hard link {n} is not a listed copy of an earlier listed file")
+                    else:
+                        seen.add(n)
         missing = set(md5s) - seen
         if missing:
             problems.append(f"{len(missing)} md5sums entries are not in the deb")
@@ -663,6 +827,8 @@ class Dnf:
         r = self.h.run(["dnf5", "-q", "check-upgrade"], 900)
         pkgs = []
         for line in r.out.splitlines():
+            if line.startswith("Obsoleting"):
+                break
             parts = line.split()
             if len(parts) == 3 and "." in parts[0] and not line.startswith(" "):
                 pkgs.append({"name": parts[0].rsplit(".", 1)[0], "arch": parts[0].rsplit(".", 1)[1], "to": parts[1]})
@@ -673,28 +839,40 @@ class Dnf:
         return {0: False, 1: True}.get(r.rc)
 
     def broken(self) -> str:
-        return ""
+        r = self.h.run(["dnf5", "-C", "-q", "check"], 600)
+        return (r.out.strip() or "dnf5 check failed")[-1000:] if r.rc != 0 else ""
 
-    def _store(self, txn, excludes) -> dict:
-        d = txn_dir(self.h, txn)
-        new = os.path.join(d, "new")
+    def snapshot(self) -> dict:
+        r = self.h.run(["rpm", "-qa", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\t%{SHA256HEADER}\n"], 300)
+        out = {}
+        for line in r.out.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                out[parts[0]] = parts[1]
+        return out
+
+    def _opts(self, txn):
+        return ["--setopt=installonly_limit=0"] + ["--exclude=" + n for n in sorted(txn.get("excludes", []))]
+
+    def _store(self, txn) -> dict:
+        new = os.path.join(txn_dir(self.h, txn), "new")
         if os.path.lexists(new):
             shutil.rmtree(new)
-        argv = ["dnf5", "-y", "-q", "upgrade", "--store=" + new, "--setopt=installonly_limit=0"]
-        argv += ["--exclude=" + n for n in sorted(excludes)]
-        r = self.h.run(argv, 3000)
+        r = self.h.run(["dnf5", "-y", "-q", "upgrade", "--store=" + new] + self._opts(txn), None)
         if r.rc != 0 or not os.path.exists(os.path.join(new, "transaction.json")):
             raise Fail("plan_failed", rc=r.rc)
         with open(os.path.join(new, "transaction.json")) as f:
             return json.load(f)
 
-    def plan(self, txn, excludes=()) -> None:
-        stored = self._store(txn, excludes)
+    def plan(self, txn) -> None:
+        stored = self._store(txn)
         plan = {"upgrade": {}, "install": {}, "remove": {}}
-        replaced = {}
+        replaced, new_files = {}, {}
         for r in stored.get("rpms", []):
             a, nevra = r.get("action"), r.get("nevra", "")
             nm = nevra_name(nevra)
+            if r.get("package_path"):
+                new_files[nevra] = {"path": r["package_path"], "repo": repo_of(r.get("repo_id", ""))}
             if a in ("Upgrade", "Downgrade"):
                 plan["upgrade"].setdefault(nm + "." + nevra_arch(nevra), {})["new"] = nevra
             elif a == "Install":
@@ -710,41 +888,64 @@ class Dnf:
             if len(olds) != 1:
                 raise Fail("unexpected_plan", package=key, replaced=olds)
             v["old"] = olds[0]
-        for key, olds in replaced.items():  # replaced without an upgrade of the same name: obsoleted
+        for olds in replaced.values():  # replaced without an upgrade of the same name: obsoleted
             for o in olds:
                 plan["remove"][o] = {"old": o, "kernel": nevra_name(o) in KERNEL_RPM}
         txn["plan"] = plan
+        txn["new_files"] = self._check_new(txn, new_files)
 
-    def stage(self, txn) -> None:
-        d = txn_dir(self.h, txn)
-        old = os.path.join(d, "old")
+    def _check_new(self, txn, new_files) -> dict:
+        """The packages the replay will install: signed and intact when their repo asks for signatures
+        (dnf5 skips that check for a stored transaction), intact otherwise. Their sha256 is kept for the
+        check just before the replay."""
+        base = os.path.join(txn_dir(self.h, txn), "new")
+        gpg = self.h.repo_configs()
+        out, bad = {}, []
+        for nevra, f in sorted(new_files.items()):
+            path = os.path.normpath(os.path.join(base, f["path"]))
+            if not path.startswith(base + os.sep):
+                raise Fail("unexpected_plan", path=f["path"])
+            argv = ["rpmkeys", "-K", path] if gpg.get(f["repo"], True) else ["rpmkeys", "-K", "--nosignature", path]
+            if self.h.run(argv, 300).rc != 0:
+                bad.append(nevra)
+            out[nevra] = {"file": path, "sha256": sha256_file(path)}
+        if bad:
+            raise Fail("unsigned_or_corrupt", packages=bad[:30],
+                       detail="a package the update would install fails its signature or digest check")
+        return out
+
+    def stage(self, txn, state) -> None:
+        old = os.path.join(txn_dir(self.h, txn), "old")
         os.makedirs(old, 0o700, exist_ok=True)
-        wanted = [v["old"] for v in txn["plan"]["upgrade"].values()]
-        wanted += [v["old"] for v in txn["plan"]["remove"].values() if not v.get("kernel")]
-        todo = [n for n in wanted if n not in txn["staged"]]
-        if todo:
-            # One batched repo download by exact name-epoch:version-release.arch; what is missing is skipped.
-            self.h.run(["dnf5", "-q", "download", "--skip-unavailable", "--destdir=" + old]
-                       + [self._spec(n) for n in todo], 1800)
-        held = []
-        for nevra in todo:
-            got = self._stage_one(nevra, old)
-            if got:
-                txn["staged"][nevra] = got
-            else:
-                held.append(nevra)
-        if held:
+        for _ in range(3):
+            wanted = [v["old"] for v in txn["plan"]["upgrade"].values()]
+            wanted += [v["old"] for v in txn["plan"]["remove"].values() if not v.get("kernel")]
+            todo = [n for n in wanted if n not in txn["staged"]]
+            if todo:
+                # One batched repo download by exact name-epoch:version-release.arch; what is missing is skipped.
+                self.h.run(["dnf5", "-q", "download", "--skip-unavailable", "--destdir=" + old]
+                           + [self._spec(n) for n in todo], None)
+            held = []
+            for nevra in todo:
+                got = self._stage_one(nevra, old)
+                if got:
+                    txn["staged"][nevra] = got
+                else:
+                    held.append(nevra)
+            if not held:
+                break
             names = sorted({nevra_name(n) for n in held})
             txn["held"] += [{"name": n, "reason": "no verified copy of the installed version"} for n in names]
-            self.plan(txn, excludes=[x["name"] for x in txn["held"]])
-            keep = {v["old"] for v in txn["plan"]["upgrade"].values()} | {v["old"] for v in txn["plan"]["remove"].values()}
-            for n in list(txn["staged"]):
-                if n not in keep:
-                    del txn["staged"][n]
-            missing = [n for n in keep if n not in txn["staged"] and not any(
-                v.get("kernel") for v in txn["plan"]["remove"].values() if v["old"] == n)]
-            if missing:
-                raise Fail("rollback_not_ready", missing=missing[:50])
+            txn["excludes"] = sorted({x["name"] for x in txn["held"]})
+            self.plan(txn)
+        keep = {v["old"] for v in txn["plan"]["upgrade"].values()} | {v["old"] for v in txn["plan"]["remove"].values()}
+        for n in list(txn["staged"]):
+            if n not in keep:
+                del txn["staged"][n]
+        missing = [n for n in keep if n not in txn["staged"] and not any(
+            v.get("kernel") for v in txn["plan"]["remove"].values() if v["old"] == n)]
+        if missing:
+            raise Fail("rollback_not_ready", missing=missing[:50])
 
     def _spec(self, nevra: str) -> str:
         info = self._installed(nevra)
@@ -753,12 +954,11 @@ class Dnf:
 
     def _installed(self, nevra: str) -> dict:
         fmt = "%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SOURCERPM}|%{SHA256HEADER}|%{RSAHEADER:pgpsig}\n"
-        r = self.h.run(["rpm", "-q", "--qf", fmt, nevra], 60)
-        parts = r.out.strip().split("|") if r.rc == 0 else []
+        r = self.h.run(["rpm", "-q", "--qf", fmt, strip_epoch(nevra)], 60)
+        parts = r.out.strip().split("\n")[0].split("|") if r.rc == 0 else []
         if len(parts) != 8:
             return {}
-        keys = ("name", "epoch", "version", "release", "arch", "sourcerpm", "hdr", "sig")
-        info = dict(zip(keys, parts))
+        info = dict(zip(("name", "epoch", "version", "release", "arch", "sourcerpm", "hdr", "sig"), parts))
         if info["epoch"] == "(none)":
             info["epoch"] = ""
         return info
@@ -770,6 +970,9 @@ class Dnf:
         fname = f"{info['name']}-{info['version']}-{info['release']}.{info['arch']}.rpm"
         path = os.path.join(old, fname)
         tries = [("repo", None)]
+        cache = os.path.join(self.h.state_dir, "rpm-cache", fname)
+        if os.path.exists(cache):
+            tries.append(("cache", cache))
         src = info["sourcerpm"]
         if src.endswith(".src.rpm"):
             sn, sv, sr = src[: -len(".src.rpm")].rsplit("-", 2)
@@ -780,84 +983,133 @@ class Dnf:
             tries.append(("koji", f"{base}{info['arch']}/{fname}"))
         for source, url in tries:
             try:
-                if source != "repo":
-                    if self.h.exists(path):
+                if source == "cache":
+                    if os.path.lexists(path):
+                        os.unlink(path)
+                    self.h.copy_regular(url, path)
+                elif source != "repo":
+                    if os.path.lexists(path):
                         os.unlink(path)
                     self.h.fetch(url, path, KOJI_HOSTS)
-                if not self.h.exists(path):
+                if not os.path.lexists(path):
                     continue
-                if self._verify(path, info, signed=(source != "koji")):
+                if self._verify(path, info):
                     return {"file": path, "sha256": sha256_file(path), "source": source, "version": nevra}
                 self.h.log(f"verify {nevra} from {source} failed")
-            except (Fail, OSError, urllib.error.URLError) as e:
+            except (Fail, OSError, urllib.error.URLError, ValueError) as e:
                 self.h.log(f"stage {nevra} from {source}: {e!r}")
-            if self.h.exists(path):
+            if os.path.lexists(path):
                 os.unlink(path)
         return None
 
-    def _verify(self, path: str, info: dict, signed: bool) -> bool:
-        """Signature and every digest (payload included), and the same header as the installed package.
-        A copy with no signature (Koji's unsigned tree) needs its digests and the header match only."""
-        argv = ["rpmkeys", "-K", path] if signed else ["rpmkeys", "-K", "--nosignature", path]
-        if self.h.run(argv, 300).rc != 0:
+    def _verify(self, path: str, info: dict) -> bool:
+        """Every digest (payload included) and the same header as the installed package: the header digest
+        covers the scriptlets and each file's digest, and the payload digest ties the files to it, so a copy
+        that passes is the installed package (signed copies are still tried first)."""
+        if self.h.run(["rpmkeys", "-K", "--nosignature", path], 300).rc != 0:
             return False
         r = self.h.run(["rpm", "-qp", "--nosignature", "--qf", "%{SHA256HEADER}", path], 60)
-        return r.rc == 0 and re.fullmatch(r"[0-9a-f]{64}", r.out.strip() or "") is not None and r.out.strip() == info["hdr"]
+        return r.rc == 0 and re.fullmatch(r"[0-9a-f]{64}", r.out.strip()) is not None and r.out.strip() == info["hdr"]
 
-    def plan_matches(self, txn) -> bool:
+    def plan_matches(self, txn, state) -> bool:
         return True  # the stored transaction is replayed exactly
 
-    def preflight(self, state: State) -> None:
+    def release_holds(self, state) -> None:
+        state.data["temp_holds"] = []
+        state.data["relay_holds"] = []
+        state.save()
+
+    def preflight(self, state) -> None:
         if self.h.exists("/system-update"):
             raise Fail("offline_update_pending", detail="an offline update would run at the next boot")
+        if self.broken():
+            raise Fail("rpmdb_problems", detail="dnf5 check reports problems; the person looks first")
 
-    def apply(self, txn, state: State) -> dict:
-        self.preflight(state)
+    def apply(self, txn, state) -> dict:
+        for f in txn.get("new_files", {}).values():
+            check_staged_file(f["file"], f["sha256"])
         new = os.path.join(txn_dir(self.h, txn), "new")
-        r = self.h.run(["dnf5", "-y", "replay", new], 3000)
-        now = self.rpm_set()
-        wrong = {k: v["new"] for k, v in txn["plan"]["upgrade"].items() if v["new"] not in now}
-        return {"rc": r.rc, "not_as_planned": wrong}
+        r = self.h.run(["dnf5", "-y", "replay"] + self._opts(txn) + [new], None)
+        return {"rc": r.rc}
 
-    def rpm_set(self) -> set:
-        r = self.h.run(["rpm", "-qa", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n"], 300)
-        return {x.strip() for x in r.out.splitlines() if x.strip()}
+    def outside_plan(self, txn, before: dict, after: dict) -> dict:
+        plan = txn["plan"]
+        planned_new = {strip_epoch(v["new"]) for v in plan["upgrade"].values()} | {strip_epoch(n) for n in plan["install"]}
+        planned_gone = {strip_epoch(v["old"]) for v in plan["upgrade"].values()} | {strip_epoch(n) for n in plan["remove"]}
+        wrong = {}
+        for n in set(after) - set(before) - planned_new:
+            wrong[n] = "installed outside the plan"
+        for n in set(before) - set(after) - planned_gone:
+            wrong[n] = "removed outside the plan"
+        for n in planned_new - set(after):
+            wrong[n] = "not installed"
+        for n in planned_gone & set(after):
+            wrong[n] = "still installed"
+        return wrong
 
-    def rollback(self, txn, state: State) -> dict:
-        """A reverse stored transaction, replayed as one: Downgrade to each staged file, Install removed ones,
-        Remove what the transaction newly installed (kernels excepted), Replaced for the new versions."""
+    def rollback(self, txn, state) -> dict:
+        """Built from what is installed now: duplicates left by an interrupted transaction are cleared first,
+        then one reverse stored transaction: Downgrade (or Install) each staged old version that is not
+        installed, Remove what the transaction newly installed (kernels excepted), Replaced for the new versions
+        present. Nothing to do: already rolled back."""
         d = txn_dir(self.h, txn)
+        now = set(self.snapshot())
+        # An interrupted transaction can leave both versions installed: drop the new one from the database,
+        # then reinstall the old one from its staged file so its files are the old ones again.
+        dups = [(v["old"], v["new"]) for v in txn["plan"]["upgrade"].values()
+                if strip_epoch(v["old"]) in now and strip_epoch(v["new"]) in now]
+        if dups:
+            self.h.run(["rpm", "-e", "--justdb", "--nodeps", "--noscripts"] + [strip_epoch(n) for _, n in dups], None)
+            files = []
+            for o, _ in dups:
+                s = txn["staged"][o]
+                check_staged_file(s["file"], s["sha256"])
+                files.append(s["file"])
+            self.h.run(["dnf5", "-y", "reinstall"] + files, None)
+            now = set(self.snapshot())
         rev = os.path.join(d, "rev")
         if os.path.lexists(rev):
             shutil.rmtree(rev)
         os.makedirs(os.path.join(rev, "packages"), 0o700)
         rpms = []
+        removed_old = set(txn["plan"]["remove"])
         for nevra, s in sorted(txn["staged"].items()):
-            if sha256_file(s["file"]) != s["sha256"]:
-                raise Fail("staged_file_changed", package=nevra)
+            if strip_epoch(nevra) in now:
+                continue
+            check_staged_file(s["file"], s["sha256"])
             dest = os.path.join(rev, "packages", os.path.basename(s["file"]))
             shutil.copyfile(s["file"], dest)
-            is_removed = nevra in txn["plan"]["remove"]
-            rpms.append({"nevra": nevra, "action": "Install" if is_removed else "Downgrade", "reason": "User",
+            rpms.append({"nevra": nevra, "action": "Install" if nevra in removed_old else "Downgrade", "reason": "User",
                          "repo_id": "@commandline", "package_path": "./packages/" + os.path.basename(dest)})
         for v in txn["plan"]["upgrade"].values():
-            rpms.append({"nevra": v["new"], "action": "Replaced", "reason": "User", "repo_id": "@System"})
+            if strip_epoch(v["new"]) in now and strip_epoch(v["old"]) not in now:
+                rpms.append({"nevra": v["new"], "action": "Replaced", "reason": "User", "repo_id": "@System"})
         for nevra, v in txn["plan"]["install"].items():
-            if not v.get("kernel"):
+            if not v.get("kernel") and strip_epoch(nevra) in now:
                 rpms.append({"nevra": nevra, "action": "Remove", "reason": "User", "repo_id": "@System"})
-        with open(os.path.join(rev, "transaction.json"), "w") as f:
-            json.dump({"version": "1.0", "rpms": rpms}, f, indent=1)
-        r = self.h.run(["dnf5", "-y", "replay", rev], 3000)
-        now = self.rpm_set()
+        changed = bool(dups)
+        if rpms:
+            with open(os.path.join(rev, "transaction.json"), "w") as f:
+                json.dump({"version": "1.0", "rpms": rpms}, f, indent=1)
+            self.h.run(["dnf5", "-y", "replay", "--setopt=installonly_limit=0", rev], None)
+            changed = True
+        now = set(self.snapshot())
         wrong = {n: "not installed" for n in txn["staged"] if strip_epoch(n) not in now}
+        wrong.update({v["new"]: "still installed" for v in txn["plan"]["upgrade"].values() if strip_epoch(v["new"]) in now})
         left = [n for n, v in txn["plan"]["install"].items() if not v.get("kernel") and strip_epoch(n) in now]
         kernels = sorted(n for n, v in txn["plan"]["install"].items() if v.get("kernel"))
         reverted = True
         if kernels:
             vmlinuz = "/boot/vmlinuz-" + txn["running_kernel"]
             reverted = self.h.exists(vmlinuz) and self.h.run(["grubby", "--set-default", vmlinuz], 120).rc == 0
-        return {"rc": r.rc, "not_restored": wrong, "not_removed": left, "broken": "", "kernel_reverted": reverted,
-                **({"new_kernels": kernels} if kernels else {})}
+        return {"changed": changed, "not_restored": wrong, "not_removed": left, "broken": self.broken(),
+                "kernel_reverted": reverted, "held": [], **({"new_kernels": kernels} if kernels else {})}
+
+
+def repo_of(repo_id: str) -> str:
+    """@stored_transaction(updates) -> updates."""
+    m = re.match(r"^@stored_transaction\((.*)\)$", repo_id)
+    return m.group(1) if m else repo_id
 
 
 def nevra_name(nevra: str) -> str:
@@ -889,13 +1141,13 @@ def manager_for(host: Host):
 def running_guests(host: Host) -> list:
     out = []
     if host.which("incus"):
-        r = host.run(["incus", "list", "--all-projects", "-f", "csv", "-c", "ns"], 60)
+        r = host.run(["incus", "list", "--all-projects", "-f", "csv", "-c", "ns"], 15)
         out += [f"incus:{line.split(',')[0]}" for line in r.out.splitlines() if line.endswith(",RUNNING")]
-    r = host.run(["pgrep", "-c", "-x", "conmon"], 30)
+    r = host.run(["pgrep", "-c", "-x", "conmon"], 10)
     if r.rc == 0 and r.out.strip() not in ("", "0"):
         out.append(f"podman containers: {r.out.strip()}")
     if host.which("docker"):
-        r = host.run(["docker", "ps", "-q"], 60)
+        r = host.run(["docker", "ps", "-q"], 15)
         n = len([x for x in r.out.splitlines() if x.strip()])
         if n:
             out.append(f"docker containers: {n}")
@@ -907,7 +1159,22 @@ def summary(txn) -> dict:
         return {"state": "none"}
     return {"id": txn["id"], "state": txn["state"], "upgrade": len(txn["plan"]["upgrade"]),
             "install": len(txn["plan"]["install"]), "remove": len(txn["plan"]["remove"]),
-            "staged": len(txn["staged"]), "held": [x["name"] for x in txn["held"]][:50]}
+            "staged": len(txn["staged"]), "held": [x["name"] for x in txn["held"]][:50],
+            **({"outcome": txn["outcome"]} if txn.get("outcome") else {}),
+            **({"not_as_planned": dict(list(txn["not_as_planned"].items())[:20])} if txn.get("not_as_planned") else {}),
+            **({"interrupted": True} if txn.get("interrupted") else {}),
+            **({"closed": True} if txn.get("closed") else {})}
+
+
+def is_open(txn) -> bool:
+    """A transaction that still owns the machine: it changed it and was neither closed nor fully rolled back."""
+    return bool(txn) and txn["state"] in UNRESOLVED
+
+
+def _close_record(state: State) -> None:
+    txn = state.txn
+    if txn and txn["state"] in ("done", "rolled_back") and txn["id"] not in [c["id"] for c in state.data["closed"]]:
+        state.data["closed"].append({"id": txn["id"], "at": int(time.time())})
 
 
 def cmd_list(host: Host, state: State) -> dict:
@@ -924,18 +1191,25 @@ def cmd_list(host: Host, state: State) -> dict:
 
 def _ensure_staged(host: Host, state: State, mgr) -> dict:
     txn = state.txn
-    if txn and txn["state"] in UNRESOLVED:
+    if is_open(txn):
         raise Fail("transaction_open", txn=summary(txn),
-                   detail="roll back or mark done (`done`) the last transaction first")
-    if txn and txn["state"] == "staged" and int(time.time()) - txn.get("state_at", 0) < 6 * 3600:
+                   detail="your last change is still open: it closes once its outside check passed and the machine "
+                          "rebooted as needed. If you are in your slot, reboot if required and post back.")
+    if txn and txn["state"] == "staged" and int(time.time()) - txn.get("state_at", 0) < STAGE_FRESH_S \
+            and txn.get("boot_id") == host.boot_id():
         return txn
+    _close_record(state)
+    mgr.release_holds(state)  # a new patch day: the person's decision lifts the last rollback's holds
     mgr.refresh()
     txn = new_txn(host, mgr.name)
     state.data["txn"] = txn
     state.save()
     mgr.plan(txn)
-    mgr.stage(txn)
+    mgr.stage(txn, state)
     state.set_state("staged")
+    if txn["held"] and not txn["plan"]["upgrade"] and not txn["plan"]["install"] and not txn["plan"]["remove"]:
+        raise Fail("rollback_not_ready", held=txn["held"][:50],
+                   detail="no pending update could be staged for a rollback: nothing was applied")
     return txn
 
 
@@ -948,53 +1222,79 @@ def cmd_stage(host: Host, state: State) -> dict:
 def cmd_apply(host: Host, state: State) -> dict:
     mgr = manager_for(host)
     txn = _ensure_staged(host, state, mgr)
-    if not mgr.plan_matches(txn):
+    if not mgr.plan_matches(txn, state):
         host.log("the plan changed since staging: staging again")
         txn["state_at"] = 0
         state.save()
         txn = _ensure_staged(host, state, mgr)
-        if not mgr.plan_matches(txn):
+        if not mgr.plan_matches(txn, state):
             raise Fail("plan_changed", detail="the repos keep changing; try again later")
     if not txn["plan"]["upgrade"] and not txn["plan"]["install"] and not txn["plan"]["remove"]:
+        txn["outcome"] = "nothing_to_apply"
+        txn["closed"] = True
         state.set_state("done")
-        return {"ok": True, "applied": 0, "held": txn["held"], "reboot_required": bool(mgr.reboot_required())}
+        _close_record(state)
+        state.save()
+        return {"ok": True, "applied": 0, "nothing_to_apply": True, "held": txn["held"],
+                "reboot_required": bool(mgr.reboot_required())}
+    mgr.preflight(state)  # refusals here change nothing: the plan stays staged
     t0 = time.time()
+    before = mgr.snapshot()
     txn["change_boot_id"] = host.boot_id()
     state.set_state("applying")
     res = mgr.apply(txn, state)
-    txn["result"] = res
-    rr = mgr.reboot_required()
-    txn["reboot_required"] = rr
-    if res["rc"] != 0 or res["not_as_planned"]:
-        state.set_state("applied")  # partly: a rollback puts back the staged versions
-        raise Fail("apply_failed", rc=res["rc"], not_as_planned=dict(list(res["not_as_planned"].items())[:30]),
-                   detail="the transaction may be partly applied; rollback restores the staged versions")
+    after = mgr.snapshot()
+    if after == before:
+        # Nothing changed (the package manager refused): not a change to roll back; it is planned again next time.
+        txn["outcome"] = "failed_unchanged"
+        txn["state"] = "staged"
+        txn["state_at"] = 0
+        state.save()
+        raise Fail("apply_failed", rc=res["rc"], changed=False, detail="nothing was changed")
+    wrong = mgr.outside_plan(txn, before, after)
+    txn["reboot_required"] = True  # services were not restarted (needrestart is suspended): a reboot follows
+    txn["not_as_planned"] = wrong
+    txn["outcome"] = "failed" if (res["rc"] != 0 or wrong) else "ok"
     state.set_state("applied")
+    if txn["outcome"] != "ok":
+        raise Fail("apply_failed", rc=res["rc"], changed=True, not_as_planned=dict(list(wrong.items())[:30]),
+                   detail="partly applied: roll back (rollback restores the staged versions)")
     return {"ok": True, "applied": len(txn["plan"]["upgrade"]), "new": len(txn["plan"]["install"]),
             "removed": len(txn["plan"]["remove"]), "held": txn["held"], "staged": len(txn["staged"]),
-            "reboot_required": bool(rr) if rr is not None else True, "txn": txn["id"],
-            "seconds": int(time.time() - t0)}
+            "reboot_required": True, "txn": txn["id"], "seconds": int(time.time() - t0)}
 
 
 def cmd_rollback(host: Host, state: State) -> dict:
     txn = state.txn
-    if not txn or txn["state"] not in ("applying", "applied", "rollback_failed", "rolling_back", "done"):
+    if not txn or txn["state"] not in ("applying", "applied", "rolling_back", "rollback_failed"):
         raise Fail("nothing_to_roll_back", txn=summary(txn))
-    if txn["state"] == "done" and int(time.time()) - txn.get("state_at", 0) > KEEP_DAYS * 86400:
-        raise Fail("too_old", detail="the staged copies have been pruned")
     mgr = Apt(host) if txn["manager"] == "apt" else Dnf(host)
     txn["change_boot_id"] = host.boot_id()
     state.set_state("rolling_back")
     res = mgr.rollback(txn, state)
     txn["rollback"] = res
-    ok = res["rc"] == 0 and not res["not_restored"] and not res["not_removed"] and not res["broken"]
+    ok = not res["not_restored"] and not res["not_removed"] and not res["broken"]
+    txn["reboot_required"] = bool(res["changed"])
     state.set_state("rolled_back" if ok else "rollback_failed")
-    restart_timers(host, state)
-    out = {"ok": ok, "restored": len(txn["staged"]) - len(res["not_restored"]), "removed": len(txn["plan"]["install"]),
-           "reboot_required": True, **{k: v for k, v in res.items() if k != "rc"}}
+    if ok:
+        restart_timers(host, state)
+    out = {"ok": ok, "restored": len(txn["staged"]) - len(res["not_restored"]), "reboot_required": bool(res["changed"]),
+           **{k: v for k, v in res.items() if k != "changed"}}
+    if not res["kernel_reverted"]:
+        out["partial"] = ["kernel"]
     if not ok:
         out["error"] = "rollback_incomplete"
     return out
+
+
+def reboot_needed(host: Host, state: State) -> bool:
+    """A change made in this boot that asks for a reboot, or the system's own flag from the last listing."""
+    txn = state.txn
+    if txn and txn["state"] in ("applying", "applied", "rolling_back", "rollback_failed", "rolled_back") \
+            and txn.get("change_boot_id") == host.boot_id() and txn.get("reboot_required", True):
+        return True
+    last = state.data.get("last_list") or {}
+    return bool(last.get("reboot_required")) and last.get("boot_id") == host.boot_id()
 
 
 def cmd_reboot(host: Host, state: State) -> dict:
@@ -1002,42 +1302,83 @@ def cmd_reboot(host: Host, state: State) -> dict:
         raise Fail("person_step", detail="FileVault: a restart stops at the unlock screen; the person restarts ms1")
     if host.exists("/system-update"):
         raise Fail("offline_update_pending", detail="an offline update would run at this boot")
+    if not reboot_needed(host, state):
+        raise Fail("no_reboot_needed", detail="nothing changed in this boot that needs a reboot")
+    last = state.data.get("last_reboot") or {}
+    if last.get("boot_id") == host.boot_id() and time.time() - last.get("at", 0) < REBOOT_COOLDOWN_S:
+        raise Fail("already_rebooting", detail="a reboot was scheduled minutes ago")
     guests = running_guests(host)
-    txn = state.txn
-    if txn:
-        txn["reboot_requested"] = {"at": int(time.time()), "boot_id": host.boot_id()}
-        state.save()
+    allow = os.path.join(host.state_dir, "allow-reboot")
+    if guests:
+        try:
+            st = os.lstat(allow)
+            allowed = stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+        except OSError:
+            allowed = False
+        if not allowed:
+            raise Fail("guests_running", guests=guests,
+                       detail="containers or VMs are running here: ask the person (help) to stop them, or to allow "
+                              f"this reboot (as root: touch {allow})")
+        os.unlink(allow)  # one reboot per approval
+    state.data["last_reboot"] = {"at": int(time.time()), "boot_id": host.boot_id()}
+    state.save()
     r = host.run(["systemd-run", "--on-active=5s", "--timer-property=AccuracySec=1s", "/usr/bin/systemctl", "reboot"], 60)
     if r.rc != 0:
+        state.data["last_reboot"] = None
+        state.save()
         raise Fail("reboot_failed", rc=r.rc)
     return {"ok": True, "in_s": 5, "running_guests": guests}
 
 
+def lock_free(host: Host) -> bool:
+    try:
+        fd = os.open(os.path.join(host.state_dir, "lock"), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def cmd_status(host: Host, state: State) -> dict:
-    """Cheap: no package manager is run. A change needs a reboot until the machine has booted since."""
+    """Cheap: reads the state, the boot id and dpkg's interruption flag; no package manager is run."""
     txn = state.txn
-    boot = host.boot_id()
     last = state.data.get("last_list") or {}
+    running = not lock_free(host)
     pending = last.get("count", 0)
-    rr = bool(last.get("reboot_required")) and last.get("boot_id") == boot
-    if txn and txn["state"] in ("applied", "applying", "rolling_back", "rollback_failed"):
-        pending = len(txn["held"])
-        rr = txn.get("change_boot_id") == boot and txn.get("reboot_required") is not False
-    elif txn and txn["state"] in ("rolled_back", "done"):
-        pending = len(txn["held"])
-        rr = txn.get("change_boot_id") == boot
+    if is_open(txn) or (txn and txn["state"] in ("done", "rolled_back") and txn.get("state_at", 0) >= last.get("at", 0)):
+        pending = 0  # the change is made: nothing left to apply in this slot (held packages are reported apart)
+    out = {"ok": True, "up": True, "pending": pending, "reboot_required": reboot_needed(host, state),
+           "changed": is_open(txn), "running": running, "txn": summary(txn), "boot_id": host.boot_id(),
+           "held": [x["name"] for x in (txn or {}).get("held", [])] if is_open(txn) else [],
+           "relay_holds": state.data["relay_holds"]}
+    if txn and txn["state"] in ("applying", "rolling_back") and not running:
+        out["interrupted"] = True
+    if host.dpkg_interrupted():
+        out["dpkg_broken"] = True
     with open(SELF, "rb") as f:
-        me = hashlib.sha256(f.read()).hexdigest()
-    return {"ok": True, "up": True, "pending": pending, "reboot_required": bool(rr),
-            "changed": bool(txn and txn["state"] in ("applied", "applying", "rolling_back", "rollback_failed")),
-            "txn": summary(txn), "boot_id": boot, "relay_holds": state.data["relay_holds"], "sha256": me}
+        out["sha256"] = hashlib.sha256(f.read()).hexdigest()
+    return out
 
 
 def cmd_done(host: Host, state: State) -> dict:
     txn = state.txn
-    if not txn or txn["state"] not in ("applied", "rolled_back"):
+    if not txn or txn["state"] not in ("applied", "rolled_back") or txn.get("closed"):
         raise Fail("nothing_to_close", txn=summary(txn))
-    state.set_state("done")
+    if txn["state"] == "applied" and txn.get("outcome") != "ok":
+        raise Fail("apply_failed_open", detail="the apply did not go as planned: roll back first")
+    if reboot_needed(host, state):
+        raise Fail("reboot_pending", detail="the change needs a reboot before it is closed")
+    if txn["state"] == "applied":
+        state.set_state("done")
+    txn["closed"] = True
+    _close_record(state)
+    state.save()
     restart_timers(host, state)
     return {"ok": True, "txn": summary(txn)}
 
@@ -1050,17 +1391,34 @@ def restart_timers(host: Host, state: State) -> None:
 
 
 def prune(host: Host, state: State) -> None:
-    """Delete the directories of earlier (abandoned or replaced) transactions, and the current one's once it
-    has been closed for KEEP_DAYS."""
+    """Delete transaction directories: closed ones after KEEP_DAYS (their new packages go to the rpm cache,
+    the next rollback set), abandoned plans at once. Cached rpms are dropped after 30 days."""
     txn = state.txn or {}
+    closed = {c["id"]: c["at"] for c in state.data["closed"]}
+    cache = os.path.join(host.state_dir, "rpm-cache")
     for name in os.listdir(host.state_dir):
         if not name.startswith("txn-"):
             continue
-        p = os.path.join(host.state_dir, name)
-        if name[4:] != txn.get("id"):
-            shutil.rmtree(p, ignore_errors=True)
-        elif txn.get("state") in ("done", "rolled_back") and time.time() - txn.get("state_at", 0) > KEEP_DAYS * 86400:
-            shutil.rmtree(p, ignore_errors=True)
+        tid, p = name[4:], os.path.join(host.state_dir, name)
+        if tid == txn.get("id") and (not txn.get("closed") or time.time() - closed.get(tid, time.time()) < KEEP_DAYS * 86400):
+            continue
+        if tid in closed and time.time() - closed[tid] < KEEP_DAYS * 86400:
+            continue
+        pkgs = os.path.join(p, "new", "packages")
+        if tid in closed and os.path.isdir(pkgs):
+            os.makedirs(cache, 0o700, exist_ok=True)
+            for f in os.listdir(pkgs):
+                if f.endswith(".rpm") and not os.path.lexists(os.path.join(cache, f)):
+                    os.replace(os.path.join(pkgs, f), os.path.join(cache, f))
+        shutil.rmtree(p, ignore_errors=True)
+    state.data["closed"] = [c for c in state.data["closed"]
+                            if time.time() - c["at"] < KEEP_DAYS * 86400 or c["id"] == txn.get("id")]
+    state.save()
+    if os.path.isdir(cache):
+        for f in os.listdir(cache):
+            fp = os.path.join(cache, f)
+            if time.time() - os.lstat(fp).st_mtime > 30 * 86400:
+                os.unlink(fp)
 
 
 COMMANDS = {"list": cmd_list, "stage": cmd_stage, "apply": cmd_apply, "rollback": cmd_rollback,
@@ -1070,26 +1428,45 @@ LOCKED = ("list", "stage", "apply", "rollback", "reboot", "done")
 
 # ----------------------------------------------------------------------------------------------- start
 
+def _untrusted(st, p: str) -> bool:
+    if st.st_uid != 0:
+        return True
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return not (stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX and p in ("/tmp", "/var/tmp"))
+    return False
+
+
 def check_trust(paths) -> list:
-    """Every file and every directory above it must be root's and not writable by group or others: root
-    must never run or load code another user could change."""
+    """Root must never run or load code another user could change: every path and every directory above it,
+    as given and as resolved (a symlink is judged by the directory that holds it), and for a path that does
+    not exist its nearest existing directory, must be root's and not writable by group or others."""
     bad = []
-    for p in paths:
-        p = os.path.realpath(p)
-        while True:
-            try:
-                st = os.stat(p)
-            except OSError:
-                break
-            if st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not (
-                    stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX and p in ("/tmp", "/var/tmp")):
-                bad.append(p)
-                break
-            parent = os.path.dirname(p)
-            if parent == p:
-                break
-            p = parent
+    for start in paths:
+        for p in (os.path.abspath(start), os.path.realpath(start)):
+            q = p
+            while not os.path.lexists(q):  # a missing entry: whoever can write its parent could create it
+                q = os.path.dirname(q)
+            while True:
+                try:
+                    st = os.lstat(q)
+                    if not stat.S_ISLNK(st.st_mode) and _untrusted(st, q):
+                        bad.append(q)
+                except OSError:
+                    pass
+                parent = os.path.dirname(q)
+                if parent == q:
+                    break
+                q = parent
     return sorted(set(bad))
+
+
+def loaded_files() -> list:
+    """Every module file this interpreter has loaded, and the .pth files of its site directories."""
+    out = [getattr(m, "__file__", None) for m in list(sys.modules.values())]
+    for d in sys.path:
+        if d and os.path.isdir(d):
+            out += glob.glob(os.path.join(d, "*.pth"))
+    return sorted({f for f in out if f})
 
 
 def check_state_dir(path: str) -> None:
@@ -1102,11 +1479,32 @@ def check_state_dir(path: str) -> None:
         raise Fail("unsafe_state_dir", path=path)
 
 
+def reset_limits() -> None:
+    """sudo passes the caller's resource limits and priority: set root's own, so the caller cannot make a
+    package transaction fail at a point it picks."""
+    for name in ("RLIMIT_FSIZE", "RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_DATA", "RLIMIT_NPROC", "RLIMIT_STACK"):
+        lim = getattr(resource, name, None)
+        if lim is not None:
+            try:
+                resource.setrlimit(lim, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+            except (ValueError, OSError):
+                pass
+    for lim, val in ((resource.RLIMIT_NOFILE, 65536), (resource.RLIMIT_CORE, 0)):
+        try:
+            resource.setrlimit(lim, (val, val))
+        except (ValueError, OSError):
+            pass
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, 0)
+    except OSError:
+        pass
+
+
 def emit(obj: dict) -> None:
     try:
         sys.stdout.write(json.dumps(obj, sort_keys=True) + "\n")
         sys.stdout.flush()
-    except BrokenPipeError:  # the caller went away; the result is in the state and the log
+    except (BrokenPipeError, OSError):  # the caller went away; the result is in the state and the log
         pass
 
 
@@ -1124,7 +1522,8 @@ def main(argv) -> int:
             raise Fail("not_isolated", detail="run as #!/usr/bin/python3 -I")
         if os.geteuid() != 0:
             raise Fail("not_root")
-        bad = check_trust([sys.executable, os.path.realpath(argv[0])] + [p for p in sys.path if p and os.path.exists(p)])
+        reset_limits()
+        bad = check_trust([sys.executable, os.path.realpath(argv[0])] + [p for p in sys.path if p] + loaded_files())
         if bad:
             raise Fail("untrusted_path", paths=bad[:10])
         check_state_dir(STATE_DIR)
@@ -1135,13 +1534,15 @@ def main(argv) -> int:
 
 
 def run(host: Host, sub: str) -> int:
-    """Run one subcommand with the lock held (except status) and signals from the caller ignored, so a dying
+    """Run one subcommand with the lock held (except status) and the caller's signals ignored, so a dying
     SSH session or a driver timeout cannot stop it half way."""
     lock_fd = None
     try:
         if sub in LOCKED:
-            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGPIPE, signal.SIGQUIT):
-                signal.signal(s, signal.SIG_IGN)
+            for name in CALLER_SIGNALS:
+                sig = getattr(signal, name, None)
+                if sig is not None:
+                    signal.signal(sig, signal.SIG_IGN)
             lock_fd = os.open(os.path.join(host.state_dir, "lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1149,12 +1550,19 @@ def run(host: Host, sub: str) -> int:
                 raise Fail("busy", detail="another relay-priv call is running")
         state = State(host)
         txn = state.txn
-        if sub in LOCKED and txn and txn["state"] in ("applying", "rolling_back"):
-            # Found mid-change with nobody holding the lock: it was interrupted. Roll back is allowed from here.
-            host.log(f"transaction {txn['id']} found in state {txn['state']}: interrupted")
-            txn["interrupted"] = True
-            state.save()
-        host.log(f"subcommand {sub}")
+        if sub in LOCKED:
+            host.log(f"subcommand {sub}")
+            if txn and txn["state"] in ("applying", "rolling_back"):
+                # Found mid-change with nobody holding the lock: it was interrupted. Rollback is allowed from here.
+                host.log(f"transaction {txn['id']} found in state {txn['state']}: interrupted")
+                txn["interrupted"] = True
+                state.save()
+            if state.data["temp_holds"]:
+                # A temporary hold left by a call that died before lifting it.
+                if host.which("apt-mark"):
+                    host.run(["apt-mark", "unhold"] + sorted(state.data["temp_holds"]), 120)
+                state.data["temp_holds"] = []
+                state.save()
         out = COMMANDS[sub](host, state)
         if sub in LOCKED:
             prune(host, state)
