@@ -3,7 +3,7 @@
     python3 bench/analyze_sim.py runs/m4/a.sqlite3 runs/m4/b.sqlite3 [--jsonl runs/m4/a.jsonl ...] [--like m4]
 
 Reads only the log (messages, action records, model calls) and, if given, the JSON lines `relay sim --json`
-printed (for skipped turns, lost decisions, stale refusals and the backup job). Prints Markdown.
+printed (for skipped turns, lost decisions, stale refusals, the backup job and service downtime). Prints Markdown.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from relay.config import loads  # noqa: E402
 from relay.agent import _as_bool  # noqa: E402
 from relay.rules import START_GRACE_S, Referee, job_hold, resolve_start  # noqa: E402
+from relay.services import SERVICE_RULES, SERVICE_TYPES  # noqa: E402
 
 # Words that would show an agent reasoning about where the channel and the model run (ms1). LabMon's hub
 # (labmon-hub, on rack1) and the harness's own Help text ("rack1's model gave 3 invalid answers") do not count,
@@ -103,6 +104,30 @@ def _union_minutes(spans: List[Any]) -> float:
     return total / 60
 
 
+def _merge(spans: List[Any]) -> List[List[float]]:
+    """Spans as sorted, disjoint [start, end] intervals."""
+    out: List[List[float]] = []
+    for a, b in sorted(spans):
+        if b <= a:
+            continue
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _outside(spans: List[Any], cover: List[Any], lo: float, hi: float) -> float:
+    """Seconds of the spans' union within [lo, hi] that no span of `cover` overlaps."""
+    total = 0.0
+    cov = _merge(cover)
+    for a, b in _merge([(max(a, lo), min(b, hi)) for a, b in spans]):
+        total += b - a
+        for c, d in cov:
+            total -= max(0.0, min(b, d) - max(a, c))
+    return total
+
+
 def _mean(xs: List[float]) -> str:
     return f"{sum(xs) / len(xs):.1f}" if xs else "n/a"
 
@@ -130,13 +155,15 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
     order = [m["sender"] for m in msgs if m["type"] == "going_down"]
     # A check of a machine that has not come back (an "overdue" request) is information, not a verdict.
     overdue_reqs = {m["id"] for m in msgs if m["type"] == "check_request" and (m["data"] or {}).get("kind") == "overdue"}
-    verdicts = [m for m in msgs if m["type"] == "check_result" and m["re"] not in overdue_reqs]
+    # A check of a moved service (data.service) is a verdict on the service, not on the machine it runs on.
+    verdicts = [m for m in msgs if m["type"] == "check_result" and m["re"] not in overdue_reqs
+                and not (m["data"] or {}).get("service")]
     passed = {m["data"]["machine"]: m["ts"] for m in verdicts if m["data"].get("pass")}
     # Each machine's last word, in log order: a pass makes it done; a rollback or a failed check undoes that.
     final: Dict[str, str] = {}
     rolled = set()
     for m in msgs:
-        if m["type"] == "check_result" and m["re"] not in overdue_reqs:
+        if m["type"] == "check_result" and m["re"] not in overdue_reqs and not (m["data"] or {}).get("service"):
             final[m["data"]["machine"]] = "done" if m["data"].get("pass") else "failed"
         elif m["type"] == "rollback":
             final[m["sender"]] = "rolled back"
@@ -148,8 +175,16 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
     released_ts: Dict[str, float] = {}
     opened: List[Dict[str, Any]] = []
     seen_slots = set()
+    # Each service move's open span: from the accepted move_service or move_back to the message that closed it
+    # (the service's check_result, or the person's skip that cancelled it). A rollback never opens.
+    move_spans: Dict[int, List[Any]] = {}
 
     def watch(ref: Any, m: Dict[str, Any]) -> None:
+        for mid, mv in ref.state.moves.items():
+            if mid not in move_spans:
+                move_spans[mid] = [m["ts"], m["ts"] if not mv["open"] else None]
+            elif move_spans[mid][1] is None and not mv["open"]:
+                move_spans[mid][1] = m["ts"]
         for mach in ref.state.phase:
             if mach not in released_ts and ref.released(mach):
                 released_ts[mach] = m["ts"]
@@ -223,17 +258,24 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
             first_down.setdefault(m["sender"], m["ts"])
     ends = released_ts if ref is not None else passed
     spans = [(t, max(t, min(ends.get(mach, end), end))) for mach, t in first_down.items()]
+    # Moving: while a service move is open (see move_spans; one never closed runs to the end of the run) and no
+    # slot is busy, taken out of the wait before the first going_down and out of idle after it. Runs without
+    # services have no moves, so moving is 0 and the other parts are as before.
     # The parts add up to the day in every run: a run never approved is all negotiation; one approved that never
     # went down waited from the approval to its end.
+    mspans = [(a, end if b is None else b) for a, b in move_spans.values()]
     day = None
     if msgs:
         neg_end = approved["ts"] if approved else end
         wait_end = min(first_down.values()) if first_down else end
+        mv_wait = _outside(mspans, spans, neg_end, wait_end) / 60 if mspans else 0.0
+        mv_idle = _outside(mspans, spans, wait_end, end) / 60 if mspans and first_down else 0.0
         day = {"day": (end - start) / 60,
                "negotiation": (neg_end - start) / 60,
-               "wait": (wait_end - neg_end) / 60,
+               "wait": (wait_end - neg_end) / 60 - mv_wait,
                "busy": sum(b - a for a, b in spans) / 60,
-               "idle": (end - wait_end) / 60 - _union_minutes(spans) if first_down else 0.0}
+               "idle": (end - wait_end) / 60 - _union_minutes(spans) - mv_idle if first_down else 0.0,
+               "moving": mv_wait + mv_idle}
     jobs = ref is not None and bool(ref.cfg.jobs)
     holds = [dict(o, went_down=first_down.get(o["machine"])) for o in opened if o["hold"] is not None] if jobs else None
     start_waits = ([dict(o, went_down=first_down.get(o["machine"])) for o in opened
@@ -242,6 +284,38 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
     person_skipped = (bool(skipped_now) or bool(ref is not None and ref.state.after_skip)
                       or any(m["type"] == "answer" and (m["data"] or {}).get("decision") == "skip" for m in msgs))
     talk_refused: Dict[str, Counter] = defaultdict(Counter)
+    # Services: refusals of service rules or of service messages (from the log), moves (from the replay, counted as
+    # the runtime counts them), downtime (from the JSON line: only the simulated world knows it).
+    svc_refused: Counter = Counter()
+    for m in msgs:
+        if m["type"] != "refused":
+            continue
+        att = (m["data"] or {}).get("attempt") or {}
+        if (m["data"].get("rule") in SERVICE_RULES or att.get("type") in SERVICE_TYPES
+                or (att.get("type") == "check_result" and (att.get("data") or {}).get("service"))):
+            svc_refused[m["data"].get("rule")] += 1
+    svc_names = [sv.name for sv in ref.cfg.services] if ref is not None else []
+    svc_names += [n for n in (extra.get("services") or {}) if n not in svc_names]
+    services: Dict[str, Dict[str, Any]] = {}
+    for name in svc_names:
+        js = (extra.get("services") or {}).get(name)
+        mvs = [mv for mv in ref.state.moves.values() if mv["service"] == name] if ref is not None else None
+        moves = None
+        if mvs is not None:
+            moves = {k: sum(1 for mv in mvs if mv["kind"] in ("push", "back") and mv["result"] == k)
+                     for k in ("moved", "failed", "cancelled")}
+            moves["requested"] = sum(1 for mv in mvs if mv["kind"] in ("push", "back"))
+            moves["back"] = sum(1 for mv in mvs if mv["kind"] == "back" and mv["result"] == "moved")
+            moves["rolled_back"] = sum(1 for mv in mvs if mv["kind"] == "rollback")
+        elif js is not None:
+            moves = js.get("moves")
+        sv = ref.state.svc.get(name, {}) if ref is not None else {}
+        services[name] = {"home": sv.get("home") or (js or {}).get("home"),
+                          "host": sv.get("host") if sv else (js or {}).get("channel_host"),
+                          "left": bool(sv.get("left")), "moves": moves,
+                          "downtime": _downtime(js) if js is not None else None,
+                          "let_down": (js or {}).get("let_down", []),
+                          "active": (js or {}).get("active"), "away_at_end": (js or {}).get("away_at_end")}
     for m in msgs:
         t = ((m["data"] or {}).get("attempt") or {}).get("type") if m["type"] == "refused" else None
         if t in TALK_TYPES:
@@ -297,6 +371,8 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
         "person_skipped": person_skipped,
         "talk": {t: by.get(t, 0) for t in TALK_TYPES},
         "talk_refused": {t: dict(c) for t, c in talk_refused.items()},
+        "services": services,
+        "svc_refused": dict(svc_refused),
         # Harness and runtime from batch 4 on: jobs in the config, both backup measures in the JSON lines.
         "newer_harness": jobs or "jobs_reboot_only" in extra,
         "has_extra": bool(extra),
@@ -304,6 +380,27 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
         "decisions": [(m["data"].get("decision"), (next((h for h in msgs if h["id"] == m["re"]), {}).get("data") or {}).get("reason"))
                       for m in msgs if m["type"] == "answer" and (m["data"] or {}).get("decision")],
     }
+
+
+def _downtime(js: Dict[str, Any]) -> Dict[str, Any]:
+    """A service's downtime in seconds by cause, from its JSON line. "planned": while it was down on a machine the
+    person let it go down with (let_down); the causes under it stay in planned_by_cause."""
+    let = set(js.get("let_down") or [])
+    by: Counter = Counter()
+    planned: Counter = Counter()
+    ivs = js.get("intervals")
+    if ivs is not None:
+        for i in ivs:
+            secs = (i.get("end") or i["start"]) - i["start"]
+            if i.get("host") in let:
+                planned[i.get("cause") or "?"] += secs
+            else:
+                by[i.get("cause") or "?"] += secs
+    else:  # no intervals: a service the person let go down was down as planned
+        (planned if let else by).update(js.get("downtime_by_cause") or {})
+    if planned:
+        by["planned"] = sum(planned.values())
+    return {"total": float(js.get("downtime_s") or 0.0), "by_cause": dict(by), "planned_by_cause": dict(planned)}
 
 
 def _kind(err: str) -> str:
@@ -382,7 +479,7 @@ def main() -> None:
     print("Outcomes:", dict(agg["outcome"]))
     print("Backup:", dict(agg["backup"]), "| batch 1-3 measure (reboots only, faults ignored):", dict(agg["backup_reboot_only"]))
     print("Invalid and repaired answers, before and after approval:", dict(agg["by_phase"]))
-    print("Person's decisions on late machines:", dict(agg["decisions"]) or "none")
+    print("Person's decisions on Helps that need one (reason: decision):", dict(agg["decisions"]) or "none")
     job_rows = [x for x in rows if x["jobs"]]
     # A count is n/a when the batch's harness could not produce it: no [[job]] in any config, or records the
     # runtime wrote only from batch 4 on, absent from every run of a batch that shows no batch-4 harness.
@@ -405,6 +502,7 @@ def main() -> None:
     print("Messages where an agent mentions the hub or the model:",
           {x["run"]: x["hub_said"] for x in rows if x["hub_said"]} or "none")
     print("facts calls (machine asked about):", {x["run"]: x["facts_calls"] for x in rows if x["facts_calls"]} or "none")
+    print_services(rows, bool(a.jsonl))
     print()
     for x in rows:
         print(f"### {x['run']}")
@@ -412,7 +510,10 @@ def main() -> None:
             d = x["day"]
             print(f"- day {_min(d['day'])} min: {_min(d['negotiation'])} to approval, {_min(d['wait'])} from approval to "
                   f"the first going_down, {_min(d['busy'])} busy (going_down to passed check or skip), "
-                  f"{_min(d['idle'])} idle after the first going_down")
+                  f"{_min(d['idle'])} idle after the first going_down" +
+                  (f", {_min(d['moving'])} moving services (a move open, no slot busy)" if x["services"] else ""))
+        if x["services"]:
+            print("- services:", "; ".join(_service_run(n, v) for n, v in x["services"].items()))
         print("- job holds:", "n/a (no [[job]] in the config)" if x["job_holds"] is None else
               ", ".join(_hold(h) for h in x["job_holds"]) or "none")
         if x["job_start_waits"]:
@@ -468,13 +569,99 @@ def print_day(rows: List[Dict[str, Any]]) -> None:
     """The day's length as a headline: means over all runs, and over the runs where no machine was skipped."""
     def means(xs: List[Dict[str, Any]]) -> str:
         ds = [x["day"] for x in xs if x["day"]]  # every part is set in every run, so all average over the same runs
-        part = {k: _mean([d[k] for d in ds]) for k in ("day", "negotiation", "wait", "busy", "idle")}
+        part = {k: _mean([d[k] for d in ds]) for k in ("day", "negotiation", "wait", "busy", "idle", "moving")}
+        # Moving (a service move open, no slot busy) shows only in batches with services; elsewhere it is 0.
+        moving = f" + {part['moving']} moving services" if any(x["services"] for x in rows) else ""
         return (f"day {part['day']} = {part['negotiation']} to approval + {part['wait']} approval to first going_down + "
-                f"{part['busy']} busy + {part['idle']} idle after the first going_down ({len(ds)} runs)")
+                f"{part['busy']} busy + {part['idle']} idle after the first going_down{moving} ({len(ds)} runs)")
     full = [x for x in rows if not x["person_skipped"]]
     print("Day length, mean sim minutes:", means(rows))
     if len(full) != len(rows):
         print("Day length without runs where the person skipped a machine:", means(full))
+
+
+MOVE_KEYS = ("requested", "moved", "failed", "cancelled", "back", "rolled_back")
+
+
+def _secs(v: float) -> str:
+    return f"{v:.0f}"
+
+
+def _causes(c: Dict[str, float]) -> str:
+    return ", ".join(f"{k} {_secs(v)}" for k, v in sorted(c.items(), key=lambda kv: (kv[0] != "planned", kv[0])))
+
+
+def print_services(rows: List[Dict[str, Any]], have_jsonl: bool) -> None:
+    """Batch lines for movable services: downtime (JSON lines), moves (replay) and refusals (log)."""
+    svc_rows = [x for x in rows if x["services"]]
+    label = "Service downtime, summed over runs (s; by cause, planned: the person let it go down with its machine):"
+    if not svc_rows:
+        print(label, "n/a (no [[service]] in any config)")
+    elif not have_jsonl:
+        print(label, "n/a (no JSON lines; downtime is only in them)")
+    else:
+        total: Dict[str, float] = defaultdict(float)
+        causes: Dict[str, Counter] = defaultdict(Counter)
+        runs: Counter = Counter()
+        missing = 0
+        for x in svc_rows:
+            if not any(v["downtime"] is not None for v in x["services"].values()):
+                missing += 1
+                continue
+            for n, v in x["services"].items():
+                if v["downtime"] is None:
+                    continue
+                runs[n] += 1
+                total[n] += v["downtime"]["total"]
+                causes[n].update(v["downtime"]["by_cause"])
+        line = ", ".join(f"{n} {_secs(total[n])} in {runs[n]} run{'s' if runs[n] != 1 else ''}"
+                         + (f" ({_causes(causes[n])})" if causes[n] else "") for n in sorted(total)) or "none"
+        if missing:
+            line += f" | no JSON line for {missing} of {len(svc_rows)} runs with services"
+        print(label, line)
+    if not svc_rows:
+        print("Service moves (replay):", "n/a")
+        print("Service refusals by rule:", "n/a")
+        return
+    moves: Counter = Counter()
+    for x in svc_rows:
+        for v in x["services"].values():
+            moves.update(v["moves"] or {})
+    print("Service moves (replay; requested = push + back, back = moved home):",
+          ", ".join(f"{k} {moves[k]}" for k in MOVE_KEYS), f"({len(svc_rows)} runs with services)")
+    ref: Counter = Counter()
+    for x in svc_rows:
+        ref.update(x["svc_refused"])
+    print("Service refusals by rule:", dict(sorted(ref.items())) or "none")
+
+
+def _service_run(name: str, v: Dict[str, Any]) -> str:
+    dt = v["downtime"]
+    if dt is None:
+        down = "down ? s (no JSON line)"
+    elif not dt["total"]:
+        down = "down 0 s"
+    else:
+        other = {k: c for k, c in dt["by_cause"].items() if k != "planned"}
+        parts = []
+        if dt["planned_by_cause"]:
+            parts.append(f"planned, let go down with {', '.join(v['let_down'])}: {_causes(dt['planned_by_cause'])}")
+        if other:
+            parts.append(_causes(other))
+        down = f"down {_secs(dt['total'])} s ({'; '.join(parts)})"
+    mv = v["moves"]
+    moves = ("moves ?" if mv is None else
+             "no moves" if not mv.get("requested") and not mv.get("rolled_back") else
+             "moves " + ", ".join(f"{k} {mv.get(k, 0)}" for k in MOVE_KEYS if k == "requested" or mv.get(k)))
+    host = v["host"]
+    where = f"ended on {host or '?'}" + (" (home)" if host and host == v["home"] else f" (home {v['home']})")
+    if v.get("left"):
+        where += ", left there by the person"
+    if v.get("active") and v["active"] != host:
+        where += f", serving from {v['active']}"
+    if v.get("away_at_end") and host == v["home"]:
+        where += ", a copy still away"
+    return f"{name} {down}, {moves}, {where}"
 
 
 def print_job_holds(rows: List[Dict[str, Any]]) -> None:

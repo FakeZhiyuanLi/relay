@@ -45,15 +45,18 @@ message that breaks a rule is answered by a `refused` message in the log.
 | `evidence` | agent | `rule` or `evidence`, as `object` | Needs `re`, `machine` or `version`, as `object` |
 | `note` | agent | free; optional `minutes` | Changes no schedule. After approval, the owner's `minutes` is its new estimate: the projection uses it, and the job rule uses it only when it is longer |
 | `going_down`, `back`, `rollback` | agent | optional `machine` (must be the sender) | |
+| `move_service` | agent | `service`, `to`, optional `from` | Asks `to` to take a movable service from the sender's machine (runs with services only; see Services) |
+| `move_back` | agent | `service` | The home takes its service back, or the host rolls back a copy that failed its check |
+| `service_moved` | agent | `service`, optional `on` | The move's target says its copy runs; the channel asks a third machine to check it |
 | `check_result` | agent | `machine`, `pass` (bool), `evidence` (non-empty object), `reported` | Answers an open `check_request` (its `re`, or the newest one to the sender); the agent runtime fills `pass` and `evidence` from its check |
 | `help` | agent | free | To the person, when the agent is stuck (one open at a time) |
-| `check_request` | channel | `machine`, `attempt`, `kind` (`back`, `overdue`, `recheck`), `substitute_for` | Sent to the checker after `back`, or to a substitute (below) |
+| `check_request` | channel | `machine`, `attempt`, `kind` (`back`, `overdue`, `recheck`, `service`), `substitute_for`, `service`, `move` | Sent to the checker after `back`, or to a substitute (below); `kind: service` asks for a check of a moved service |
 | `refused` | channel | `rule`, `reason`, `attempt` (`job_window` adds `job`, `until`) | Sent to the sender |
 | `timeout` | channel | `for`, `kind`, `missing`, `types`, `machine` | Sent to all |
 | `approve_request` | channel | `version`, `schedule` (with projected times), `warnings` | Sent to the person |
-| `help` | channel | `reason` (`rounds`, `budget`, `failed_checks`, `overdue`, `timeout`, `job_missed`, `no_checker`) and its subject | Sent to the person and the agents concerned |
+| `help` | channel | `reason` (`rounds`, `budget`, `failed_checks`, `overdue`, `timeout`, `job_missed`, `no_checker`, `services_held`, `move`, `services_away`) and its subject | Sent to the person and the agents concerned |
 | `approved` | person | `version` | |
-| `answer` | person | free; `decision` (`wait`, `skip`) | Needs `re` to an open `help` message; an `overdue` or `timeout` help needs a `decision` |
+| `answer` | person | free; `decision` (`wait`, `skip`, `down`) | Needs `re` to an open `help` message; a decision help needs a `decision` (`down` only for `services_held`) |
 | `stop` | person | free | Halts the run |
 
 ## Schedule
@@ -183,6 +186,51 @@ and `starts_at` (each agreed start as a time) so agents know when their slot ope
 approved slot, and `rollback` only after posting `rollback`. `relay.rules.may_act` is the check; agents
 call it before acting.
 
+## Services
+
+In runs whose config has `[[service]]` entries (simulation only, for now), some machines run movable services,
+such as Incus or Podman environments, and have a `capacity` (environments they can run at once). The goal is
+rolling updates with no downtime: before a machine goes down for its slot, its services move to a machine with
+room, stay up there, and move back after its check passes.
+
+A move: the owner of the service's host posts `move_service` (`data.service`, `data.to`); the target's agent
+runs `start_service`, which copies the service's data while the old copy keeps serving, then posts
+`service_moved`; the channel asks a third machine (neither the one the service left nor the one that took it)
+to check the service there (`check_request` with `kind: service`); a passing `check_result` with
+`data.service` moves the service's host, and only then does its traffic switch. Service checks are separate
+from machine checks: they never change a machine's phase. After its own check passes, the home takes its
+services back with `move_back`, the same steps in the other direction; the channel expects that within
+`check_within_s`.
+
+A copy that fails its check leaves the service where it was: it never stopped serving. The host's owner
+posts `move_back` to roll the copy back before anything is patched, and the service may not move to that
+machine again that day.
+
+| Rule | Refuses |
+| --- | --- |
+| `services_held` | `going_down` while the machine hosts a movable service, a move to or from it is open, or a failed copy sits on it, except services the person let go down with it (`down`). Not a round |
+| `moves_open` | `going_down` while any move is open, a failed copy is not rolled back, or a done home's service waits to go home; a move while any machine is down. Services move between slots. Not a round |
+| `capacity` | A move whose target has no room: hosted services, open moves to it and failed copies on it count, and a home keeps room for its own services coming back. Not a round |
+| `not_host` | `move_service` by an agent whose machine does not host the service; `move_back` by an agent that is not the service's home (or, for a failed copy, its host); `service_moved` by a machine no move goes to. Not a round |
+| `move_target` | A move to a machine that is not pending or done, is the open slot's holder, has capacity 0 or already hosts it; a service that is not movable; `move_back` before the home's own check passes. Not a round |
+| `move_open` | A second move of a service with one open, or of one with a failed copy not rolled back. Not a round |
+| `move_failed` | A move to a machine where the service failed its check today. Not a round |
+| `guests_first` | `move_service` from a machine that still holds a service whose home is done. Not a round |
+| `no_move_pending` | `service_moved`, or a service check result, with no matching open move or request. Not a round |
+
+`move_back` and `service_moved` are lifecycle messages: never refused for the budget or the round limit.
+When the open slot's machine is held and no machine has room for one of its services (and nothing is moving),
+the channel asks the person (`services_held`): `down` lets those services go down with the machine for its
+slot, `wait` asks again later, `skip` skips the slot. A move whose target does not report in time, or whose
+check nobody posts (after re-asking other checkers), asks the person (`move`: `wait` or `skip`, which drops
+the move); a home that does not take its services back asks too (`services_away`: `wait`, or `skip` to leave
+them where they are). A rollback of a machine is never held: a broken machine is fixed first, and its
+services' downtime is measured as such.
+
+The agent's view shows `services` (home, host, open move, failed copy), `room` (environments a push may use per
+machine), `your_slot_waits_for_services` and `service_todo`, a few concrete next steps. `check` takes an
+optional `service`, and a check result for a service is filled from a check of that service on that host.
+
 ## Agent turns
 
 Each turn the agent reads new messages and the state, builds its prompt and asks the model for one
@@ -255,6 +303,16 @@ Faults: `rsync-break` fails vps1's outside check (backup pull, `rsync exit 23`) 
 rack-laptop's boot for 30 extra minutes (past the `back` deadline) and restarts its agent, which rebuilds
 what it knows from the hub's log; `lost-machine` hangs it for good. A run ends when every machine is done or
 skipped; with a skipped machine its outcome is `partial`.
+
+Service scenarios (`service-migration`, `migration-capacity`, `migration-fails`) give rack2 and rack-laptop a
+capacity of 2 environments and fix the order (rack2, rack-laptop, then ms1 last). A service runs as instances:
+the copy that serves traffic and, during a move, a warm standby; traffic follows the channel (a confirmed host
+serves; copies the channel no longer allows stop), and a host that installs or reboots fails over to a ready
+standby. A copy of local data takes `copy_minutes`, blocks the copying agent but not its machine. Downtime is
+logged per service at its exact boundaries with a cause (host installing, rebooting, down, broken). In
+`migration-capacity`, vps1 has room for one environment as a spare; in `migration-fails`, env-faas does not
+run on rack-laptop. A run with services ends only when every service is settled at home (or left by the
+person); the result gives, per service, downtime by cause, moves and where it ended.
 
 ## Replay
 
