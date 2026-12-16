@@ -141,7 +141,8 @@ class RealDriver:
         if p.returncode != 0 and "error" not in out:
             if p.returncode == 124:
                 out["error"] = "timeout"
-            elif "password is required" in (p.stderr or ""):
+            elif any(t in (p.stderr or "") for t in ("password is required", "interactive authentication is required")):
+                # sudo, and sudo-rs (Ubuntu 25.10 and later)
                 out["error"] = "relay-priv is not allowed through sudo here (not installed, or no sudoers rule)"
             else:
                 out["error"] = f"relay-priv {sub} exited {p.returncode}"

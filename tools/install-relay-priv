@@ -37,13 +37,52 @@ root_only() {  # root_only DIR: DIR is root's and only root can write it
 
 if [ "${1:-}" = "--remove" ]; then
   [ $# = 1 ] || die "usage: sudo sh $0 USER | --remove"
-  holds=""
-  if [ -f "$STATE" ] && [ -x /usr/bin/python3 ]; then
-    holds=$(/usr/bin/python3 -I -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1])).get("relay_holds", [])))' "$STATE" 2>/dev/null || true)
+  holds="" open="" timers="" temp=""
+  if [ -d /var/lib/relay-priv ]; then
+    # relay-priv's own lock, held until this script ends: no relay-priv call can start or write meanwhile
+    exec 9>>/var/lib/relay-priv/lock
+    flock -n 9 || die "a relay-priv call is running here; try again when it has finished"
+  fi
+  if [ -f "$STATE" ]; then
+    # one line each: the open change's state (if any), stopped timers, temporary holds, rollback holds
+    info=$(/usr/bin/python3 -I -c '
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+t = d.get("txn") or {}
+ok = lambda xs: " ".join(x for x in xs if re.fullmatch(r"[A-Za-z0-9@._+:-]+", x))
+print(t.get("state", "") if t.get("state") in ("applying", "applied", "rolling_back", "rollback_failed") else "")
+print(ok(d.get("stopped_timers", [])))
+print(ok(d.get("temp_holds", [])))
+print(ok(d.get("relay_holds", [])))' "$STATE") || die "cannot read $STATE, so it is unknown whether a change is open; nothing removed"
+    open=$(printf '%s\n' "$info" | sed -n 1p)
+    timers=$(printf '%s\n' "$info" | sed -n 2p)
+    temp=$(printf '%s\n' "$info" | sed -n 3p)
+    holds=$(printf '%s\n' "$info" | sed -n 4p)
+  fi
+  if [ -n "$open" ]; then
+    die "a relay-priv change is open here (state $open): only relay-priv can roll it back. Finish it first (sudo $TARGET rollback, or done once checked), then remove"
   fi
   ask "Remove $SUDOERS and $TARGET?" || die "nothing changed"
-  rm -f "$SUDOERS" "$TARGET"
+  rm -f "$SUDOERS" "$TARGET" "$TARGET.new"
   echo "removed $SUDOERS and $TARGET"
+  # What relay-priv left in the middle of its work: lift it, and keep a record only of what could not be.
+  temp_left="" timers_left=""
+  for h in $temp; do  # holds first: a restarted apt timer may take the dpkg lock
+    if apt-mark unhold "$h" >/dev/null 2>&1; then echo "lifted relay-priv's temporary hold on $h"
+    else temp_left="$temp_left $h"; echo "could not lift the hold on $h: sudo apt-mark unhold $h" >&2; fi
+  done
+  for timer in $timers; do  # stopped by relay-priv during a change; only its done would start them again
+    if systemctl start "$timer"; then echo "started $timer again (relay-priv had stopped it)"
+    else timers_left="$timers_left $timer"; echo "could not start $timer: sudo systemctl start $timer" >&2; fi
+  done
+  if [ -n "$timers$temp" ]; then
+    /usr/bin/python3 -I -c '
+import json, os, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["stopped_timers"] = sys.argv[2].split(); d["temp_holds"] = sys.argv[3].split()
+with open(p + ".tmp", "w") as f: json.dump(d, f)
+os.replace(p + ".tmp", p)' "$STATE" "$timers_left" "$temp_left" || echo "note: could not update $STATE" >&2
+  fi
   if [ -n "$holds" ]; then
     echo "relay-priv held these packages after its last rollback: $holds"
     if command -v apt-mark >/dev/null && ask "Lift these holds now (apt-mark unhold)?"; then
@@ -73,16 +112,21 @@ done
 
 WORK=$(mktemp -d)  # root's, mode 0700: nobody else can change what is shown and installed
 trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT TERM HUP  # so the cleanup above runs in every sh (dash skips EXIT on a signal)
 cp "$SRC" "$WORK/relay-priv"
 COPY=$WORK/relay-priv
 head -1 "$COPY" | grep -qx '#!/usr/bin/python3 -I' || die "unexpected first line in $SRC"
 SHA=$(sha256sum "$COPY" | cut -d' ' -f1)
 
 echo "== relay-priv to install"
-if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v git >/dev/null && command -v runuser >/dev/null; then
+if [ -n "${RELAY_COMMIT:-}" ]; then
+  # set by a wrapper that copied the files here; compare the sha256 below with the one it showed
+  case "$RELAY_COMMIT" in *[!0-9a-f]*) die "unexpected RELAY_COMMIT" ;; esac
+  echo "commit $RELAY_COMMIT (as the sender states)"
+elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v git >/dev/null && command -v runuser >/dev/null; then
   # git runs as the person, not as root: their checkout's configuration is theirs to trust
   runuser -u "$SUDO_USER" -- git -C "$SRC_DIR" --no-pager log -1 --no-show-signature --format='commit %H %s' 2>/dev/null \
-    || echo "commit: (not shown)"
+    || echo "commit: (not a git checkout)"
 fi
 echo "sha256 $SHA"
 if [ -f "$TARGET" ]; then
@@ -103,16 +147,28 @@ visudo -cf "$WORK/sudoers" >/dev/null || die "the sudoers rule does not validate
 ask "Install these?" || die "nothing changed"
 
 install -d -o root -g root -m 0755 /usr/local/sbin
-install -o root -g root -m 0755 "$COPY" "$TARGET"
-if ! out=$("$TARGET" status); then
-  rm -f "$TARGET"
-  die "relay-priv refused to run, so it was removed again: $out"
+# Beside the target first, checked, then moved over it: a copy that fails its check leaves an installed
+# relay-priv as it was.
+install -o root -g root -m 0755 "$COPY" "$TARGET.new"
+if ! out=$("$TARGET.new" status); then
+  rm -f "$TARGET.new"
+  die "relay-priv refused to run, so nothing was changed: $out"
 fi
 case "$out" in
   *"\"sha256\": \"$SHA\""*) ;;
-  *) rm -f "$TARGET"; die "the installed relay-priv reports another sha256 than the one shown; removed again" ;;
+  *) rm -f "$TARGET.new"; die "the new relay-priv reports another sha256 than the one shown; nothing was changed" ;;
 esac
+mv -f "$TARGET.new" "$TARGET"
 install -o root -g root -m 0440 "$WORK/sudoers" "$SUDOERS"
 visudo -c >/dev/null || { rm -f "$SUDOERS"; die "sudoers no longer validates; the rule was removed"; }
+# The rule works for the agent's account, without a password:
+if command -v runuser >/dev/null; then
+  check=$(runuser -u "$USER_NAME" -- sudo -n "$TARGET" status 2>&1 || true)
+else
+  check=$(su -s /bin/sh "$USER_NAME" -c "sudo -n $TARGET status" 2>&1 || true)
+fi
+case "$check" in
+  *"\"sha256\": \"$SHA\""*) echo "checked: $USER_NAME runs sudo -n $TARGET status without a password" ;;
+  *) echo "install-relay-priv: installed, but $USER_NAME cannot run it through sudo yet: $check" >&2; exit 3 ;;
+esac
 echo "installed $TARGET (sha256 $SHA) and $SUDOERS."
-echo "Check as $USER_NAME: sudo -n $TARGET status"
