@@ -834,6 +834,14 @@ class Referee:
                     s.timeouts[mid]["held"] = True
                     self._expect(msg, "slot", {m}, ("going_down",), int(hold[2] - msg["ts"] + self.cfg.rules.slot_within_s), m)
         elif mtype == "refused":
+            attempt = data.get("attempt") or {}
+            info = s.helps.get(attempt.get("re")) if attempt.get("type") == "answer" else None
+            if (info and info.get("reason") in DECISION_HELPS and PERSON in msg["to"]
+                    and s.open_helps.get((info["reason"], info["subject"])) == attempt.get("re")
+                    and not self._help_current(info)):
+                # The person answered a help whose machine has moved on: the help is closed as moot.
+                del s.open_helps[(info["reason"], info["subject"])]
+                s.moot_helps[attempt["re"]] = f"{info.get('machine')} is {s.phase.get(info.get('machine'))} now"
             if data.get("rule") == "job_window" and data.get("until") and msg["to"]:
                 # The holder may not start before the job's window ends: its slot deadline starts from there.
                 holder = msg["to"][0]

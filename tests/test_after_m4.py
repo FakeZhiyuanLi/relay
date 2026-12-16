@@ -692,6 +692,7 @@ class FuzzFindings(unittest.TestCase):
         out = s.refused("person", "answer", "cite", re=h["id"], body="skip", data={"decision": "skip"})
         self.assertIn("no longer applies", out["message"]["body"])
         self.assertEqual(ch.state()["phases"]["rack2"], "down")
+        self.assertNotIn(h["id"], ch.state()["help_open"])  # closed as moot, so nobody is asked again
 
     def test_a_second_rollback_keeps_one_deadline(self):
         clock = Clock()
