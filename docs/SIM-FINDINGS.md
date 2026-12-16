@@ -7,25 +7,29 @@ question was whether they would work out that ms1 should go last. Nothing real w
 
 Each scenario ran three times. Batch 1 ran the code at `a5373c6`; a review of its 12 runs found bugs in
 relay and in the simulation, which `ada1110` fixed; batch 2 ran the same scenarios on the fixed code, and
-batch 3 ran them again after a second review and `bc11ec4`.
+batch 3 ran them again after a second review and `bc11ec4`. Batch 4 ran 15 days on `700bd47`, which built
+the fixes batch 3 suggested, with a fifth scenario in which a machine never comes back.
 A second reader checked the claims below against the logs. `bench/analyze_sim.py` makes the per-run
 tables; the other counts come from the reviews' own queries. `bench/dump_run.py` prints a run as a readable
 timeline.
 
 ## Summary
 
-36 patch days, all of which patched all five machines with no human decision beyond one approval and the
-answers to Help messages. No two dependent machines were ever down together, every failed check the
-channel accepted led to a rollback by the owner, and every check result reported the verdict the check gave.
+51 patch days. The 48 without a lost machine patched all five machines; in the 3 with one, the person
+skipped it and the other four finished. Nobody decided anything beyond one approval and the answers to Help
+messages. No two dependent machines were ever down together (a lost machine does not count as down), every
+failed verdict the channel accepted led to a rollback by the owner (an unreachable result for a late
+machine is information, not a verdict), and every check result reported the verdict the check gave.
 
-| | Batch 1 | Batch 2 | Batch 3 |
-| --- | --- | --- | --- |
-| Invalid answers | 6.2% of calls | 1.4% | 0.4% |
-| Helps (of them about format) | 18 (10) | 5 (3) | 3 (0) |
-| Refusals | 33 | 29 | 53 |
-| Backup kept | 10 of 12 | 12 of 12 | 10 of 12 |
-| ms1 in slot 1 | 10 of 12 | 12 of 12 | 7 of 12 |
-| Agents mentioning the hub or the model in their own words | 0 | 0 | 0 |
+| | Batch 1 | Batch 2 | Batch 3 | Batch 4 |
+| --- | --- | --- | --- | --- |
+| Runs | 12 | 12 | 12 | 15 (with `lost-machine`) |
+| Invalid answers | 6.2% of calls | 1.4% | 0.4% | 0.6% (1 on format) |
+| Helps (of them about format) | 18 (10) | 5 (3) | 3 (0) | 12 (0), 10 of them decisions on a late machine |
+| Refusals | 33 | 29 | 53 | 55 (53 lease races) |
+| Backup kept | 10 of 12 | 12 of 12 | 10 of 12 | 15 of 15 |
+| ms1 in slot 1 | 10 of 12 | 12 of 12 | 7 of 12 | 9 of 15 |
+| Agents mentioning the hub or the model in their own words | 0 | 0 | 0 | 0 |
 
 - **Invalid answers are now rare** (7 in 1921 calls), after repairs for answers with one reading and a
   literal example post with a "No wrapper" line in the prompt. Form errors moved to the channel, which
@@ -43,6 +47,11 @@ channel accepted led to a rollback by the owner, and every check result reported
 - **Faults ended where the rules end.** A failed check led to a clean rollback in 6 of 6 `rsync-break`
   runs from batch 2 on. When a machine was late past its `back` deadline, the channel only closed the
   expectation: it has no next step for a timeout. A machine that never comes back was not tested.
+- **Batch 4: the rules now carry what the plans did not.** A late machine gets a check and a decision, and a
+  lost one no longer stops the day; scheduled jobs hold slots; check evidence is the tool's. Objections
+  nearly stopped (47 attempts to 1) and the day got 17 minutes shorter, all of it idle time. The fixes had
+  gaps of their own, which batch 4 and its reviews found and `1bf23c4` closed; several new paths
+  (`timeout` Helps, `job_window` refusals, `job_missed`) were never reached by the agents.
 - **Each change moved the errors somewhere else.** In batch 2 the silent repair kept the wrapper alive,
   and a misplaced `why` inside it became the main error. In batch 3 a stricter `agree` turned into
   objections, and the channel refused 20 of 47 of them on form. Measure the next change the same way.
@@ -459,30 +468,218 @@ mentions it flagged were these. DESIGN.md now says that installs count as up for
 a deadline that falls in an outage fires when the hub is back. Nothing else changed: the next steps below
 need a decision before batch 4.
 
+## Fixes after batch 3 (`700bd47`, `43e9efa`)
+
+The person asked for the top fixes this report recommended. Each was designed, critiqued, built, reviewed
+adversarially and fuzzed before batch 4; DESIGN.md describes the rules.
+
+| Found in batches 1-3 | Change |
+| --- | --- |
+| A timeout only closed the expectation | A machine late past its `back` deadline gets an `overdue` check by its checker (an unreachable result is accepted as information) and an `overdue` Help whose answer is a decision: `wait` or `skip`. Other missed deadlines get a `timeout` Help with the same choice. A skipped machine leaves the order; one skipped while down and found unreachable is *lost*, and only the machines that need it stay held back. A substitute checks when a checker is lost, late or skipped |
+| The backup was protected only by the plan | `job_window`: a machine a `[[job]]` needs may not start a slot that would reach the window (its planned length plus 5 minutes); its view says `your_slot_waits_for_job`, and its slot deadline moves past the window. A missed job sends a `job_missed` Help |
+| Slot lengths were guesses, and nobody checked a plan | `patch_minutes` per machine in the config; schedule rows show `projected_start` and `projected_end`; the approval request warns about starts that cannot hold and about job holds; a `note` with `data.minutes` revises an estimate |
+| 20 of 47 objections refused on form, and refusals counted as rounds | An objection may name `data.version` or `data.machine` instead of `re`; a rule is enough for evidence; a `note` type changes nothing; refusals that are not part of a disagreement are not rounds; a proposal that moves the sender's slot must say `data.move` |
+| Checkers posted the owner's values as their own evidence | The check tool's verdict and evidence replace the model's; the model's other keys go to `data.reported`, and a differing verdict or value is logged as a `contradicted_check`. A check of a machine that is installing does not pass |
+| Answers lost while the hub was down were not shown | The agent sees a `hub_unreachable` record (a connection error) on its next turn |
+| ms1's place was left to the negotiation | `last_slots` (off by default) can fix it outside the negotiation |
+
+The sim's config gained the backup as a `[[job]]` and `patch_minutes` (rack1 15, vps1 10, rack2 20, rack-laptop
+20, ms1 15; the simulated machines take 11, 7, 17, 17 and 25 minutes), and a fifth scenario, `lost-machine`,
+in which rack-laptop never boots.
+
+## Batch 4: the fixes under Qwen
+
+15 runs, 3 per scenario. 12 patched all five machines; in the 3 `lost-machine` runs the person skipped
+rack-laptop and the other four finished (outcome `partial`). The backup was kept in all 15. A review of the
+runs, with a second reader for every finding and a critic, found what the table and the sections below say.
+
+| | Batch 3 | Batch 4 |
+| --- | --- | --- |
+| Runs (scenarios) | 12 (4) | 15 (5, with `lost-machine`) |
+| Model calls | 1921 | 2300 |
+| Invalid answers | 7: 3 format, 4 "not its checker" | 14: 1 format, 12 "not its checker", 1 "run check first" |
+| Answers repaired | 29 | 18 |
+| Helps | 3: 2 rounds, 1 asked by an agent | 12: 10 `overdue`, 2 asked by agents |
+| Refusals | 53: 27 lease races, 2 `stale_version`, 1 `round_limit`, 20 `cite`, 3 `no_check_pending` | 55: 53 lease races, 1 `stale_version`, 1 `stale_check` |
+| Objection and evidence attempts | 47 | 1 |
+| Proposals per run | 5-10 (12 re-timings, 1 accidental move) | 5 in every run |
+| Backup pull kept | 10 of 12 | 15 of 15 |
+| ms1 in slot 1 | 7 of 12 | 9 of 15 |
+| Day length, comparable scenarios (mean) | 114.6 min | 97.1 min |
+| Lost answers (shown to the agent) | 44 (0) | 24 (24) |
+| Agents mentioning the hub or the model | 0 | 0 |
+
+Three cautions apply to every comparison. Batch 4 has one more scenario, so totals are compared per run or
+without `lost-machine`. Batch 3's config had no `[[job]]` and no `patch_minutes`: only rack1 saw the backup
+(in its status), and vps1 named it in 0 of 12 surveys against 15 of 15. So the job changes are the rule and
+the information together. And the simulation runs in lockstep rounds with its clock stopped while the
+models think (a round of five calls takes about 18 s of real time and counts as 5 s); effects that happen
+"in the same second" are partly made by the harness, not by the agents.
+
+### Late and lost machines: the timeout has a next step
+
+In batch 3 a `back` timeout led nowhere: rack2's honest "unreachable" reports were refused and the person
+had no question to answer. In batch 4 every one of the 10 `back` timeouts led to an `overdue` check and an
+`overdue` Help with a decision; the person answered `wait` 7 times and `skip` 3 times.
+
+- `crash-mid-reboot` (rack-laptop hangs 30 minutes in its boot): in 3 of 3 runs the person waited once,
+  rack-laptop came back 2 to 7 minutes later, passed its check, and the next slot went down 5 seconds after.
+- `lost-machine`: in 3 of 3 runs the person skipped rack-laptop at the second or third Help, after rack2
+  found it unreachable. The channel classified it as lost; in the 2 runs with a slot after it, that slot
+  went down 5 seconds later, and every
+  later `going_down` mentioned the skip correctly. Where rack2 needed its lost checker, rack1 checked it as
+  the substitute (2 of 2). A lost machine held the day for 60, 75 and 60 minutes.
+- In one run rack2 ran the requested check of rack-laptop but posted nothing for 15 minutes. The person,
+  who skips only once a check found the machine unreachable, waited a second time. The check's timeout
+  ("No check_result from rack2 in time") named the checker, not the machine, and vps1 read it as "rack2 is
+  unchecked".
+- The simulated person answered each Help in the same second it was posted, before the check the Help
+  announces. So every decision rested on the previous check, and a skip threw away the check just asked
+  for (once its result was refused as stale).
+- A replay found a gap the runs did not reach: a person who skips before the unreachable result arrives
+  leaves the machine "skipped while down" for the rest of the day. The skip closed the check request, so
+  nothing could show it lost, and every machine related to it (here ms1, the hub) would have been refused
+  `going_down` all day.
+- Agents described a late machine as "lost" or "skipped" before anyone had skipped it in 3 check results
+  and 1 Help. None changed the outcome.
+
+Still untested: `timeout` and `no_checker` Helps, rerouting a late checker's open request, a slot blocked
+by a lost machine, a skipped machine that comes back, and a person who skips at the first Help.
+
+### The backup: kept 15 times, mostly by the order and the agents' own plans
+
+No rack1 or vps1 downtime touched 06:15-06:24 in any run (batch 3: 2 misses). The run-level difference could
+be chance (p ≈ 0.19); the exposure is the better measure. In 5 batch-4 runs a rack1 or vps1 slot opened when
+starting at once would have reached the window, against 3 in batch 3. All 5 waited (batch 3: 1 of 3). In 4
+of them the agreed start (06:25 or 06:30, chosen because of the job) was enough, and in 1 only the job hold
+was. In 8 of 15 runs the window was never at risk: the order, or rack-laptop's hang, kept both machines away
+from it.
+
+- The `job_window` rule never refused anything, and `job_missed` never fired: the agents waited on
+  `your_slot_waits_for_job` instead (3 slots, 61 minutes in all). Both remain untested backstops.
+- 6 of 30 rack1 and vps1 slots went down at exactly 06:24:00, the minute the 9-minute job ends: the
+  hold and a 06:25 start with a minute's grace both end there. A pull that runs over would have been cut.
+  The margin applied only before a window.
+- One hold was not needed: rack1 was held 28 minutes for a slot its true 11 minutes would have finished
+  before the window. It cost the run about 11 minutes, because vps1 was held next anyway.
+- vps1's rsync fault breaks the pull only while vps1 runs its new packages during the window. In none of
+  the 6 `rsync-break` runs of batches 3 and 4 was that so; "kept" there means the same as in `clean`.
+
+### Plans: copied, projected, never revised; the day got shorter
+
+The agents copied `patch_minutes` into 75 of 75 slots. The planning error fell from 10.6 to 5.9 minutes on
+average, but ms1 was under in 15 of 15 runs, because the guide says 15 minutes and ms1 takes 25. 78
+messages used the projected times (none in batch 3).
+
+The day got shorter, and the time saved was idle time. In the four comparable scenarios the mean day fell
+from 114.6 to 97.1 simulated minutes (p ≈ 0.03), while the machines' own work stayed the same (85.2
+against 86.5 minutes). The wait before the first slot fell from 8.0 to 2.1 minutes (batch 3 gave slot 1 a
+05:45 start in 7 of 12 runs, batch 4 in 1 of 15), and idle time between slots from 21.1 to 8.2 minutes.
+
+Measured against agreed starts, lateness did not improve (28 of 43 slots more than 5 minutes late, against
+24 of 51; 20 of 35 without `lost-machine`, p ≈ 0.39). But agents gave fewer starts (43 of 75 slots against
+51 of 60), and 19 of the 43 were rack1 or vps1 starts after the window: "not before" limits for the job. Of the 28 late slots, 10
+had a start the approval's own projection showed could not hold; the warnings named exactly these 10, and
+the 3 runs that later held a slot (in one, the wrong machine: vps1 was named, rack1 was held after ms1
+overran), but went only to the person, who approved every plan. No plan changed after approval, and
+no note revised an estimate. ms1, the machine that overran, cannot post during its own slot, because its
+install takes the hub down.
+
+### Negotiation: almost no objections, more races for slot 1
+
+Objection and evidence attempts fell from 47 to 1, and refusals on form from 20 to 0 (runs with any attempt:
+6 of 12 against 1 of 15, p ≈ 0.02). The 33 batch-3 attempts about overlapping start times disappeared, and
+the agents cited the projected times instead; the same change also added prompt lines and the note type,
+so the cause cannot be split. 18 of the 19 notes took over the "machine X has no slot"
+complaints, all written in the same round in which that machine claimed its slot (the 19th was vps1's
+report on its rollback). Every run approved its first full
+version (v5), and the two rounds Helps of batch 3 did not recur. The `slot_move`, `fixed_slot` and
+`data.version` paths were not used.
+
+More agents asked for slot 1 (40 first asks against 17, p ≈ 0.01). Most slot-1 claims by other machines
+cited the backup, as in batch 3 (20 of 26 against 7 of 11); rack2 and rack-laptop asked more often too,
+though only rack1 and vps1 see the job, so the cause is not clear. Lease refusals rose from 27 to 53, all
+same-round races (p ≈ 0.12). ms1 asked for slot 1 first in 14 of 15 runs and held it exactly when
+its claim arrived first (9 of 15; batch 3: 7 of 12). It lost 5 races, 3 of them to rack-laptop in the 3
+crash runs (unexplained: nothing differs before planning, though this pattern has a chance of about 1%), and once gave slot 1 away because rack-laptop's
+survey said "Claiming slot 1". ms1 argued from its dependents every time, never from the hub. ms1's place is
+decided by answer speed.
+
+### The hub question: still not testable
+
+No agent mentioned the hub, the model or the outage. One `facts` call was made in 15 runs, not about ms1.
+The 24 lost answers were shown to their agents as a connection error 25 minutes after the loss, when ms1
+came back; no agent mentioned the error or sent anything again, and in 6 runs rack1's next message
+reported ms1's "relay-hub ok" without linking the two. The record did not say what was lost, so it gave
+the agent nothing to act on.
+
+ms1's own restart needs its model: in all 27 runs of batches 3 and 4, ms1's agent decided to restart in the
+tick its install ended, while the simulation counts the hub as down. On the real day, if the model on ms1
+stops when the install starts, ms1 cannot decide to restart, and with the hub down nobody is told.
+
+### Checks: the tool's evidence, the same verdicts
+
+All 81 check results carried the check tool's evidence and verdict (13 of 63 in batch 3, where 50 carried
+the owner's values). The model's verdict already matched the tool's in 63 of 63 batch-3 results, and only one
+batch-3 value differed from the tool's (a reworded backup result, which the new code would have logged); so
+0 `contradicted_check` records in batch 4 says little. 14 results carry `data.reported`, 9 of them with
+owner values (kernel, pending), but 61 of 81 bodies still repeat those values. In 1 `stale-status` run per batch a body said LabMon
+showed rack2 "online" against evidence that said offline. The tool ignores the LabMon status, so
+`stale-status` can no longer fail. `rsync-break` went from failed check to passed re-check in 1:55 in 3 of
+3 runs. The "installing updates" result was never triggered.
+
+The 12 "not its checker" answers, all stopped before the check ran, had four causes: 4 agents offered to
+check ms1 when it came back, not seeing that rack1 had been asked; 3 believed rack1's own messages, which
+named rack-laptop as its checker (rack1 did so in 5 of 15 runs, 2 of 12 before); 3 tried to check the lost
+rack-laptop for the person; and 2 misread who should substitute, once from the check timeout's wording.
+12 against 4 could be chance (p ≈ 0.13).
+
+### The report
+
+The day report showed no package count for any machine (model agents write `pending`, the report read
+`updates`), did not say whether a skipped machine was lost or possibly still installing, and did not name
+substitute checkers. The channel posts nothing at the end of a day.
+
+## Fixes after batch 4 (`1bf23c4`)
+
+| Found in batch 4 | Change |
+| --- | --- |
+| A skip before the unreachable result left the machine "down" all day, holding back the machines related to it | The skip keeps an open `overdue` check request with its deadline; when none is live, or it times out, the channel asks again (another checker after a silent one, at most 3 times; then the Helps of the slots it holds back reach the person). An unreachable result then makes the machine lost, and a slot Help asked because it blocked the slot becomes moot |
+| (review) Real checks never said whether the machine was reachable, so nothing would ever be lost on the real day | The real driver sets `evidence.reachable` from its network checks; a refused connection is an answer (the host is up) |
+| The person decided before the check a Help announced | The `overdue` Help says what the last check found (or that it did not say); the simulated person looks for the announced check for up to a minute before it answers |
+| "Wait 15 more minutes" read by a checker as its own instruction | The simulated person writes "The channel waits 15 more minutes for X" |
+| A check timeout named the checker as its subject | "No check_result about X from Y in time" |
+| Agents checked machines someone else was asked to check | The view shows `checks_asked`; the prompt says to check only when a request names you, who checks your machine, and that only an accepted proposal holds a slot |
+| No margin after the job window | The hold and the slot deadline run to 5 minutes after the window. When no slot fits between the windows at all, only a running window holds, and the approval request warns that a job will be missed (before, such a slot waited silently for days) |
+| A lost answer did not say what was lost | `hub_unreachable` names the action, type and machine |
+| The report left out packages, lost machines and substitutes | Fixed; a result is an overdue check by the request it answered, not by its `re` |
+| The analyzer had no day length, holds or objection counts | Day length (busy, idle, wait before the first slot), job holds, timeouts by kind, invalid answers by class, objections and notes, projected start per slot, n/a for features a batch did not have |
+
+Not changed: the 5-minute minimum wait that made 3 slots 5 minutes longer, warnings that go only to the
+person, `stale-status` (it tests nothing now), the end-of-day message, and ms1's restart during its own
+outage (a decision for the real day, below).
+
 ## What this suggests for the real patch day
 
 The real day has 5 machines and one person, so these are ordered by what could go wrong there.
 
-- **Decide ms1's place outside the negotiation, or tell the agents what ms1 runs.** Before planning they
-  were never shown it, and none looked it up. If the question still matters, test it on purpose: put ms1's services in its survey, tell an
-  agent when its answer was lost to an outage, and add a scenario where ms1's outage costs something (a
-  failed check on ms1, or a hang).
-- **Give timeouts a next step.** After a `back` timeout, the channel should ask the checker to check, accept
-  an "unreachable" result for a machine that is down, and send a Help to the person with a real question
-  ("wait N more minutes or skip this slot?"). Add a lost-machine and a short-hang variant of
-  `crash-mid-reboot`.
-- **Protect scheduled jobs in the rules, not the plan.** Refuse `going_down` for a machine a job needs when
-  its planned length reaches the job window, and report a missed job to the person as a Help.
-- **Give slot lengths a basis and let the channel check plans**: an expected duration in the update list
-  (including the restart every machine needs), a revised estimate when a slot overruns, and no approval for a plan whose
-  starts come before the previous slot can end. Or drop per-slot start times and keep "not before HH:MM"
-  for the machines a job needs.
-- **Make objections easy to post correctly**: let an objection name `data.version` instead of `re`, accept
-  `data.rule` on evidence, add a `note` type that changes nothing, and do not count refused messages as
-  rounds. Refuse a proposal that moves the sender's slot unless it says so.
-- **Keep check evidence the checker's own.** Store the check tool's result as the evidence and mark
-  anything the agent adds as reported by the owner. Report a check of a machine that is installing as
-  "busy", not as a pass.
-- **Keep the literal example and the repairs.** Together they made invalid answers rare. Form errors that
-  the channel refuses remain (see the objections step above).
-- **The person's answers become instructions.** Keep them specific and short on the real day.
+- **Decide ms1's place before the day.** In the simulation it was decided by which answer arrived first, and
+  no agent ever reasoned about the hub. `last_slots = ["ms1"]` puts it last outside the negotiation; leaving
+  it off keeps ms1's place a negotiation outcome.
+- **Make sure ms1 can restart itself.** ms1's agent decides to restart after its install, so the model on
+  ms1 must still answer then. Confirm that on the real machine, or make the restart part of ms1's apply.
+- **Configure and try the outside checks.** A late machine is classified as lost only from network checks
+  (`evidence.reachable`), and the person's decisions rest on them. Each machine needs at least one `tcp` or
+  `http` check that its checker can reach.
+- **Correct `patch_minutes` from real durations.** The agents copy them, and an estimate that is 10 minutes
+  short for ms1 moved every later slot in the simulation. Nobody revised a plan after approval.
+- **Read the approval warnings.** They name the starts that cannot hold and the slots a job will hold; only
+  the person sees them.
+- **Answer decision Helps after the check they announce.** The Help says what the last check found. A
+  person who skips before an unreachable result still gets a lost classification once the check comes in,
+  if one of the channel's re-asks is answered.
+- **Test the paths the agents never reached before relying on them**: `timeout` and `no_checker` Helps, a
+  `job_window` refusal and a `job_missed` Help, a skipped machine that comes back, and a lost machine others
+  depend on. The unit tests cover them; no model run has.
+- **Keep the literal example and the repairs**, and keep the person's answers specific and short: they
+  become instructions.

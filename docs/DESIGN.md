@@ -79,9 +79,9 @@ found it unreachable after it went down: then only the machines that depend on i
 (`needs_lost`), and the machines it depends on may. Skipped while down but not known to be lost, it may still be
 installing or rebooting, so it counts as down both ways until a check finds it unreachable: an `overdue` check
 request open at the skip stays open with its deadline; when none is live, or it times out unanswered, the
-channel asks again (a substitute if need be); an unreachable result then makes it lost, and a slot Help asked
+channel asks again (another checker after one that did not answer, at most 3 times); an unreachable result then makes it lost, and a slot Help asked
 because that machine blocked the slot becomes moot. A check counts as unreachable when the target answered
-none of its network checks (`evidence.reachable`). A machine skipped while down may still roll back,
+none of its network checks (`evidence.reachable`; a refused connection is an answer). A machine skipped while down may still roll back,
 and may come back; it is then checked as usual, and a pass shows as "pass after it was skipped" (`after_skip`):
 its updates may not be applied.
 
@@ -101,8 +101,8 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | `stale_version` | An `agree` or `approved` for a version that is not current (or, for `approved`, not the one requested). The first such `agree` per agent and version is a race and not a round; repeating it is a round |
 | `not_approved` | `going_down` before the schedule is approved |
 | `checker_first` | `going_down` while an earlier slot's machine is neither `done` nor `skipped` |
-| `job_window` | `going_down` by a machine a scheduled job needs when its slot (the longer of its agreed minutes and its `patch_minutes`, else `job_guard_minutes`; a later estimate only if longer; plus 5 minutes) would reach a job's window, or the 5 minutes after it (jobs run over too). When no slot that long fits between the windows at all, nothing
-is held: the approval request warns that a job will be missed. The refusal says from when no window is reached (after one window, the next may hold it too), and the slot's deadline counts from then. A `rollback` is never held: a broken machine is fixed first. Not a round |
+| `job_window` | `going_down` by a machine a scheduled job needs when its slot (the longer of its agreed minutes and its `patch_minutes`, else `job_guard_minutes`; a later estimate only if longer; plus 5 minutes) would reach a job's window, or the 5 minutes after it (jobs run over too). When no slot that long fits between the windows at all, only a
+window that is running holds it, and the approval request warns that a job will be missed. The refusal says from when no window is reached (after one window, the next may hold it too), and the slot's deadline counts from then. A `rollback` is never held: a broken machine is fixed first. Not a round |
 | `needs_lost` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on is lost. Not a round |
 | `slot_move` | A `propose` for another slot by a machine that holds one, without `data.move: true`. Not a round |
 | `fixed_slot` | With `last_slots` set by the person, a `propose` that puts a listed machine anywhere but its fixed slot, or another machine in one. Not a round |
