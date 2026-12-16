@@ -24,7 +24,7 @@ from .channel import Channel
 from .config import Config, loads
 from .llm import ModelError
 from .protocol import PERSON
-from .sim import SCENARIOS, SimDriver, SimWorld, homelab, homelab_jobs, scenario_faults
+from .sim import SCENARIOS, SimDriver, SimService, SimWorld, homelab, homelab_jobs, scenario_faults
 from .store import Store
 
 # 2026-12-19 05:30 UTC: early enough that rack1's 06:15 backup pull matters.
@@ -101,7 +101,7 @@ def _restart_pending(world: SimWorld) -> bool:
 def _may_run(world: SimWorld, m: str) -> bool:
     """Whether agent m can be asked now: its machine is up and free, and so is the hub (or m is the hub's
     machine, finishing its own update)."""
-    if not world.machines[m].up or world.busy(m):
+    if not world.machines[m].up or world.blocked(m):
         return False
     return _hub_up(world) or (m == HUB_MACHINE and _restart_pending(world))
 
@@ -360,6 +360,10 @@ def run_sim(
     for mc in cfg.machines:
         if mc.name in world.machines:
             world.machines[mc.name].restart_with_apply = mc.restart_with_apply
+            world.machines[mc.name].capacity = mc.capacity
+    for sc in cfg.services:
+        world.add_service(SimService(sc.name, sc.home, movable=sc.movable, size=sc.size, data=sc.data,
+                                     copy_s=sc.copy_minutes * 60.0))
     store = store or Store(":memory:")
     run = run or f"sim-{scenario}"
     channel = Channel(cfg, store, run, clock=clock, config_text=DEFAULT_CONFIG)

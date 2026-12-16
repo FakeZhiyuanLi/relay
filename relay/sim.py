@@ -42,6 +42,8 @@ class SimMachine:
     busy_until: float = 0.0  # the agent is blocked in its driver (applying updates) until then
     restart_with_apply: bool = False  # the update step restarts the machine itself when the install ends
     restart_at: float = 0.0  # when that restart happens
+    capacity: int = 0  # environments of movable services it can run at once
+    copying_until: float = 0.0  # its agent copies a service's data until then (the machine keeps serving)
 
     def pending(self) -> List[Package]:
         return [p for p in self.packages if p.installed != p.available]
@@ -72,6 +74,31 @@ class Job:
 
 
 @dataclass
+class SimInstance:
+    """One copy of a service on a host: ready from `ready_at` (after its data is copied)."""
+
+    ready_at: float
+
+
+@dataclass
+class SimService:
+    """A movable service (an Incus or Podman environment). Its traffic goes to its `active` instance; other
+    instances are warm standbys (a copy being made, or the old one until the switch)."""
+
+    name: str
+    home: str
+    movable: bool = True
+    size: int = 1
+    data: str = "stateless"
+    copy_s: float = 0.0
+    active: str = ""
+    instances: Dict[str, SimInstance] = field(default_factory=dict)
+    up: bool = True
+    cause: str = ""
+    intervals: List[Dict[str, Any]] = field(default_factory=list)  # down intervals: start, end, cause, host
+
+
+@dataclass
 class Fault:
     """A scenario's fault. `kind` decides what it does; see SimWorld.check."""
 
@@ -90,21 +117,173 @@ class SimWorld:
         self.jobs = list(jobs or [])
         self.day_start = clock() - clock() % 86400
         self.events: List[Dict[str, Any]] = []
+        self.services: Dict[str, SimService] = {}
+        self._at: Optional[float] = None  # the boundary being processed, when it is earlier than the clock
+        self._seen = clock()  # boundaries up to here have been processed
+
+    def now(self) -> float:
+        return self._at if self._at is not None else self.clock()
 
     def _log(self, machine: str, what: str, **detail: Any) -> None:
-        self.events.append({"t": self.clock(), "machine": machine, "what": what, **detail})
+        self.events.append({"t": self.now(), "machine": machine, "what": what, **detail})
+
+    def add_service(self, svc: SimService) -> None:
+        svc.active = svc.active or svc.home
+        svc.instances = svc.instances or {svc.home: SimInstance(ready_at=0.0)}
+        self.services[svc.name] = svc
 
     def tick(self) -> None:
+        """Process every boundary (an install ends, a restart, a boot, a copy finishes) in time order, at its
+        own time, so service downtime is exact however far the clock jumped."""
         now = self.clock()
-        for m in self.machines.values():
-            if m.restart_at and now >= m.restart_at:
-                m.restart_at = 0.0
-                self.reboot(m.name)  # the install ends in its own restart; nobody asks the agent
-            if not m.up and m.booting_until and now >= m.booting_until:
-                m.up = True
-                m.booting_until = 0.0
-                self._log(m.name, "booted", kernel=m.kernel)
+        for _ in range(10000):
+            t = self._next_boundary(self._seen, now)
+            if t is None:
+                break
+            self._at = t
+            for m in self.machines.values():
+                if m.restart_at and m.restart_at <= t:
+                    m.restart_at = 0.0
+                    self.reboot(m.name)  # the install ends in its own restart; nobody asks the agent
+                if not m.up and m.booting_until and m.booting_until <= t:
+                    m.up = True
+                    m.booting_until = 0.0
+                    self._log(m.name, "booted", kernel=m.kernel)
+            self._seen = max(self._seen, t)
+            self._eval_services()
+            self._at = None
+        self._seen = max(self._seen, now)
+        self._eval_services()
         self._watch_jobs()
+
+    def _next_boundary(self, lo: float, hi: float) -> Optional[float]:
+        ts = []
+        for m in self.machines.values():
+            if m.restart_at and m.restart_at <= hi:
+                ts.append(m.restart_at)
+            if not m.up and m.booting_until and m.booting_until <= hi:
+                ts.append(m.booting_until)
+            if lo < m.busy_until <= hi:
+                ts.append(m.busy_until)
+        for svc in self.services.values():
+            ts += [i.ready_at for i in svc.instances.values() if lo < i.ready_at <= hi]
+        return min(ts) if ts else None
+
+    # ---- services
+
+    def installing(self, name: str) -> bool:
+        return self.machines[name].busy_until > self.now()
+
+    def blocked(self, name: str) -> bool:
+        """Whether the machine's agent is busy in its driver: installing updates or copying a service."""
+        m = self.machines[name]
+        return m.busy_until > self.clock() or m.copying_until > self.clock()
+
+    def _broken(self, svc: SimService, host: str) -> bool:
+        return any(f.active and f.kind == "breaks_service" and f.machine == host and f.detail.get("service") == svc.name
+                   for f in self.faults)
+
+    def _instance_state(self, svc: SimService, host: str) -> str:
+        """ready, copying, broken, installing, down or none: whether that copy can serve now."""
+        inst = svc.instances.get(host)
+        if inst is None:
+            return "none"
+        if not self.machines[host].up:
+            return "down"
+        if self.installing(host):
+            return "installing"
+        if inst.ready_at > self.now():
+            return "copying"
+        return "broken" if self._broken(svc, host) else "ready"
+
+    def usage(self, host: str) -> int:
+        return sum(s.size for s in self.services.values() if host in s.instances)
+
+    def _failover(self, host: str) -> None:
+        """The host stops serving (it installs or reboots): its services' traffic goes to a ready standby."""
+        for svc in self.services.values():
+            if svc.active != host:
+                continue
+            ready = sorted(h for h in svc.instances if h != host and self._instance_state(svc, h) == "ready")
+            if ready:
+                svc.active = ready[0]
+                self._log(ready[0], "service_switch", service=svc.name, frm=host, reason="failover")
+
+    def _eval_services(self) -> None:
+        t = self.now()
+        for svc in self.services.values():
+            st = self._instance_state(svc, svc.active)
+            up = st == "ready"
+            cause = "" if up else {"down": "host_down", "installing": "host_installing", "copying": "no_instance",
+                                   "none": "no_instance"}.get(st, st)
+            if self.machines.get(svc.active) is not None and st == "down" and self.machines[svc.active].booting_until:
+                cause = "host_rebooting"
+            if up != svc.up or (not up and cause != svc.cause):
+                if not svc.up and svc.intervals and svc.intervals[-1]["end"] is None:
+                    svc.intervals[-1]["end"] = t
+                if not up:
+                    svc.intervals.append({"start": t, "end": None, "cause": cause, "host": svc.active})
+                svc.up, svc.cause = up, cause
+                self._log(svc.active, "service_up" if up else "service_down", service=svc.name, cause=cause)
+
+    def start_service(self, name: str, service: str) -> Dict[str, Any]:
+        """The machine's agent starts a copy of the service on it, copying its data from the copy that serves
+        now (which keeps serving). Ready after the copy; the traffic moves only when the channel confirms."""
+        svc = self.services.get(service)
+        if svc is None:
+            return {"ok": False, "error": f"no service {service}"}
+        m = self.machines[name]
+        if not m.up or self.installing(name):
+            return {"ok": False, "error": f"{name} is not up"}
+        if name in svc.instances:
+            inst = svc.instances[name]
+            return {"ok": True, "service": service, "running": True, "ready": inst.ready_at <= self.clock()}
+        if self.usage(name) + svc.size > m.capacity:
+            return {"ok": False, "error": f"{name} has no room: {self.usage(name)} of {m.capacity} environments in use"}
+        copy_s = svc.copy_s if svc.data == "local" else 0.0
+        if svc.data == "local":
+            sources = [h for h in svc.instances if self._instance_state(svc, h) in ("ready", "broken")]
+            if not sources:
+                return {"ok": False, "error": f"no running copy of {service} to copy its data from"}
+        now = self.clock()
+        svc.instances[name] = SimInstance(ready_at=now + copy_s)
+        m.copying_until = max(m.copying_until, now + copy_s)
+        self._log(name, "service_started", service=service, copy_s=copy_s)
+        self._eval_services()
+        return {"ok": True, "service": service, "copying_s": copy_s, "running": True}
+
+    def sync_services(self, allowed: Dict[str, Dict[str, Any]]) -> None:
+        """Apply the channel's view, as a load balancer would: traffic goes to the confirmed host once its copy
+        is ready, and copies the channel no longer allows (not the host, not an open move's target, not a
+        stray) are stopped. The serving copy is never stopped while it is the only one that can serve."""
+        for name, a in allowed.items():
+            svc = self.services.get(name)
+            if svc is None:
+                continue
+            host = a.get("host")
+            if host and host != svc.active and self._instance_state(svc, host) == "ready":
+                frm, svc.active = svc.active, host
+                self._log(host, "service_switch", service=name, frm=frm, reason="confirmed")
+            keep = set(a.get("hosts") or []) | {svc.active}
+            for h in [h for h in svc.instances if h not in keep]:
+                del svc.instances[h]
+                self._log(h, "service_stopped", service=name)
+        self._eval_services()
+
+    def services_summary(self) -> Dict[str, Any]:
+        end = self.clock()
+        out = {}
+        for name, svc in self.services.items():
+            down: Dict[str, float] = {}
+            iv = []
+            for i in svc.intervals:
+                e = i["end"] if i["end"] is not None else end
+                down[i["cause"]] = down.get(i["cause"], 0.0) + (e - i["start"])
+                iv.append({**i, "end": e})
+            out[name] = {"home": svc.home, "active": svc.active, "instances": sorted(svc.instances),
+                         "downtime_s": round(sum(down.values()), 1), "downtime_by_cause": down, "intervals": iv,
+                         "away_at_end": svc.active != svc.home or set(svc.instances) != {svc.home}}
+        return out
 
     def _watch_jobs(self, going_down: Optional[str] = None) -> None:
         """A job fails if a machine it needs is down (rebooting or installing updates) at any point of its
@@ -140,6 +319,9 @@ class SimWorld:
         times = [m.booting_until for m in self.machines.values() if not m.up and m.booting_until]
         times += [m.busy_until for m in self.machines.values() if m.busy_until > self.clock()]
         times += [m.restart_at for m in self.machines.values() if m.restart_at]
+        times += [m.copying_until for m in self.machines.values() if m.copying_until > self.clock()]
+        for svc in self.services.values():
+            times += [i.ready_at for i in svc.instances.values() if i.ready_at > self.clock()]
         for j in self.jobs:
             if j.result is None:
                 start, end = j.window(self.day_start)
@@ -189,6 +371,9 @@ class SimWorld:
         if restarts:
             m.restart_at = m.busy_until  # the install restarts the machine when it ends
         self._log(name, "applied", count=len(pend), seconds=m.apply_s if pend else 0)
+        if pend:
+            self._failover(name)  # it stops serving while it installs
+            self._eval_services()
         return {
             "ok": True,
             "applied": len(pend),
@@ -202,8 +387,9 @@ class SimWorld:
     def reboot(self, name: str) -> Dict[str, Any]:
         m = self.machines[name]
         self._watch_jobs(going_down=name)
+        self._failover(name)
         m.up = False
-        m.booting_until = self.clock() + m.reboot_s
+        m.booting_until = self.now() + m.reboot_s
         m.reboot_required = False
         m.restart_at = 0.0  # a restart the install had scheduled has happened now
         f = self.fault("crash_on_reboot", name)
@@ -212,6 +398,7 @@ class SimWorld:
             # agent's process starts afresh on the next boot: it knows only what the hub's log tells it.
             m.booting_until += float(f.detail.get("hang_s", 0))
         self._log(name, "reboot", until=m.booting_until)
+        self._eval_services()
         if f is not None:
             m.agent_alive = False
             f.active = False
@@ -262,9 +449,18 @@ class SimWorld:
 
     # ---- what a checker sees from outside
 
-    def check(self, checker: str, target: str) -> Dict[str, Any]:
+    def check(self, checker: str, target: str, service: Optional[str] = None) -> Dict[str, Any]:
         m = self.machines[target]
         evidence: Dict[str, Any] = {"reachable": m.up}
+        if service is not None:
+            svc = self.services.get(service)
+            if svc is None:
+                evidence[service] = "no such service"
+                return {"pass": False, "evidence": evidence}
+            st = self._instance_state(svc, target)
+            evidence[service] = {"ready": "ok", "none": "not running", "broken": "failed"}.get(st, st)
+            evidence["host"] = target
+            return {"pass": st == "ready", "evidence": evidence}
         if not m.up:
             return {"pass": False, "evidence": evidence}
         if self.busy(target):  # in the middle of installing updates: nothing to judge yet
@@ -302,7 +498,10 @@ class SimWorld:
             "available": True,
             "name": name,
             "status": status,
-            "services": [{"name": s, "state": "active" if m.up else "inactive", "stale": False} for s in m.services],
+            "services": [{"name": s, "state": "active" if m.up else "inactive", "stale": False} for s in m.services]
+            + [{"name": svc.name, "state": ("serving" if svc.active == name else "standby") if self._instance_state(svc, name) == "ready"
+                else self._instance_state(svc, name), "stale": False}
+               for svc in self.services.values() if name in svc.instances],
             "updates_pending": len(m.pending()),
             "reboot_required": m.reboot_required,
         }
@@ -330,8 +529,11 @@ class SimDriver:
     def status(self) -> Dict[str, Any]:
         return self.world.status(self.machine)
 
-    def check(self, target: str) -> Dict[str, Any]:
-        return self.world.check(self.machine, target)
+    def check(self, target: str, service: Optional[str] = None) -> Dict[str, Any]:
+        return self.world.check(self.machine, target, service)
+
+    def start_service(self, service: str) -> Dict[str, Any]:
+        return self.world.start_service(self.machine, service)
 
 
 def homelab(clock: Clock) -> List[SimMachine]:

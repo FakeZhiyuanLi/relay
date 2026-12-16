@@ -40,6 +40,8 @@ class Machine:
     # The update step restarts the machine itself (no separate reboot action). For the machine that hosts the
     # hub and the model: its agent cannot be asked anything once its install has started.
     restart_with_apply: bool = False
+    # Environments it can run at once (movable services count by size). 0: it hosts no movable services.
+    capacity: int = 0
 
 
 @dataclass
@@ -73,6 +75,19 @@ class Job:
     @property
     def machines(self) -> List[str]:
         return [self.runs_on] + [n for n in self.needs if n != self.runs_on]
+
+
+@dataclass
+class Service:
+    """A service (for example an Incus or Podman environment) that can move to another machine during its
+    home's slot, so it stays up while the home is patched."""
+
+    name: str
+    home: str
+    movable: bool = True
+    size: int = 1  # environments it takes on a host
+    data: str = "stateless"  # or "local": its data is copied when it moves
+    copy_minutes: int = 0  # in the simulation: how long copying its data takes
 
 
 @dataclass
@@ -114,6 +129,7 @@ class Config:
     machines: List[Machine]
     rules: Rules = field(default_factory=Rules)
     jobs: List[Job] = field(default_factory=list)
+    services: List[Service] = field(default_factory=list)
     model: ModelCfg = field(default_factory=ModelCfg)
     labmon: LabMonCfg = field(default_factory=LabMonCfg)
     hub: HubCfg = field(default_factory=HubCfg)
@@ -151,7 +167,7 @@ def _take(section: Dict[str, Any], cls: Any, where: str) -> Any:
 
 
 def from_dict(raw: Dict[str, Any]) -> Config:
-    allowed = {"machine", "rules", "model", "labmon", "hub", "console", "job"}
+    allowed = {"machine", "rules", "model", "labmon", "hub", "console", "job", "service"}
     extra = sorted(set(raw) - allowed)
     if extra:
         raise ConfigError("unknown sections: " + ", ".join(extra))
@@ -162,10 +178,14 @@ def from_dict(raw: Dict[str, Any]) -> Config:
     jobs_raw = raw.get("job") or []
     if not isinstance(jobs_raw, list):
         raise ConfigError("[[job]] must be a list of tables")
+    services_raw = raw.get("service") or []
+    if not isinstance(services_raw, list):
+        raise ConfigError("[[service]] must be a list of tables")
     cfg = Config(
         machines=machines,
         rules=_take(raw.get("rules", {}), Rules, "rules"),
         jobs=[_take(j, Job, "job") for j in jobs_raw],
+        services=[_take(s, Service, "service") for s in services_raw],
         model=_take(raw.get("model", {}), ModelCfg, "model"),
         labmon=_take(raw.get("labmon", {}), LabMonCfg, "labmon"),
         hub=_take(raw.get("hub", {}), HubCfg, "hub"),
@@ -201,6 +221,28 @@ def validate(cfg: Config) -> None:
             raise ConfigError(f"{m.name}: patch_minutes must be 0 to 1440")
         if not isinstance(m.restart_with_apply, bool):
             raise ConfigError(f"{m.name}: restart_with_apply must be true or false")
+        if not isinstance(m.capacity, int) or isinstance(m.capacity, bool) or not (0 <= m.capacity <= 100):
+            raise ConfigError(f"{m.name}: capacity must be 0 to 100")
+    snames = [s.name for s in cfg.services]
+    if len(set(snames)) != len(snames):
+        raise ConfigError("service names must be unique")
+    for s in cfg.services:
+        if not s.name or not s.name.replace("-", "").replace("_", "").isalnum() or s.name in names:
+            raise ConfigError(f"bad service name {s.name!r}")
+        if s.home not in names:
+            raise ConfigError(f"service {s.name}: home {s.home!r} is not a machine")
+        if not isinstance(s.movable, bool):
+            raise ConfigError(f"service {s.name}: movable must be true or false")
+        if not isinstance(s.size, int) or isinstance(s.size, bool) or s.size < 1:
+            raise ConfigError(f"service {s.name}: size must be at least 1")
+        if s.data not in ("stateless", "local"):
+            raise ConfigError(f"service {s.name}: data must be stateless or local")
+        if not isinstance(s.copy_minutes, int) or isinstance(s.copy_minutes, bool) or not (0 <= s.copy_minutes <= 1440):
+            raise ConfigError(f"service {s.name}: copy_minutes must be 0 to 1440")
+    for m in cfg.machines:
+        home = sum(s.size for s in cfg.services if s.home == m.name and s.movable)
+        if home > m.capacity:
+            raise ConfigError(f"{m.name}: its movable services need {home} environments, more than its capacity {m.capacity}")
     for k in ("overdue_wait_s",):
         if getattr(r, k) < 5:
             raise ConfigError(f"[rules] {k} must be at least 5 seconds")
