@@ -663,11 +663,12 @@ outage (a decision for the real day, below).
 
 The real day has 5 machines and one person, so these are ordered by what could go wrong there.
 
-- **Decide ms1's place before the day.** In the simulation it was decided by which answer arrived first, and
-  no agent ever reasoned about the hub. `last_slots = ["ms1"]` puts it last outside the negotiation; leaving
-  it off keeps ms1's place a negotiation outcome.
-- **Make sure ms1 can restart itself.** ms1's agent decides to restart after its install, so the model on
-  ms1 must still answer then. Confirm that on the real machine, or make the restart part of ms1's apply.
+- **ms1 goes last** (decided after batch 4, `df60788`). In the simulation its place was decided by which
+  answer arrived first, and no agent ever reasoned about the hub. `last_slots = ["ms1"]` in the example
+  config now fixes it outside the negotiation; the agents see the fixed slot, not the reason.
+- **ms1 restarts within its update step** (decided after batch 4, `92fb127`: `restart_with_apply`). In batches 3 and 4 ms1's agent had to decide the restart after its install, which needs the
+  model on ms1 to answer then; now the install ends in its own restart. relay-priv must provide
+  `apply-restart` for this.
 - **Configure and try the outside checks.** A late machine is classified as lost only from network checks
   (`evidence.reachable`), and the person's decisions rest on them. Each machine needs at least one `tcp` or
   `http` check that its checker can reach.
