@@ -1,0 +1,71 @@
+#!/bin/sh
+# Install (or remove) relay-priv and its sudoers rule. The person runs this, as root, on each Linux machine:
+#
+#   sudo sh tools/install-relay-priv USER          install for the account the relay agent runs as
+#   sudo sh tools/install-relay-priv --remove      remove both
+#
+# It shows what it installs (commit, sha256, a diff against an installed copy) and asks before changing
+# anything. relay-priv then checks, as root, that its interpreter, its library paths and itself are owned by
+# root and not writable by anyone else; if not, the install is undone. The sudoers rule lists each
+# subcommand exactly, so no other argument can be passed through sudo.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH LC_ALL=C
+TARGET=/usr/local/sbin/relay-priv
+SUDOERS=/etc/sudoers.d/relay-priv
+SUBS="list stage apply rollback reboot status done"
+
+die() { echo "install-relay-priv: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root (sudo sh $0 ...)"
+[ "$(uname -s)" = Linux ] || die "relay-priv is for the Linux machines only (macOS updates are a person's step)"
+
+if [ "${1:-}" = "--remove" ]; then
+  rm -f "$SUDOERS" "$TARGET"
+  echo "removed $SUDOERS and $TARGET (its state in /var/lib/relay-priv is kept; remove it by hand if wanted)"
+  exit 0
+fi
+USER_NAME=${1:-}
+[ -n "$USER_NAME" ] || die "usage: sudo sh $0 USER | --remove"
+id "$USER_NAME" >/dev/null 2>&1 || die "no such user: $USER_NAME"
+case "$USER_NAME" in *[!a-z0-9_.-]*) die "unexpected characters in the user name" ;; esac
+
+SRC=$(cd "$(dirname "$0")" && pwd)/relay-priv
+[ -f "$SRC" ] || die "missing $SRC"
+head -1 "$SRC" | grep -qx '#!/usr/bin/python3 -I' || die "unexpected first line in $SRC"
+[ -x /usr/bin/python3 ] || die "/usr/bin/python3 is missing"
+command -v visudo >/dev/null || die "visudo is missing"
+
+echo "== relay-priv to install"
+( cd "$(dirname "$SRC")" && git log -1 --format='commit %H %s' 2>/dev/null ) || echo "commit: (not a git checkout)"
+echo "sha256 $(sha256sum "$SRC" | cut -d' ' -f1)  $SRC"
+if [ -f "$TARGET" ]; then
+  echo "== changes against the installed $TARGET"
+  diff -u "$TARGET" "$SRC" || true
+fi
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+{
+  echo "# relay-priv: installed by tools/install-relay-priv. Each subcommand is listed exactly."
+  printf 'Cmnd_Alias RELAY_PRIV ='
+  sep=' '
+  for s in $SUBS; do printf '%s%s %s' "$sep" "$TARGET" "$s"; sep=', '; done
+  echo
+  echo "$USER_NAME ALL=(root) NOPASSWD: RELAY_PRIV"
+} > "$TMP"
+echo "== sudoers rule ($SUDOERS)"
+cat "$TMP"
+visudo -cf "$TMP" >/dev/null || die "the sudoers rule does not validate"
+printf 'Install these? [y/N] '
+read -r answer
+[ "$answer" = y ] || [ "$answer" = Y ] || die "nothing changed"
+
+install -d -o root -g root -m 0755 /usr/local/sbin
+install -o root -g root -m 0755 "$SRC" "$TARGET"
+if ! out=$("$TARGET" status); then
+  rm -f "$TARGET"
+  die "relay-priv refused to run, so it was removed again: $out"
+fi
+install -o root -g root -m 0440 "$TMP" "$SUDOERS"
+visudo -c >/dev/null || { rm -f "$SUDOERS"; die "sudoers no longer validates; the rule was removed"; }
+echo "installed. Check as $USER_NAME: sudo -n $TARGET status"
+echo "$out"

@@ -542,6 +542,20 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
         """When a waiting agent will be asked again even if nothing changes (None: not waiting)."""
         return self._wait_until if self._wait_key is not None else None
 
+    def _close_if_done(self, state: Dict[str, Any]) -> None:
+        """Once the channel has this machine done (its outside check passed), close its change on the machine
+        (relay-priv `done`), once. Best effort: a failure only leaves the change open for the next run to see."""
+        if getattr(self, "_closed", False) or (state.get("phases") or {}).get(self.machine) != "done":
+            return
+        self._closed = True
+        done = getattr(self.driver, "done", None)
+        if done is not None:
+            try:
+                rec = {"action": "close_change", "args": {}, "ok": True, "result": _trim(done())}
+                self.client.log_action(rec)
+            except Exception:
+                pass
+
     def prepare(self) -> Prepared:
         """Read new messages and the hub's state, and decide whether the model needs to be asked at all.
 
@@ -551,6 +565,7 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
         new = self._held + self.read(wait=0.0)
         self._held = []
         state = self.client.state()
+        self._close_if_done(state)
         ctx = self.context(state, new)
         key = self.key(ctx)
         skip = self._wait_key == key and self.clock() < self._wait_until
