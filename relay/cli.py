@@ -178,6 +178,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
         try:
             st = client.state()
             if st["stopped"] or all(p in ("done", "skipped") for p in st["phases"].values()):
+                agent._close_if_done(st)  # this machine's change, if its check passed last
                 print(f"relay agent {args.machine}: run {'stopped' if st['stopped'] else 'finished'}", flush=True)
                 return 0
             rec = agent.step(wait=args.wait)

@@ -667,8 +667,10 @@ The real day has 5 machines and one person, so these are ordered by what could g
   answer arrived first, and no agent ever reasoned about the hub. `last_slots = ["ms1"]` in the example
   config now fixes it outside the negotiation; the agents see the fixed slot, not the reason.
 - **ms1 restarts within its update step** (decided after batch 4, `92fb127`: `restart_with_apply`). In batches 3 and 4 ms1's agent had to decide the restart after its install, which needs the
-  model on ms1 to answer then; now the install ends in its own restart. relay-priv must provide
-  `apply-restart` for this.
+  model on ms1 to answer then; now the install ends in its own restart. **Changed in milestone 6:** on the
+  real ms1 this cannot be automated. A macOS update needs a volume owner's password, and with FileVault on,
+  the restart stops at the unlock screen. So ms1's update and restart are the person's step on the real day
+  (the driver reports `person_step`); the simulation keeps `restart_with_apply`.
 - **Configure and try the outside checks.** A late machine is classified as lost only from network checks
   (`evidence.reachable`), and the person's decisions rest on them. Each machine needs at least one `tcp` or
   `http` check that its checker can reach.

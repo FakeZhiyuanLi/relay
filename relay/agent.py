@@ -231,6 +231,7 @@ class Agent:
         self.repairs: Dict[str, int] = {}  # answers accepted after a repair, by kind (see _repair)
         self._held: List[Dict[str, Any]] = []  # messages read while sleeping, not yet shown to the model
         self._unlogged: List[Dict[str, Any]] = []  # records made while the hub could not be reached
+        self._last_status: Dict[str, Any] = {}  # the driver's status as the model last saw it
         self._wait_key: Optional[str] = None
         self._wait_until = 0.0
         self._resume()
@@ -276,7 +277,7 @@ class Agent:
             "new": new,
             "recent": mine[-CONTEXT_MESSAGES:],
             "records": self.records[-10:],
-            "status": self.driver.status(),
+            "status": self._read_status(),
             "now": now,
             "my_start_at": (state.get("starts_at") or {}).get(self.machine),
             "my_minutes": my_minutes,
@@ -400,7 +401,14 @@ class Agent:
         held = [m for m, k in (st.get("skipped_down") or {}).items() if k == "down" and m in self.cfg.related(self.machine)]
         return sorted(set([m for m in self.me.depends_on if m in lost] + held))
 
+    def _read_status(self) -> Dict[str, Any]:
+        self._last_status = self.driver.status()
+        return self._last_status
+
     def _apply_step(self) -> str:
+        if getattr(self.driver, "person_step_apply", False):
+            return ("on this machine the update is the person's step: ask the person (help) to install it at the "
+                    "console, then post back once the machine is up and you are running again.")
         if self.me.restart_with_apply:
             return (f"apply_updates (on {self.machine} it also restarts the machine: do not reboot it yourself), "
                     "then, when your machine is up again, post back. After a rollback (step 6), do reboot if required.")
@@ -646,6 +654,10 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
                 raw = self._tool_evidence(raw, state, act)
             if raw.get("type") == "service_moved":
                 self._started_first(raw, state)
+            if raw.get("type") == "back" and (state.get("phases") or {}).get(self.machine) == "down" \
+                    and (self._last_status or {}).get("reboot_required"):
+                raise ActionError("your machine still needs a reboot (your_machine_now.reboot_required is true): "
+                                  "reboot first, then post back")
             try:
                 normalize(raw, self.machine, self.cfg.names)
             except InvalidMessage as e:
@@ -671,6 +683,27 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         """When a waiting agent will be asked again even if nothing changes (None: not waiting)."""
         return self._wait_until if self._wait_key is not None else None
 
+    def _close_if_done(self, state: Dict[str, Any]) -> None:
+        """Once the channel has this machine done (its outside check passed), close its change on the machine
+        (relay-priv `done`), once. Best effort: a failure only leaves the change open for the next run to see."""
+        if getattr(self, "_closed", False) or (state.get("phases") or {}).get(self.machine) != "done":
+            return
+        done = getattr(self.driver, "done", None)
+        if done is None:
+            self._closed = True
+            return
+        try:
+            res = done()
+        except Exception as e:  # tried again next turn
+            res = {"ok": False, "error": type(e).__name__}
+        # Closed, or nothing left to close (an earlier process of this agent closed it).
+        self._closed = bool(res.get("ok")) or res.get("error") == "nothing_to_close"
+        rec = {"action": "close_change", "args": {}, "ok": bool(res.get("ok")), "result": _trim(res)}
+        try:
+            self.client.log_action(rec)
+        except Exception:
+            self._unlogged.append(rec)
+
     def prepare(self) -> Prepared:
         """Read new messages and the hub's state, and decide whether the model needs to be asked at all.
 
@@ -680,6 +713,7 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         new = self._held + self.read(wait=0.0)
         self._held = []
         state = self.client.state()
+        self._close_if_done(state)
         ctx = self.context(state, new)
         key = self.key(ctx)
         skip = self._wait_key == key and self.clock() < self._wait_until
@@ -848,6 +882,11 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
             pass
         self.records.append(record)
         rec["result"] = record["result"]
+        if a == "reboot" and record["ok"] and isinstance(result.get("wait_down_s"), (int, float)):
+            # A real reboot is scheduled: the record is sent, and the machine goes down within seconds. Waiting
+            # keeps the model from being asked (and reboot from being called) again meanwhile. If the machine is
+            # still up afterwards, the next turn shows why.
+            time.sleep(float(result["wait_down_s"]))
         return rec
 
 

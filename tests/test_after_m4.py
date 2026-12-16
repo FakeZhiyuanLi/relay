@@ -1070,7 +1070,9 @@ class RestartWithApply(unittest.TestCase):
         self.assertTrue(world.machines["ms1"].up)
         self.assertEqual(world.status("ms1")["reboot_required"], False)
 
-    def test_the_real_driver_uses_apply_restart(self):
+    def test_the_real_driver_leaves_the_macos_update_to_the_person(self):
+        # The milestone-6 critique found that a macOS update needs a volume owner's password and, with
+        # FileVault on, the person at the console after the restart: on ms1 it is the person's step.
         from relay.config import loads
         from relay.drivers import RealDriver
         cfg = loads(DEFAULT_CONFIG)
@@ -1078,9 +1080,10 @@ class RestartWithApply(unittest.TestCase):
         self.assertNotIn("would_restart", RealDriver("rack1", cfg).apply_updates())
         calls = []
         d = RealDriver("ms1", cfg, dry_run=False, priv=["echo"])
+        d.manager = "macos"
         d._priv = lambda sub, timeout: calls.append(sub) or {"ok": True}
-        d.apply_updates()
-        self.assertEqual(calls, ["apply-restart"])
+        out = d.apply_updates()
+        self.assertEqual((calls, out["person_step"]), ([], True))
 
     def test_the_agent_is_told_not_to_reboot_ms1(self):
         clock = SimClock()

@@ -535,6 +535,9 @@ class SimDriver:
     def status(self) -> Dict[str, Any]:
         return self.world.status(self.machine)
 
+    def done(self) -> Dict[str, Any]:
+        return {"ok": True}
+
     def check(self, target: str, service: Optional[str] = None) -> Dict[str, Any]:
         return self.world.check(self.machine, target, service)
 

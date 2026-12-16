@@ -10,7 +10,8 @@ model call and decision is stored, and every run ends with a report page.
 
 **Status:** milestones 2 (hub, channel and rules), 3 (agents on simulated machines with a scripted
 model), 4 (Qwen agents on simulated patch days: 51 runs in four batches, see
-[docs/SIM-FINDINGS.md](docs/SIM-FINDINGS.md)) and 5 (live console and report page) are done, and milestone 1 is measured: Qwen4-35B-A3B in 16.7 GB
+[docs/SIM-FINDINGS.md](docs/SIM-FINDINGS.md)) 5 (live console and report page) and 6 (relay-priv: real updates applied, checked and rolled back on two
+throwaway containers, see [docs/RELAY-PRIV.md](docs/RELAY-PRIV.md)) are done, and milestone 1 is measured: Qwen4-35B-A3B in 16.7 GB
 on ms1, about 100 tok/s alone and 34 tok/s each with five agents, 95% valid actions in JSON mode
 ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)). See [docs/PLAN.md](docs/PLAN.md) for the patch-day plan and [docs/DESIGN.md](docs/DESIGN.md)
 for the protocol and the rules.
@@ -22,7 +23,7 @@ for the protocol and the rules.
 | relay hub (`relay serve`) | ms1 | The channel's HTTP API and rules, the SQLite log, the model queue, the console page, the report generator, and the only reader of LabMon |
 | Model server | ms1 | [oMLX](https://github.com/jundot/omlx) serving Qwen4-35B-A3B (oQ3e) behind an OpenAI-compatible endpoint. Only the hub calls it |
 | relay agent (`relay agent --machine NAME`) | Each machine | The agent loop: one schema-checked action per model turn, through an allowlist |
-| relay-priv | Each machine, owned by root | The only way an agent gets root: `list`, `apply` (`apply-restart` on ms1: the install ends in a restart), `reboot`, `rollback`, `status` |
+| relay-priv | Each Linux machine, owned by root | The only way an agent gets root: `list`, `stage`, `apply`, `rollback`, `reboot`, `status`, `done`, each allowed by one exact sudoers line. It stages verified copies of the installed versions before it changes anything ([docs/RELAY-PRIV.md](docs/RELAY-PRIV.md)). On ms1 (macOS) the person installs the updates and restarts |
 | relay bridge | The person's Mac | Stages approvals in Tabby; nothing runs until the person presses Enter |
 
 [LabMon](https://github.com/FakeZhiyuanLi/LabMon) is not changed. relay reads it through its `labmon`
