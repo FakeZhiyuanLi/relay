@@ -73,6 +73,7 @@ done
 
 WORK=$(mktemp -d)  # root's, mode 0700: nobody else can change what is shown and installed
 trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT TERM HUP  # so the cleanup above runs in every sh (dash skips EXIT on a signal)
 cp "$SRC" "$WORK/relay-priv"
 COPY=$WORK/relay-priv
 head -1 "$COPY" | grep -qx '#!/usr/bin/python3 -I' || die "unexpected first line in $SRC"
