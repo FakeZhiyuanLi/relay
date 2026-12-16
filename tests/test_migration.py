@@ -509,3 +509,81 @@ class Liveness(unittest.TestCase):
                                                          "data": {"service": "env-faas"}, "body": "moved"})
         self.assertNotIn("run start_service", str(out))
         self.assertEqual(len(ag.ch.state()["service_checks"]), 1)
+
+
+class SecondReview(unittest.TestCase):
+    """The second review: no loop the person cannot end, no duplicate Helps, no reboot that skips the rules."""
+
+    def setUp(self):
+        Liveness.setUp(self)
+
+    helps = Liveness.helps
+
+    def open_help(self, reason, ch=None):
+        st = (ch or self.ch).referee.state
+        return [hid for (r, _), hid in st.open_helps.items() if r == reason]
+
+    def late_move(self, svc="env-faas", frm="rack2", to="rack-laptop", back=False):
+        self.s.ok(frm, "move_back" if back else "move_service", data={"service": svc} if back else {"service": svc, "to": to})
+        self.clock.advance(601)
+        return [m for m in of_type(self.ch.tick(), "help") if m["data"]["reason"] == "move"][0]
+
+    def test_a_move_the_person_dropped_is_not_tried_again(self):
+        h = self.late_move()
+        out = self.s.ok("person", "answer", re=h["id"], data={"decision": "skip"}, body="Drop it.")
+        # Now no machine can take env-faas: the person decides about rack2's slot.
+        self.assertIn(("services_held", "held"), self.helps(out["derived"]))
+        out = self.s.refused("rack2", "move_service", "move_failed", data={"service": "env-faas", "to": "rack-laptop"})
+        self.assertIn("dropped", out["message"]["body"])
+
+    def test_a_dropped_move_home_asks_the_person_about_the_service_away(self):
+        Rules.push(self)
+        self.s.patch("rack2")
+        h = self.late_move(back=True)
+        out = self.s.ok("person", "answer", re=h["id"], data={"decision": "skip"}, body="Drop it.")
+        self.assertIn(("services_away", "away"), self.helps(out["derived"]))
+        self.s.refused("rack2", "move_back", "move_failed", data={"service": "env-faas"})
+
+    def test_a_rollback_after_a_passed_check_obeys_the_service_rules(self):
+        Rules.push(self)
+        self.s.patch("rack2")
+        # rack2 is done; once env-faas is home it may not roll back (go down) without the person's decision.
+        ch, s = self.ch, self.s
+        s.ok("rack2", "move_back", data={"service": "env-faas"})
+        out = s.ok("rack2", "service_moved", data={"service": "env-faas"})
+        req = of_type(out["derived"], "check_request")[0]
+        s.ok(req["to"][0], "check_result", re=req["id"],
+             data={"machine": "rack2", "service": "env-faas", "pass": True, "evidence": {"env-faas": "ok"}})
+        self.assertEqual(ch.state()["services"]["env-faas"]["host"], "rack2")
+        s.refused("rack2", "rollback", "services_held", body="a neighbour found a breakage")
+
+    def test_a_services_wait_ends_with_one_new_help(self):
+        cfg = loads(SVC.replace('name = "rack-laptop"\ncapacity = 2', 'name = "rack-laptop"\ncapacity = 1'))
+        ch = channel(cfg, clock=self.clock)
+        s = Script(ch)
+        s.scheduled_and_approved(ORDER2)
+        s.refused("rack2", "going_down", "services_held")
+        s.ok("person", "answer", re=self.open_help("services_held", ch)[0], data={"decision": "wait"}, body="Wait.")
+        self.clock.advance(901)
+        new = [m for m in of_type(ch.tick(), "help") if m["data"]["reason"] == "services_held"]
+        self.assertEqual(len(new), 1)
+        s.ok("person", "answer", re=new[0]["id"], data={"decision": "down"}, body="Let it go down.")
+
+    def test_a_services_away_help_is_moot_once_the_service_goes_home(self):
+        Rules.push(self)
+        self.s.patch("rack2")
+        self.clock.advance(901)
+        h = [m for m in of_type(self.ch.tick(), "help") if m["data"]["reason"] == "services_away"][0]
+        self.s.ok("rack2", "move_back", data={"service": "env-faas"})
+        self.assertNotIn(h["id"], self.ch.state()["help_open"])
+
+    def test_the_slot_deadline_waits_for_services_only_a_few_times(self):
+        self.s.ok("rack2", "move_service", data={"service": "env-faas", "to": "rack-laptop"})
+        seen = []
+        for _ in range(12):
+            self.clock.advance(601)
+            seen += self.ch.tick()
+            for m in of_type(seen, "help"):
+                if m["data"]["reason"] == "move" and m["id"] in self.ch.state()["help_open"]:
+                    self.s.ok("person", "answer", re=m["id"], data={"decision": "wait"}, body="Wait.")
+        self.assertIn(("timeout", "slot"), self.helps(seen))

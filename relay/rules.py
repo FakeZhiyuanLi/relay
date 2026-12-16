@@ -669,7 +669,7 @@ class Referee(ServiceRules):
         # A rollback after a passed check (a neighbour found the breakage later) takes the machine
         # down again, so it obeys the same rule as going_down.
         if p != DOWN:
-            return self._one_down(m, msg["re"])
+            return self._check_services_down(m, msg["re"]) or self._one_down(m, msg["re"])
         return None
 
     def _check_check_result(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -899,9 +899,17 @@ class Referee(ServiceRules):
             if s.timeouts[mid]["kind"] == "slot" and m in s.phase and s.phase[m] == PENDING:
                 hold = job_hold(self.cfg, m, self.expected_minutes(m), msg["ts"])
                 if hold is None and self.services_blocking_slot(m):
-                    # Waiting for services to move (or for the person's decision on them): not late either.
+                    # Waiting for services to move (or for the person's decision on them): not late either, a few
+                    # times; after that the person gets the usual slot Help.
                     s.timeouts[mid]["held"] = True
+                    s.slot_holds[m] = s.slot_holds.get(m, 0) + 1
                     self._expect(msg, "slot", {m}, ("going_down",), self.cfg.rules.slot_within_s, m)
+                elif hold is None:
+                    # A slot Help from before that no longer applies (say, it was blocked and is not now) would hide
+                    # this one: it is moot, and the timeout asks afresh.
+                    hid = s.open_helps.get(("timeout", f"{m}:slot"))
+                    if hid is not None and not self._help_current(s.helps.get(hid) or {}):
+                        s.moot_helps[s.open_helps.pop(("timeout", f"{m}:slot"))] = f"{m}'s slot changed"
                 elif hold is not None:
                     # Held by a job window that began after the slot opened: not late, its deadline moves.
                     s.timeouts[mid]["held"] = True
@@ -1166,7 +1174,7 @@ class Referee(ServiceRules):
         if mtype == "timeout":
             out.extend(self._react_timeout(msg))
         if s.svc:
-            out.extend(self._react_service(msg))
+            out.extend(self._react_service(msg, asked=any(d["type"] == "help" for d in out)))
         if mtype == "answer":
             info = s.helps.get(msg["re"]) or {}
             m = info.get("machine")

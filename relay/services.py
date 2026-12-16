@@ -30,16 +30,19 @@ SERVICE_RACE_RULES = {"services_held", "moves_open", "capacity", "move_target", 
                       "no_move_pending"}
 # Deadlines of service states: timeout kinds handled here.
 SERVICE_TIMEOUTS = ("move", "service_check", "svc_recheck", "return", "stray", "held", "away")
+# A slot's deadline waits for moving services this many times; after that the person gets the usual slot Help.
+MAX_SLOT_HOLDS = 3
 
 
 def init_service_state(state: Any, cfg: Any) -> None:
     state.svc = {s.name: {"home": s.home, "host": s.home, "size": s.size, "movable": s.movable, "move": None,
-                          "stray": None, "failed_on": [], "left": False} for s in cfg.services}
+                          "stray": None, "failed_on": [], "declined": [], "left": False} for s in cfg.services}
     state.moves: Dict[int, Dict[str, Any]] = {}  # move id (the move_service or move_back message) -> record
     state.service_checks: Dict[int, Dict[str, Any]] = {}  # check_request id -> {machine, service, checker, move, open}
     state.waivers: Dict[str, List[str]] = {}  # machine -> services the person let go down with it in its slot
     state.held_wait: Dict[str, float] = {}  # machine -> until when the person asked to wait (no new Help)
     state.away_wait: Dict[str, float] = {}  # home -> until when the person asked to wait about services it cannot take back
+    state.slot_holds: Dict[str, int] = {}  # machine -> how often its slot deadline waited for services
 
 
 class ServiceRules:
@@ -94,6 +97,12 @@ class ServiceRules:
                 out.append(name)
         return out
 
+    def not_again(self, name: str) -> List[str]:
+        """Machines this service does not move to again today: it failed its check there, or the person dropped a
+        move of it there."""
+        v = self.state.svc[name]
+        return v["failed_on"] + v["declined"]
+
     def open_moves(self) -> List[int]:
         return sorted(mid for mid, mv in self.state.moves.items() if mv["open"])
 
@@ -113,7 +122,7 @@ class ServiceRules:
         """Services away whose home is released and can take them back: they go home before anything else."""
         s = self.state
         return sorted(n for n, v in s.svc.items() if self._away(n) and self._home_released_up(v["home"])
-                      and v["home"] not in v["failed_on"])
+                      and v["home"] not in self.not_again(n))
 
     def stuck_away(self) -> List[str]:
         """Services away whose home is released but cannot take them back (it failed there, or it is down or
@@ -121,7 +130,7 @@ class ServiceRules:
         s = self.state
         return sorted(n for n, v in s.svc.items() if self._away(n)
                       and (s.phase[v["home"]] in ("done", "skipped"))
-                      and (v["home"] in v["failed_on"] or not self._home_released_up(v["home"])))
+                      and (v["home"] in self.not_again(n) or not self._home_released_up(v["home"])))
 
     def service_blockers(self) -> List[str]:
         """What keeps every machine from going down now (moves_open), in words."""
@@ -156,7 +165,7 @@ class ServiceRules:
         """Machines that could take the service now (room, phase, not failed there today)."""
         v = self.state.svc[name]
         return [t for t in self.names if self._target_problem(name, t) is None and self.room_for(name, t) >= v["size"]
-                and t not in v["failed_on"]]
+                and t not in self.not_again(name)]
 
     def services_away(self, home: str) -> List[str]:
         s = self.state
@@ -185,7 +194,7 @@ class ServiceRules:
         for name, v in s.svc.items():
             mv = s.moves.get(v["move"]) if v["move"] else None
             out[name] = {"home": v["home"], "host": v["host"], "size": v["size"], "movable": v["movable"],
-                         "stray": v["stray"], "left": v["left"], "failed_on": list(v["failed_on"]),
+                         "stray": v["stray"], "left": v["left"], "failed_on": self.not_again(name),
                          "returning": name in ret, "stuck": name in stuck,
                          "move": None if mv is None else {"id": mv["id"], "kind": mv["kind"], "from": mv["from"],
                                                           "to": mv["to"], "moved": mv["moved_id"] is not None}}
@@ -226,6 +235,9 @@ class ServiceRules:
             return Refusal("move_target", why, msg["re"])
         if to in v["failed_on"]:
             return Refusal("move_failed", f"{name} failed its check on {to} today; choose another machine", msg["re"])
+        if to in v["declined"]:
+            return Refusal("move_failed", f"the person dropped a move of {name} to {to} today; choose another machine",
+                           msg["re"])
         if self.room_for(name, to) < v["size"]:
             kept = self.home_reserve(to)
             return Refusal("capacity", f"{to} has room for {max(self.room_for(name, to), 0)} of {self.capacity(to)} "
@@ -260,8 +272,9 @@ class ServiceRules:
         if not self._home_released_up(me):
             return Refusal("move_target", f"{name} goes back after {me}'s own check passes ({me} is {s.phase[me]})",
                            msg["re"])
-        if me in v["failed_on"]:
-            return Refusal("move_failed", f"{name} failed its check on {me} today", msg["re"])
+        if me in self.not_again(name):
+            return Refusal("move_failed", f"{name} does not move to {me} again today (its check failed there, or the "
+                           "person dropped that move)", msg["re"])
         if self.room_for(name, me) < v["size"]:
             return Refusal("capacity", f"{me} has room for {max(self.room_for(name, me), 0)} of {self.capacity(me)} "
                            f"environments; {name} needs {v['size']}", msg["re"], {"room": max(self.room_for(name, me), 0)})
@@ -360,7 +373,7 @@ class ServiceRules:
                             "from": v["host"], "to": to, "moved_id": None, "check_id": None, "reasks": 0, "open": True,
                             "result": None, "asked_ts": msg["ts"], "by": msg["from"]}
             v["move"] = mid
-            self._close_helps(name, ("away",), f"{name} is moving")
+            self._moot_away_helps(v["home"])
             self._expect(msg, "move", {to}, ("service_moved",), self.cfg.rules.check_within_s, name, loose=False)
         elif mtype == "service_moved":
             v = s.svc[name]
@@ -407,6 +420,13 @@ class ServiceRules:
                 # The rollback is expected from the owner of the host the service never left.
                 self._expect(msg, "stray", {v["host"]}, ("move_back",), self.cfg.rules.back_within_s, name, loose=False)
 
+    def _moot_away_helps(self, home: str) -> None:
+        """A services_away Help whose services no longer wait (one is moving, or all are home) is moot."""
+        s = self.state
+        hid = s.open_helps.get(("services_away", f"{home}:away"))
+        if hid is not None and not self._help_current_service(s.helps.get(hid) or {}):
+            s.moot_helps[s.open_helps.pop(("services_away", f"{home}:away"))] = "its services are moving or home"
+
     def _sync_service_deadlines(self, msg: Dict[str, Any]) -> None:
         """After every message: a released home with services to take back has a return deadline; one with none
         has no deadline. Called at the end of apply."""
@@ -414,6 +434,8 @@ class ServiceRules:
         if not s.svc:
             return
         homes = {s.svc[n]["home"] for n in self.returning()}
+        asked = {h for h in homes if ("services_away", f"{h}:away") in s.open_helps}
+        homes -= asked  # the person is deciding about them: no new deadline until then
         for e in s.expectations.values():
             if not e.closed and e.key[1] == "return" and e.machine not in homes:
                 e.closed = True
@@ -429,6 +451,8 @@ class ServiceRules:
             mv = s.moves[v["move"]]
             mv["open"] = False
             mv["result"] = "cancelled"
+            if mv["to"] not in v["declined"]:
+                v["declined"].append(mv["to"])  # not that machine again today: the person said so
             for rid, r in s.service_checks.items():
                 if r["open"] and r["move"] == mv["id"]:
                     r["open"] = False
@@ -458,7 +482,7 @@ class ServiceRules:
             return req
         return self._move_help(mv, re_id, f"Nobody is left to check {mv['service']} on {mv['to']}.")
 
-    def _react_service(self, msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _react_service(self, msg: Dict[str, Any], asked: bool = False) -> List[Dict[str, Any]]:
         from .rules import PERSON
         s = self.state
         out: List[Dict[str, Any]] = []
@@ -476,7 +500,7 @@ class ServiceRules:
                     req = self._service_check_request(mv, msg["id"])
                     if req is not None:
                         out.append(req)
-        if not any(d["type"] == "help" for d in out):
+        if not asked and not any(d["type"] == "help" for d in out):
             # Whenever nothing is moving, a slot holder that no machine can relieve goes to the person, and so do
             # services that cannot go home (unless the person said wait about them).
             slot = self.open_slot()
@@ -633,8 +657,9 @@ class ServiceRules:
                 s.away_wait[home] = msg["ts"] + self.cfg.rules.overdue_wait_s
                 self._expect(msg, "away", {home}, ("move_back",), self.cfg.rules.overdue_wait_s, home, loose=False)
             else:
-                self._expect(msg, "return", {info["machine"]}, ("move_back",), self.cfg.rules.overdue_wait_s,
-                             info["machine"], loose=False)
+                home = info["machine"]
+                self._close(lambda e: e.key[1] == "return" and e.machine == home)
+                self._expect(msg, "return", {home}, ("move_back",), self.cfg.rules.overdue_wait_s, home, loose=False)
             return True
         return False
 
@@ -660,6 +685,8 @@ class ServiceRules:
         """The slot holder waits for services (anything moving or going home, or the person's decision on its own
         services): its slot deadline waits too, as for a job window."""
         s = self.state
+        if s.slot_holds.get(m, 0) >= MAX_SLOT_HOLDS:
+            return False
         return bool(s.svc) and (bool(self.service_blockers()) or ("services_held", f"{m}:held") in s.open_helps
                                  or s.held_wait.get(m, 0.0) > s.last_ts)
 

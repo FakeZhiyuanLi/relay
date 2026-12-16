@@ -41,7 +41,7 @@ command and adds one note per run.
 ## Running it
 
 ```sh
-python3 -m unittest discover -s tests -v          # 120+ tests, no model needed
+python3 -m unittest discover -s tests -v          # 330+ tests, no model needed
 python3 -m relay sim --scenario rsync-break        # a simulated patch day, scripted model
 python3 -m relay --config relay.toml sim --scenario clean --model llm   # the same with the model
 python3 -m relay sim --scenario stubborn --report reports/   # also write the run's report page
@@ -49,7 +49,9 @@ python3 -m relay --config relay.toml serve      # the hub; the console is at /co
 ```
 
 Scenarios: `clean`, `backup-window`, `rsync-break`, `slot-clash`, `stale-status`, `crash-mid-reboot`,
-`stubborn`.
+`stubborn`, `lost-machine`, and three where services move to another machine during their home's slot so they
+stay up: `service-migration`, `migration-capacity`, `migration-fails` (simulation only; see Services in
+[docs/DESIGN.md](docs/DESIGN.md)).
 
 ## License
 

@@ -1,4 +1,4 @@
-# Service migration: revised design (after the critique in crit.txt)
+# Service migration: design (revised after its critique; the build and its review changed the details in docs/DESIGN.md, which is the contract)
 
 ## World semantics (sim.py)
 - A service has instances: host -> state (copying until t, ready, broken), and an `active` host (where its
@@ -65,7 +65,7 @@ to owner}); `check_result` with data.service and data.machine (the host). Their 
 | Scenario | Setup | Expected |
 | --- | --- | --- |
 | service-migration | rack2: env-faas (local, 3 min); rack-laptop: env-diayn (local, 3 min); capacity 2 each | 2 pushes, 2 returns, downtime 0 |
-| migration-capacity | rack2: env-faas, env-ci; rack-laptop: env-diayn, env-web (all local, 1 each); capacity 2 each; vps1 capacity 1 (spare) | rack2 tries rack-laptop first (capacity), moves env-faas to vps1; env-ci has no room: Help, down; rack-laptop: env-diayn to vps1, env-web: Help, down. Downtime only env-ci and env-web, planned |
+| migration-capacity | rack2: env-faas, env-ci; rack-laptop: env-diayn, env-web (all local, 1 each); capacity 2 each; vps1 capacity 1 (spare) | rack2 tries rack-laptop first (capacity), moves env-ci to vps1 (services in name order); env-faas has no room: Help, down; rack-laptop: env-diayn to vps1, env-web: Help, down. Downtime only env-faas and env-web, planned |
 | migration-fails | as service-migration + env-faas breaks on rack-laptop | the check fails, move_back (rollback), retry refused (move_failed), Help, down; env-faas planned downtime only |
 
 ## Measures

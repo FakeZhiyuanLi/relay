@@ -129,8 +129,8 @@ class ScriptedModel:
                 return _answer("wait", {"seconds": 300}, f"My slot starts at {current_start} UTC as agreed.")
             if ctx.get("job_hold"):
                 return _answer("wait", {"seconds": 600}, f"My slot would reach {ctx['job_hold'][0]}; I start after it.")
-            if st.get("services") and self._held(ctx):
-                return _answer("wait", {"seconds": 300}, "My services still hold me; the person decides.")
+            if st.get("services") and (self._held(ctx) or st.get("service_blockers")):
+                return _answer("wait", {"seconds": 300}, "Services still move or hold me; I wait.")
             return _post("going_down", body=f"{me} starts its slot.", why="My slot is open.")
 
         return _answer("wait", {"seconds": 60}, "Nothing to do yet.")

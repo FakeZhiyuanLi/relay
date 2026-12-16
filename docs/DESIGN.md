@@ -200,7 +200,8 @@ to check the service there (`check_request` with `kind: service`); a passing `ch
 `data.service` moves the service's host, and only then does its traffic switch. Service checks are separate
 from machine checks: they never change a machine's phase. After its own check passes, the home takes its
 services back with `move_back`, the same steps in the other direction; the channel expects that within
-`check_within_s`.
+`check_within_s`. A home that the person skipped while it was up runs, unpatched, and may take its services back
+too.
 
 A copy that fails its check leaves the service where it was: it never stopped serving. The host's owner
 posts `move_back` to roll the copy back before anything is patched, and the service may not move to that
@@ -219,16 +220,32 @@ machine again that day.
 | `no_move_pending` | `service_moved`, or a service check result, with no matching open move or request. Not a round |
 
 `move_back` and `service_moved` are lifecycle messages: never refused for the budget or the round limit.
-When the open slot's machine is held and no machine has room for one of its services (and nothing is moving),
-the channel asks the person (`services_held`): `down` lets those services go down with the machine for its
-slot, `wait` asks again later, `skip` skips the slot. A move whose target does not report in time, or whose
-check nobody posts (after re-asking other checkers), asks the person (`move`: `wait` or `skip`, which drops
-the move); a home that does not take its services back asks too (`services_away`: `wait`, or `skip` to leave
-them where they are). A rollback of a machine is never held: a broken machine is fixed first, and its
-services' downtime is measured as such.
+
+Every state that is not settled has a deadline or a Help, so a day never stops in silence:
+
+- An open move: the target reports within `check_within_s`; its check is asked of a third machine and, if
+  nobody answers, of another one, at most three more times. Then the person decides (`move`: `wait` asks
+  again, `skip` drops the move and stops the copy). A service does not move again today to a machine where the
+  person dropped a move of it, as for a machine where it failed its check; a dropped move home leaves the
+  service away, and the person decides about it (`services_away`).
+- A failed copy: the host's owner rolls it back within `back_within_s`; then the person (`skip` drops it).
+- A service waiting to go home: its home (done, or skipped while up) takes it back within `check_within_s`;
+  then the person (`services_away`: `wait`, or `skip` to leave it where it runs today).
+- A service that cannot go home (its copy failed there, or the home is down or lost): the person at once
+  (`services_away`).
+- A slot whose machine is held by a service no machine has room for, while nothing moves: the person
+  (`services_held`: `down` lets those services go down with the machine for its slot, `wait` asks again after
+  `overdue_wait_s`, `skip` skips the slot).
+
+While services move, or the person decides about the slot holder's services, the slot deadline waits, as it
+does for a job window, at most three times; then the person gets the usual slot Help. A rollback after a passed
+check takes the machine down again, so it obeys the same service rules as `going_down`. A machine the person skipped while it still holds a service is not rebooted. A
+rollback of a machine is never held: a broken machine is fixed first, and its services' downtime is measured
+as such.
 
 The agent's view shows `services` (home, host, open move, failed copy), `room` (environments a push may use per
-machine), `your_slot_waits_for_services` and `service_todo`, a few concrete next steps. `check` takes an
+machine), `your_slot_waits_for_services`, `services_moving` (what keeps every machine from going down) and
+`service_todo`, a few concrete next steps. `check` takes an
 optional `service`, and a check result for a service is filled from a check of that service on that host.
 
 ## Agent turns
