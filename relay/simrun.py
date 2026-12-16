@@ -24,7 +24,7 @@ from .channel import Channel
 from .config import Config, loads
 from .llm import ModelError
 from .protocol import PERSON
-from .sim import SCENARIOS, SimDriver, SimService, SimWorld, homelab, homelab_jobs, scenario_faults
+from .sim import SCENARIOS, SERVICE_SCENARIOS, SimDriver, SimService, SimWorld, homelab, homelab_jobs, scenario_faults
 from .store import Store
 
 # 2026-12-19 05:30 UTC: early enough that rack1's 06:15 backup pull matters.
@@ -80,6 +80,70 @@ needs = ["vps1"]
 at_utc = "06:15"
 minutes = 9
 """
+
+def _sync_services(world: SimWorld, channel: Channel) -> None:
+    """Traffic follows the channel: a confirmed host serves, and copies it no longer allows stop."""
+    if not world.services:
+        return
+    ref = channel.referee
+    allowed = {}
+    for name, v in ref.state.svc.items():
+        hosts = {v["host"]}
+        if v["stray"]:
+            hosts.add(v["stray"])
+        if v["move"]:
+            hosts.add(ref.state.moves[v["move"]]["to"])
+        allowed[name] = {"host": v["host"], "hosts": sorted(hosts)}
+    world.sync_services(allowed)
+
+
+def services_result(world: SimWorld, channel: Channel) -> Dict[str, Any]:
+    """Per service: downtime (by cause) from the world, and its moves from the channel."""
+    st = channel.referee.state
+    out = world.services_summary()
+    for name, v in out.items():
+        moves = [mv for mv in st.moves.values() if mv["service"] == name]
+        v["moves"] = {k: sum(1 for mv in moves if mv["kind"] in ("push", "back") and mv["result"] == k)
+                      for k in ("moved", "failed", "cancelled")}
+        v["moves"]["requested"] = sum(1 for mv in moves if mv["kind"] in ("push", "back"))
+        v["moves"]["back"] = sum(1 for mv in moves if mv["kind"] == "back" and mv["result"] == "moved")
+        v["moves"]["rolled_back"] = sum(1 for mv in moves if mv["kind"] == "rollback")
+        sv = st.svc.get(name) or {}
+        v["channel_host"] = sv.get("host")
+        v["let_down"] = sorted(m for m, names in st.waivers.items() if name in names)
+    return out
+
+
+def _with_capacity(text: str, caps: Dict[str, int]) -> str:
+    for name, cap in caps.items():
+        text = text.replace(f'name = "{name}"\n', f'name = "{name}"\ncapacity = {cap}\n', 1)
+    return text
+
+
+def _service(name: str, home: str, size: int = 1, copy_minutes: int = 3, movable: bool = True) -> str:
+    return (f'\n[[service]]\nname = "{name}"\nhome = "{home}"\nsize = {size}\ndata = "local"\n'
+            f'copy_minutes = {copy_minutes}\nmovable = {"true" if movable else "false"}\n')
+
+
+# The service scenarios: rack2 runs Incus environments and rack-laptop Podman environments, at most 2 active on
+# each. The order is fixed (rack2, rack-laptop, then ms1 last), so each scenario measures one thing.
+_FIXED_ORDER = 'approve_within_s = 3600\nlast_slots = ["rack2", "rack-laptop", "ms1"]'
+SERVICE_CONFIGS = {
+    "service-migration": _with_capacity(DEFAULT_CONFIG.replace("approve_within_s = 3600", _FIXED_ORDER),
+                                         {"rack2": 2, "rack-laptop": 2})
+    + _service("env-faas", "rack2") + _service("env-diayn", "rack-laptop"),
+    # Both full; vps1 has room for one environment (a spare), so one of each pair moves and one cannot.
+    "migration-capacity": _with_capacity(DEFAULT_CONFIG.replace("approve_within_s = 3600", _FIXED_ORDER),
+                                          {"rack2": 2, "rack-laptop": 2, "vps1": 1})
+    + _service("env-faas", "rack2") + _service("env-ci", "rack2")
+    + _service("env-diayn", "rack-laptop") + _service("env-web", "rack-laptop"),
+}
+SERVICE_CONFIGS["migration-fails"] = SERVICE_CONFIGS["service-migration"]
+
+
+def scenario_config_text(scenario: str) -> str:
+    return SERVICE_CONFIGS.get(scenario, DEFAULT_CONFIG)
+
 
 HUB_MACHINE = "ms1"  # when it is down, the channel and the model are down for everyone
 
@@ -161,8 +225,11 @@ def default_decision(help_msg: Dict[str, Any], state: Dict[str, Any], earlier: i
     `earlier` is how many answers the person already gave about the same machine and the same kind of delay.
     """
     data = help_msg.get("data") or {}
-    if help_msg.get("from") != "channel" or data.get("reason") not in ("overdue", "timeout", "no_checker"):
+    if help_msg.get("from") != "channel" or data.get("reason") not in (
+            "overdue", "timeout", "no_checker", "services_held", "move", "services_away"):
         return None
+    if data.get("reason") == "services_held":
+        return "down"  # no machine has room: the service goes down with its machine for the slot
     if data.get("blocked_by"):
         return "skip"
     if earlier == 0:
@@ -272,7 +339,11 @@ class AutoPerson:
                 if decision is not None:
                     mins = int(self.channel.cfg.rules.overdue_wait_s // 60)
                     who = (m["data"] or {}).get("machine") or "it"
-                    if decision == "skip":
+                    if decision == "down":
+                        body = f"Let {', '.join((m['data'] or {}).get('services') or [])} go down with {who} during its slot."
+                    elif decision == "skip" and (m["data"] or {}).get("reason") in ("move", "services_away"):
+                        body = f"Leave it: {who} stays where it is today."
+                    elif decision == "skip":
                         body = f"Skip {who} for today: its slot is released."
                     elif (m["data"] or {}).get("kind") == "check":
                         body = f"Ask for {who}'s check again."
@@ -323,6 +394,7 @@ class SimResult:
     wall_seconds: float = 0.0
     stop_reason: str = ""
     events: List[Dict[str, Any]] = field(default_factory=list)
+    services: Dict[str, Any] = field(default_factory=dict)  # per service: downtime, moves, where it ended
 
     def to_dict(self) -> Dict[str, Any]:
         return dict(self.__dict__)
@@ -354,7 +426,8 @@ def run_sim(
     """
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario}; choose from {', '.join(SCENARIOS)}")
-    cfg = cfg or loads(DEFAULT_CONFIG)
+    cfg_text = scenario_config_text(scenario)
+    cfg = cfg or loads(cfg_text)
     clock = SimClock()
     world = SimWorld(homelab(clock), clock, scenario_faults(scenario), homelab_jobs(cfg))
     for mc in cfg.machines:
@@ -366,7 +439,7 @@ def run_sim(
                                      copy_s=sc.copy_minutes * 60.0))
     store = store or Store(":memory:")
     run = run or f"sim-{scenario}"
-    channel = Channel(cfg, store, run, clock=clock, config_text=DEFAULT_CONFIG)
+    channel = Channel(cfg, store, run, clock=clock, config_text=cfg_text)
     person = AutoPerson(channel)
     restarts: List[str] = []
     rng = random.Random(seed) if seed is not None else None
@@ -388,6 +461,7 @@ def run_sim(
             world.tick()
             if _hub_up(world):  # deadlines are the channel's: they pass when it runs again
                 channel.tick()
+            _sync_services(world, channel)
             progressed = False
             live: List[str] = []
             for m in cfg.names:
@@ -473,10 +547,12 @@ def run_sim(
                     carry_out(m, agents[m].finish(decision), before)
             if _hub_up(world) and person.act():
                 progressed = True
+            _sync_services(world, channel)
             st = channel.referee.state
             if on_round:
                 on_round(steps, clock(), dict(st.phase))
-            if st.stopped or all(p in ("done", "skipped") for p in st.phase.values()):
+            if st.stopped or (all(p in ("done", "skipped") for p in st.phase.values())
+                              and channel.referee.services_settled()):
                 break
             worst = max(streak.items(), key=lambda kv: kv[1], default=("", 0))
             if worst[1] >= max_model_errors:
@@ -546,7 +622,8 @@ def summarize(scenario: str, run: str, channel: Channel, store: Store, steps: in
     st = channel.referee.state
     by_type = Counter(m["type"] for m in msgs)
     refused = Counter(m["data"].get("rule") for m in msgs if m["type"] == "refused")
-    done = all(p == "done" for p in st.phase.values())
+    settled = channel.referee.services_settled()
+    done = all(p == "done" for p in st.phase.values()) and settled
     partial = not done and all(p in ("done", "skipped") for p in st.phase.values())
     outcome = "done" if done else ("partial" if partial else ("stopped" if st.stopped else "incomplete"))
     span = (msgs[-1]["ts"] - SIM_START) if msgs else 0.0
@@ -574,6 +651,7 @@ def summarize(scenario: str, run: str, channel: Channel, store: Store, steps: in
         jobs_reboot_only={j.name: j.result_reboot_only or "pending" for j in world.jobs},
         skipped=sorted(m for m, p in st.phase.items() if p == "skipped"),
         events=world.events,
+        services=services_result(world, channel) if world.services else {},
     )
 
 

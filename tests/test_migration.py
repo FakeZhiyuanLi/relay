@@ -166,7 +166,7 @@ class Rules(unittest.TestCase):
         st = self.ch.state()
         self.assertEqual(st["services"]["env-faas"]["host"], "rack-laptop")
         self.assertEqual(st["phases"]["rack-laptop"], "pending")  # a service check is not a machine check
-        self.assertEqual(st["room"], {"rack2": 2, "rack-laptop": 0})
+        self.assertEqual(st["room"], {"rack2": 1, "rack-laptop": 0})  # rack2 keeps 1 for env-faas coming back
         self.s.ok("rack2", "going_down")
 
     def test_moves_need_a_host_room_and_a_target_that_can_take_it(self):
@@ -193,10 +193,10 @@ class Rules(unittest.TestCase):
         self.s.refused("rack2", "going_down", "services_held")
         self.s.refused("rack2", "move_service", "move_open", data={"service": "env-faas", "to": "rack-laptop"})
         self.s.refused("rack-laptop", "move_back", "not_host", data={"service": "env-faas"})
-        self.s.ok("rack2", "move_back", data={"service": "env-faas"})  # the rollback
+        out = self.s.ok("rack2", "move_back", data={"service": "env-faas"})  # the rollback
         self.assertIsNone(self.ch.state()["services"]["env-faas"]["stray"])
-        out = self.s.refused("rack2", "move_service", "move_failed", data={"service": "env-faas", "to": "rack-laptop"})
         helps = [d for d in out["derived"] if d["type"] == "help"]  # no machine is left with room: the person
+        self.s.refused("rack2", "move_service", "move_failed", data={"service": "env-faas", "to": "rack-laptop"})
         again = self.s.refused("rack2", "going_down", "services_held")
         self.assertEqual(of_type(again["derived"], "help"), [])  # asked once
         self.assertEqual([(h["data"]["reason"], h["data"]["services"]) for h in helps], [("services_held", ["env-faas"])])
@@ -281,6 +281,133 @@ class Rules(unittest.TestCase):
         live = self.ch.state()
         replayed = replay_state(self.ch.cfg, self.ch.store.messages("test"))
         self.assertEqual(replayed["services"], live["services"])
+
+
+class Scenarios(unittest.TestCase):
+    """The three scenarios with the scripted model: the same outcome at concurrency 1 and 5, any order."""
+
+    EXPECT = {
+        "service-migration": ({}, {"env-faas": 0.0, "env-diayn": 0.0}),
+        "migration-capacity": ({"services_held": 2}, {"env-faas": 1020.0, "env-ci": 0.0, "env-diayn": 0.0, "env-web": 1020.0}),
+        "migration-fails": ({"services_held": 1}, {"env-faas": 1020.0, "env-diayn": 0.0}),
+    }
+
+    def run_one(self, scenario, **kw):
+        from relay.scripted import ScriptedModel
+        from relay.simrun import run_sim
+        from relay.store import Store
+        store = Store(":memory:")
+        res = run_sim(scenario, lambda m: ScriptedModel(scenario), store=store, run="r", max_steps=800, **kw)
+        return res, store
+
+    def test_each_scenario_ends_as_designed(self):
+        from collections import Counter
+        for scenario, (helps, downtime) in self.EXPECT.items():
+            for kw in ({}, {"concurrency": 5, "seed": 0}, {"concurrency": 5, "seed": 1}, {"concurrency": 5}):
+                res, _ = self.run_one(scenario, **kw)
+                with self.subTest(scenario=scenario, **kw):
+                    self.assertEqual(res.outcome, "done")
+                    got = Counter(i["reason"] for i in res.interventions if i["kind"] == "answer")
+                    self.assertEqual(dict(got), helps)
+                    self.assertEqual({k: v["downtime_s"] for k, v in res.services.items()}, downtime)
+                    self.assertTrue(all(not v["away_at_end"] for v in res.services.values()))
+                    # Downtime only where the person let a service go down with its machine.
+                    for name, v in res.services.items():
+                        self.assertEqual(bool(v["downtime_s"]), bool(v["let_down"]), name)
+
+    def test_the_moves_each_scenario_makes(self):
+        res, _ = self.run_one("service-migration")
+        self.assertEqual({k: v["moves"] for k, v in res.services.items()},
+                         {n: {"moved": 2, "failed": 0, "cancelled": 0, "requested": 2, "back": 1, "rolled_back": 0}
+                          for n in ("env-faas", "env-diayn")})
+        res, _ = self.run_one("migration-fails")
+        self.assertEqual(res.services["env-faas"]["moves"],
+                         {"moved": 0, "failed": 1, "cancelled": 0, "requested": 1, "back": 0, "rolled_back": 1})
+        res, _ = self.run_one("migration-capacity")
+        self.assertEqual(res.refused.get("capacity"), 4)  # each slot tries the full machine first
+
+    def test_concurrency_one_is_exactly_repeatable_and_replays(self):
+        from relay.simrun import log_signature, scenario_config_text
+        for scenario in self.EXPECT:
+            a, sa = self.run_one(scenario)
+            b, sb = self.run_one(scenario)
+            self.assertEqual(log_signature(sa, "r"), log_signature(sb, "r"))
+            cfg = loads(scenario_config_text(scenario))
+            replayed = replay_state(cfg, sa.messages("r"))
+            self.assertEqual({k: v["host"] for k, v in replayed["services"].items()},
+                             {k: v["channel_host"] for k, v in a.services.items()})
+
+
+class Agents(unittest.TestCase):
+    def setUp(self):
+        from relay.agent import Agent
+        from relay.sim import SimDriver
+        from relay.simrun import LocalClient, scenario_config_text
+        self.clock = SimClock()
+        self.cfg = loads(scenario_config_text("service-migration"))
+        self.world = SimWorld(homelab(self.clock), self.clock, [], [])
+        for mc in self.cfg.machines:
+            self.world.machines[mc.name].capacity = mc.capacity
+        for sc in self.cfg.services:
+            self.world.add_service(SimService(sc.name, sc.home, data=sc.data, copy_s=sc.copy_minutes * 60))
+        self.ch = channel(self.cfg, clock=self.clock)
+        self.s = Script(self.ch)
+        self.s.scheduled_and_approved(["rack1", "vps1", "rack2", "rack-laptop", "ms1"])
+        self.s.patch("rack1")
+        self.s.patch("vps1")
+        self.answers = {}
+        self.agents = {m: Agent(m, self.cfg, LocalClient(self.ch, self.world, m), SimDriver(self.world, m),
+                                lambda msgs, c, m=m: self.answers[m].pop(0), clock=self.clock) for m in self.cfg.names}
+
+    def say(self, m, **act):
+        import json
+        act.setdefault("why", "test")
+        self.answers[m] = [json.dumps(act)] * 3
+        return self.agents[m].step()
+
+    def test_the_prompt_and_view_explain_services_only_when_there_are_some(self):
+        from relay.agent import Agent
+        p = self.agents["rack2"].prepare()
+        system = self.agents["rack2"].prompt(p.ctx, None)[0]["content"]
+        self.assertIn("move_service", system)
+        self.assertIn("start_service", system)
+        v = self.agents["rack2"].view(p.ctx)
+        self.assertEqual(v["your_slot_waits_for_services"], ["env-faas"])
+        self.assertFalse(v["your_slot_is_open"])
+        self.assertTrue(any(t.startswith("move env-faas out") for t in v["service_todo"]))
+        from relay.sim import SimDriver
+        from relay.simrun import LocalClient
+        plain_cfg = loads(DEFAULT_CONFIG)
+        plain = Agent("rack2", plain_cfg, LocalClient(channel(plain_cfg), self.world, "rack2"),
+                      SimDriver(self.world, "rack2"), lambda m, c: "", clock=self.clock)
+        self.assertNotIn("start_service", plain.allowed)
+        self.assertNotIn("move_service", plain.prompt(plain.prepare().ctx, None)[0]["content"])
+
+    def test_start_service_needs_a_move_and_service_moved_needs_start_service(self):
+        out = self.say("rack-laptop", action="start_service", args={"service": "env-faas"})
+        self.assertIn("no move of env-faas to rack-laptop", out.get("error", "") + str(out))
+        self.say("rack2", action="post", args={"type": "move_service", "to": ["all"],
+                                               "data": {"service": "env-faas", "to": "rack-laptop"}, "body": "move"})
+        out = self.say("rack-laptop", action="post", args={"type": "service_moved", "to": ["all"],
+                                                           "data": {"service": "env-faas"}, "body": "moved"})
+        self.assertIn("run start_service", str(out))
+        self.say("rack-laptop", action="start_service", args={"service": "env-faas"})
+        self.clock.advance(200)
+        self.world.tick()
+        self.say("rack-laptop", action="post", args={"type": "service_moved", "to": ["all"],
+                                                     "data": {"service": "env-faas"}, "body": "moved"})
+        req = self.ch.state()["service_checks"][0]
+        checker = req["checker"]
+        # A machine check of the host does not answer a service check.
+        out = self.say(checker, action="post", args={"type": "check_result", "to": ["all"],
+                                                     "data": {"machine": "rack-laptop", "pass": True}, "body": "ok"})
+        self.assertIn('run check with args {"target": "rack-laptop", "service": "env-faas"} first', str(out))
+        self.say(checker, action="check", args={"target": "rack-laptop", "service": "env-faas"})
+        self.say(checker, action="post", args={"type": "check_result", "to": ["all"],
+                                               "data": {"machine": "rack-laptop", "pass": False}, "body": "ok"})
+        msg = [m for m in self.ch.store.messages("test") if m["type"] == "check_result"][-1]
+        self.assertEqual((msg["data"]["service"], msg["data"]["pass"]), ("env-faas", True))  # the tool's verdict
+        self.assertEqual(self.ch.state()["services"]["env-faas"]["host"], "rack-laptop")
 
 
 if __name__ == "__main__":

@@ -67,6 +67,12 @@ class ScriptedModel:
                 )
             return _answer("check", {"target": target}, f"{target} is back; check it from outside.")
 
+        # 1b. Services: checks of moved copies, rollbacks, copies asked of me, taking mine back, moving mine out.
+        if st.get("services"):
+            act = self._services(ctx)
+            if act:
+                return act
+
         # 2. My own slot.
         reason = st.get("down_reason", {}).get(me)
         if phase == "down":
@@ -123,9 +129,103 @@ class ScriptedModel:
                 return _answer("wait", {"seconds": 300}, f"My slot starts at {current_start} UTC as agreed.")
             if ctx.get("job_hold"):
                 return _answer("wait", {"seconds": 600}, f"My slot would reach {ctx['job_hold'][0]}; I start after it.")
+            if st.get("services") and self._held(ctx):
+                return _answer("wait", {"seconds": 300}, "My services still hold me; the person decides.")
             return _post("going_down", body=f"{me} starts its slot.", why="My slot is open.")
 
         return _answer("wait", {"seconds": 60}, "Nothing to do yet.")
+
+    # ------------------------------------------------------------- services
+
+    def _held(self, ctx: Dict[str, Any]) -> List[str]:
+        st, me = ctx["state"], ctx["machine"]
+        waived = (st.get("waivers") or {}).get(me, [])
+        out = []
+        for name, v in sorted(st["services"].items()):
+            mv = v.get("move")
+            if v["movable"] and name not in waived and (v["host"] == me or v.get("stray") == me
+                                                         or (mv and me in (mv["to"], mv["from"]))):
+                out.append(name)
+        return out
+
+    def _services(self, ctx: Dict[str, Any]) -> Optional[str]:
+        """Deterministic from the state alone: one step at a time, services in name order."""
+        st, me, records = ctx["state"], ctx["machine"], ctx["records"]
+        svcs = st["services"]
+        last = records[-1] if records else None
+        # Checks of moved copies asked of me.
+        for r in st.get("service_checks", []):
+            if r["checker"] != me:
+                continue
+            done = [x for x in records if x["action"] == "check" and x["args"].get("target") == r["machine"]
+                    and x["args"].get("service") == r["service"] and (x.get("seen") or 0) >= r["id"]]
+            if done:
+                res = done[-1]["result"]
+                return _post("check_result", re=r["id"], body=f"{r['service']} on {r['machine']} "
+                             f"{'passes' if res['pass'] else 'FAILS'} my outside check.",
+                             data={"machine": r["machine"], "service": r["service"], "pass": bool(res["pass"]),
+                                   "evidence": res["evidence"]}, why="Report the check of the moved service.")
+            return _answer("check", {"target": r["machine"], "service": r["service"]},
+                           f"Check {r['service']} where it runs now.")
+        for name, v in sorted(svcs.items()):
+            mv = v.get("move")
+            # A copy that failed its check: roll it back first.
+            if v.get("stray") and v["host"] == me:
+                return _post("move_back", data={"service": name}, body=f"{name}'s copy on {v['stray']} failed; "
+                             f"rolling it back, it keeps running on {me}.", why="A failed move is rolled back first.")
+            # A copy asked of me.
+            if mv and mv["to"] == me and not mv["moved"]:
+                started = [x for x in records if x["action"] == "start_service" and x["args"].get("service") == name
+                           and x.get("ok") and (x.get("seen") or 0) >= mv["id"]]
+                if started:
+                    return _post("service_moved", data={"service": name}, body=f"{name} now runs on {me}.",
+                                 why="My copy is ready.")
+                return _answer("start_service", {"service": name}, f"Take {name} as asked.")
+        # Mine back, once my check passed (between slots: no machine down).
+        if ctx["my_phase"] == "done" and "down" not in st["phases"].values():
+            for name, v in sorted(svcs.items()):
+                if v["home"] == me and v["host"] != me and v["movable"] and not v.get("move") and not v.get("left") \
+                        and me not in v.get("failed_on", []):
+                    return _post("move_back", data={"service": name}, body=f"{me} is done; taking {name} back.",
+                                 why="My check passed: my service comes home.")
+        # Moving mine out when my slot is open.
+        mine = ctx["my_slot"]
+        if st["approved"] is not None and st["open_slot"] == mine and ctx["my_phase"] == "pending":
+            if any(v.get("move") for v in svcs.values()):
+                return _answer("wait", {"seconds": 60}, "A move is in flight.")
+            guests = [n for n, v in svcs.items() if v["host"] == me and v["home"] != me
+                      and st["phases"].get(v["home"]) == "done"]
+            if guests:
+                return _answer("wait", {"seconds": 60}, f"{', '.join(guests)} goes home first.")
+            waived = (st.get("waivers") or {}).get(me, [])
+            caps = {m: free for m, free in (st.get("room") or {}).items()}
+            for name, v in sorted(svcs.items()):
+                if v["host"] != me or not v["movable"] or name in waived:
+                    continue
+                tried = {(m.get("data", {}).get("attempt") or {}).get("data", {}).get("to")
+                         for m in ctx["recent"] if m["type"] == "refused"
+                         and ((m.get("data", {}).get("attempt") or {}).get("data") or {}).get("service") == name}
+                # First the machine with the most room for environments (the other environment host), even when it
+                # is full, which shows the capacity refusal; after a refusal only machines with room now.
+                cands = sorted((m for m in caps if m != me and m not in v.get("failed_on", [])
+                                and st["phases"].get(m) in ("pending", "done") and (not tried or caps[m] >= v["size"])
+                                and m not in tried),
+                               key=lambda m: (-self._capacity(st, m), m))
+                if not cands and tried:
+                    cands = sorted((m for m in caps if m != me and m not in v.get("failed_on", [])
+                                    and st["phases"].get(m) in ("pending", "done") and caps[m] >= v["size"]),
+                                   key=lambda m: (-self._capacity(st, m), m))
+                if cands:
+                    return _post("move_service", data={"service": name, "to": cands[0]},
+                                 body=f"{me}'s slot is open: moving {name} to {cands[0]}.", why="Keep it up during my slot.")
+            if self._held(ctx):
+                return _answer("wait", {"seconds": 300}, "No machine has room; the person decides.")
+        return None
+
+    @staticmethod
+    def _capacity(st: Dict[str, Any], m: str) -> int:
+        used = sum(v["size"] for v in st["services"].values() if v["host"] == m)
+        return (st.get("room") or {}).get(m, 0) + used
 
     # ------------------------------------------------------------- scenarios
 

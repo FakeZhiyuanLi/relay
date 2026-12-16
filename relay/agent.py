@@ -18,6 +18,9 @@ from .protocol import AGENT_TYPES, InvalidMessage, normalize
 from .rules import RACE_RULES, START_GRACE_S, job_hold, may_act_summary
 
 ACTIONS = ("post", "facts", "list_updates", "apply_updates", "reboot", "rollback", "check", "wait")
+# Only in runs with movable services (simulation): start a copy of a service on your own machine.
+SERVICE_ACTIONS = ("start_service",)
+SERVICE_TYPES = ("move_service", "move_back", "service_moved")
 MAX_RETRIES = 2
 CONTEXT_MESSAGES = 40
 ANSWER_KEEP = 16000  # characters of a model answer kept in invalid_answer and repaired_answer records
@@ -99,7 +102,7 @@ def parse_action(text: str) -> Dict[str, Any]:
             "unknown top-level fields: " + ", ".join(extra)
             + '; the answer has only "action", "args", "why" and "reasoning", and a message goes inside "args"'
         )
-    if obj.get("action") not in ACTIONS:
+    if obj.get("action") not in ACTIONS + SERVICE_ACTIONS:
         hint = ""
         if obj.get("action") in AGENT_TYPES:
             hint = f'; {obj["action"]} is a message type: send it with {{"action": "post", "args": {{"type": "{obj["action"]}", ...}}}}'
@@ -216,7 +219,7 @@ class Agent:
         self.driver = driver
         self.model = model
         self.clock = clock
-        self.allowed = tuple(self.me.actions) if self.me.actions else ACTIONS
+        self.allowed = tuple(self.me.actions) if self.me.actions else ACTIONS + (SERVICE_ACTIONS if cfg.services else ())
         self.inbox: List[Dict[str, Any]] = []
         self.last_id = 0
         self.records: List[Dict[str, Any]] = []
@@ -308,9 +311,68 @@ class Agent:
             "your_machine_now": ctx["status"],
             "messages_left": st["budget"] - st["sent"].get(self.machine, 0),
             "help_open": st["help_open"],
+            **(self._service_view(ctx) if self.cfg.services else {}),
         }
 
-    def _slot_open(self, ctx: Dict[str, Any], ignore_job: bool = False) -> bool:
+    # ---------------------------------------------------------------- services
+
+    def _services_held(self, st: Dict[str, Any]) -> List[str]:
+        """Movable services that keep this machine from going down (as the channel counts them)."""
+        me, out = self.machine, []
+        waived = (st.get("waivers") or {}).get(me, [])
+        for name, v in sorted((st.get("services") or {}).items()):
+            if not v["movable"] or name in waived:
+                continue
+            mv = v.get("move")
+            if v["host"] == me or v.get("stray") == me or (mv and me in (mv["to"], mv["from"])):
+                out.append(name)
+        return out
+
+    def _service_todo(self, ctx: Dict[str, Any]) -> List[str]:
+        """This agent's next steps with services, in plain words (at most a few)."""
+        st, me = ctx["state"], self.machine
+        svcs = st.get("services") or {}
+        room = st.get("room") or {}
+        todo: List[str] = []
+        for r in st.get("service_checks", []):
+            if r["checker"] == me:
+                todo.append(f"check {r['service']} on {r['machine']}: check with args {{\"target\": \"{r['machine']}\", "
+                            f"\"service\": \"{r['service']}\"}}, then post check_result with data.machine and data.service")
+        for name, v in sorted(svcs.items()):
+            mv = v.get("move")
+            if v.get("stray") and v["host"] == me:
+                todo.append(f"{name}'s copy on {v['stray']} failed its check: post move_back with data.service \"{name}\" "
+                            "(the rollback) before anything else")
+            elif mv and mv["to"] == me and not mv["moved"]:
+                todo.append(f"take {name}: run start_service with args.service \"{name}\", then post service_moved "
+                            f"with data.service \"{name}\"")
+            elif v["home"] == me and v["host"] != me and not mv and v["movable"] and not v.get("left") \
+                    and ctx["my_phase"] == "done":
+                todo.append(f"take {name} back from {v['host']}: post move_back with data.service \"{name}\", then "
+                            "start_service and service_moved")
+        if self._slot_open(ctx, ignore_job=True, ignore_services=True):
+            for name in self._services_held(st):
+                v = svcs[name]
+                if v["host"] != me or v.get("move") or v.get("stray"):
+                    continue
+                to = [m for m, free in sorted(room.items()) if m != me and free >= v["size"]
+                      and st["phases"].get(m) in ("pending", "done") and m not in v.get("failed_on", [])]
+                todo.append(f"move {name} out before going_down: move_service with data.service \"{name}\" and data.to "
+                            + (f"one of {', '.join(to)} (room shown in room)" if to else
+                               "... but no machine has room: wait for the person's decision"))
+        return todo[:6]
+
+    def _service_view(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        st = ctx["state"]
+        return {
+            "services": {n: {k: v[k] for k in ("home", "host", "move", "stray") if v.get(k) is not None or k in ("home", "host")}
+                         for n, v in sorted((st.get("services") or {}).items())},
+            "room": st.get("room") or {},
+            "your_slot_waits_for_services": self._services_held(st) or None,
+            "service_todo": self._service_todo(ctx),
+        }
+
+    def _slot_open(self, ctx: Dict[str, Any], ignore_job: bool = False, ignore_services: bool = False) -> bool:
         """Your slot is open: approved, the earlier slots are done, its agreed start (if any) has come, and no
         scheduled job your machine must stay up for would be reached by your slot."""
         st = ctx["state"]
@@ -322,6 +384,8 @@ class Agent:
         if start is not None and ctx["now"] < start - START_GRACE_S:
             return False
         if self._blocked_by(ctx):
+            return False
+        if not ignore_services and self.cfg.services and self._services_held(st):
             return False
         return ignore_job or not ctx.get("job_hold")
 
@@ -337,6 +401,22 @@ class Agent:
             return (f"apply_updates (on {self.machine} it also restarts the machine: do not reboot it yourself), "
                     "then, when your machine is up again, post back. After a rollback (step 6), do reboot if required.")
         return "apply_updates, reboot if required, then post back."
+
+    def _services_lines(self) -> str:
+        if not self.cfg.services:
+            return ""
+        return """
+Services: some machines run movable services (environments), listed in services with their home and host.
+A machine may not go down while it runs one, or one is moving to or from it, so a slot's owner first moves
+each one to a machine with room: post move_service with data.service and data.to (the machine that takes it;
+the envelope's to only lists readers). The target's agent runs start_service (args.service), then posts
+service_moved (data.service). A third agent checks it there: check with args target and service, then
+check_result with data.machine and data.service; only a passing check moves it. If that check fails, the
+agent of the machine it still runs on posts move_back (the rollback) before anything else. A check_result
+with data.service is about that service, never about your machine: do not roll back for it. After your own
+check passes, take your services back: move_back, then start_service, then service_moved. If no machine has
+room, wait: the person decides. service_todo lists your next steps; your_slot_is_open stays false while
+your_slot_waits_for_services."""
 
     def _fixed_line(self) -> str:
         """Slots the person fixed before the day (a rule the channel enforces); the reason is not given."""
@@ -387,22 +467,50 @@ class Agent:
                                                    + (f" ({what})" if what else "") + " was not delivered",
                                           "at_utc": time.strftime("%H:%M", time.gmtime(self.clock()))}})
 
+    def _started_first(self, raw: Dict[str, Any], state: Dict[str, Any]) -> None:
+        """service_moved says a copy runs here: it must follow this agent's own start_service for that move."""
+        name = (raw.get("data") or {}).get("service")
+        mv = (((state.get("services") or {}).get(name) or {}).get("move") or {})
+        if not mv or mv.get("to") != self.machine:
+            return  # the channel refuses it and says why
+        started = [r for r in self.records if r.get("action") == "start_service" and r.get("ok")
+                   and (r.get("args") or {}).get("service") == name and (r.get("seen") or 0) >= mv["id"]]
+        if not started:
+            raise ActionError(f"run start_service with args.service \"{name}\" first: service_moved reports a copy "
+                              "you started")
+
     def _tool_evidence(self, raw: Dict[str, Any], state: Dict[str, Any], act: Dict[str, Any]) -> Dict[str, Any]:
         """A check result reports the check tool's own verdict and evidence, not the model's account of them.
 
         The model's keys that the tool did not return (often the owner's own claims) move to data.reported; a
-        verdict or value that differs from the tool's is recorded as a contradicted_check.
+        verdict or value that differs from the tool's is recorded as a contradicted_check. A check of a service
+        is matched to the service check asked of this agent, and only a check of that service counts.
         """
         data = dict(raw.get("data") or {})
         target = data.get("machine")
         if not isinstance(target, str):
             return raw
-        reqs = sorted(r["id"] for r in state.get("check_requests", []) if r["machine"] == target and r["checker"] == self.machine)
+        service = data.get("service")
+        svc_reqs = [r for r in state.get("service_checks", []) if r["machine"] == target and r["checker"] == self.machine
+                    and service in (None, r["service"])]
+        mach_reqs = sorted(r["id"] for r in state.get("check_requests", []) if r["machine"] == target and r["checker"] == self.machine)
+        if service is None and svc_reqs and not mach_reqs:
+            names = sorted({r["service"] for r in svc_reqs})
+            if len(names) > 1:
+                raise ActionError(f"data.service: which service did you check on {target}? ({', '.join(names)})")
+            service = data["service"] = names[0]
+        if service is not None:
+            reqs = sorted(r["id"] for r in svc_reqs if r["service"] == service)
+        else:
+            reqs = mach_reqs
         if not reqs:
             return raw  # nothing asked of this agent: the channel refuses it and says why
         checks = [rec for rec in self.records if rec.get("action") == "check" and (rec.get("args") or {}).get("target") == target
-                  and (rec.get("seen") or 0) >= reqs[0]]
+                  and (rec.get("args") or {}).get("service") == service and (rec.get("seen") or 0) >= reqs[0]]
         if not checks:
+            if service is not None:
+                raise ActionError(f"run check with args {{\"target\": \"{target}\", \"service\": \"{service}\"}} first: "
+                                  f"the channel asked you to check {service} there (message {reqs[-1]})")
             raise ActionError(f"run check on {target} first: the channel asked you to check it (message {reqs[-1]}) "
                               "and you have not checked it since")
         res = checks[-1].get("result") or {}
@@ -485,7 +593,7 @@ to agree post agree, to object post object, to move your slot propose with data.
 facts: args {{"machine": name}}: what LabMon shows for any machine (status, services, pending updates).
 check: args {{"target": machine}}. wait: args {{"seconds": n}}: you are asked again as soon as anything you can
 see changes, when your slot's agreed start comes, or after n seconds ({int(WAIT_MIN_S)} to {int(WAIT_MAX_S)}).
-Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person when you are stuck)."""
+Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.services or t not in SERVICE_TYPES)} (help goes to the person when you are stuck).{self._services_lines()}"""
         view = {"now_utc": time.strftime("%H:%M", time.gmtime(ctx["now"])), **self.view(ctx)}
         records = self._records_view(ctx)
         recent = [_short(m) for m in ctx["recent"]]
@@ -524,13 +632,16 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
                 raise ActionError(f"message type {str(raw.get('type'))[:40]!r} does not exist; you may post only: {', '.join(AGENT_TYPES)}")
             if raw.get("type") == "check_result":
                 raw = self._tool_evidence(raw, state, act)
+            if raw.get("type") == "service_moved":
+                self._started_first(raw, state)
             try:
                 normalize(raw, self.machine, self.cfg.names)
             except InvalidMessage as e:
                 raise ActionError(f"the message is malformed: {e}") from None
             return raw
         target = act["args"].get("target") if a == "check" else None
-        ok, reason = may_act_summary(state, self.cfg, self.machine, a, target)
+        service = act["args"].get("service") if a in ("check", "start_service") else None
+        ok, reason = may_act_summary(state, self.cfg, self.machine, a, target, service)
         if not ok:
             raise ActionError(reason)
         return None
@@ -700,14 +811,17 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
         elif a == "rollback":
             result = self.driver.rollback()
         elif a == "check":
-            result = self.driver.check(args["target"])
+            result = (self.driver.check(args["target"], args["service"]) if args.get("service")
+                      else self.driver.check(args["target"]))
             result["target"] = args["target"]
+        elif a == "start_service":
+            result = self.driver.start_service(args["service"])
         else:  # unreachable: validated above
             result = {"ok": False, "error": "unknown action"}
         record = {"action": a, "args": args, "ok": bool(result.get("ok", True)),
                   "result": _trim_check(result) if a == "check" else _trim(result), "why": act["why"]}
-        if a == "check":
-            record["seen"] = self.last_id  # which check requests this check can answer
+        if a in ("check", "start_service"):
+            record["seen"] = self.last_id  # which check requests (or moves) this action can answer
         try:
             self.client.log_action(record)
         except Exception:  # the machine may be going down (reboot); the record is best effort

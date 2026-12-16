@@ -567,8 +567,10 @@ def _hhmm(t: float) -> str:
 
 
 def scenario_faults(name: str) -> List[Fault]:
-    if name in ("clean", "slot-clash", "stubborn", "backup-window"):
+    if name in ("clean", "slot-clash", "stubborn", "backup-window", "service-migration", "migration-capacity"):
         return []
+    if name == "migration-fails":  # env-faas does not run on rack-laptop (say, its environment kind is missing)
+        return [Fault("breaks_service", "rack-laptop", {"service": "env-faas"})]
     if name == "rsync-break":
         return [Fault("breaks_check", "vps1", {"check": "backup_source", "result": "rsync exit 23", "job": "backup-pull"})]
     if name == "stale-status":
@@ -581,7 +583,8 @@ def scenario_faults(name: str) -> List[Fault]:
 
 
 SCENARIOS = ("clean", "backup-window", "rsync-break", "slot-clash", "stale-status", "crash-mid-reboot", "stubborn",
-             "lost-machine")
+             "lost-machine", "service-migration", "migration-capacity", "migration-fails")
+SERVICE_SCENARIOS = ("service-migration", "migration-capacity", "migration-fails")
 
 
 def touched(world: SimWorld) -> Set[str]:

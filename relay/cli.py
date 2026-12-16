@@ -251,13 +251,13 @@ def cmd_sim(args: argparse.Namespace) -> int:
                       on_round=progress)
         if args.report:
             from .report import render
-            from .simrun import DEFAULT_CONFIG
+            from .simrun import scenario_config_text
             from .config import loads as _loads
 
             os.makedirs(args.report, exist_ok=True)
             path = os.path.join(args.report, f"{run}.html")
             with open(path, "w", encoding="utf-8") as f:
-                f.write(render(_loads(DEFAULT_CONFIG), store, run, reasoning="full",
+                f.write(render(_loads(scenario_config_text(args.scenario)), store, run, reasoning="full",
                                model_name=name,
                                title=f"Simulated patch day: {args.scenario}", note="Simulation · scripted machines"))
         out = res.to_dict()
