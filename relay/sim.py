@@ -40,6 +40,8 @@ class SimMachine:
     previous_kernel: Optional[str] = None
     agent_alive: bool = True
     busy_until: float = 0.0  # the agent is blocked in its driver (applying updates) until then
+    restart_with_apply: bool = False  # the update step restarts the machine itself when the install ends
+    restart_at: float = 0.0  # when that restart happens
 
     def pending(self) -> List[Package]:
         return [p for p in self.packages if p.installed != p.available]
@@ -95,6 +97,9 @@ class SimWorld:
     def tick(self) -> None:
         now = self.clock()
         for m in self.machines.values():
+            if m.restart_at and now >= m.restart_at:
+                m.restart_at = 0.0
+                self.reboot(m.name)  # the install ends in its own restart; nobody asks the agent
             if not m.up and m.booting_until and now >= m.booting_until:
                 m.up = True
                 m.booting_until = 0.0
@@ -134,6 +139,7 @@ class SimWorld:
     def next_event_at(self) -> Optional[float]:
         times = [m.booting_until for m in self.machines.values() if not m.up and m.booting_until]
         times += [m.busy_until for m in self.machines.values() if m.busy_until > self.clock()]
+        times += [m.restart_at for m in self.machines.values() if m.restart_at]
         for j in self.jobs:
             if j.result is None:
                 start, end = j.window(self.day_start)
@@ -179,12 +185,16 @@ class SimWorld:
         # The real driver blocks until the package manager finishes; here the agent is blocked as long.
         if pend:
             m.busy_until = self.clock() + m.apply_s
+        restarts = bool(pend) and m.reboot_required and m.restart_with_apply
+        if restarts:
+            m.restart_at = m.busy_until  # the install restarts the machine when it ends
         self._log(name, "applied", count=len(pend), seconds=m.apply_s if pend else 0)
         return {
             "ok": True,
             "applied": len(pend),
             "changes": [{"name": p.name, "to": p.available} for p in pend[:20]],
-            "reboot_required": m.reboot_required,
+            "reboot_required": m.reboot_required and not restarts,
+            **({"restarts": True, "back_in_s": m.apply_s + m.reboot_s} if restarts else {}),
             "rollback_path": {"packages": len(m.applied), "previous_kernel": m.previous_kernel},
             "seconds": m.apply_s if pend else 0,
         }
@@ -195,6 +205,7 @@ class SimWorld:
         m.up = False
         m.booting_until = self.clock() + m.reboot_s
         m.reboot_required = False
+        m.restart_at = 0.0  # a restart the install had scheduled has happened now
         f = self.fault("crash_on_reboot", name)
         if f is not None:
             # The boot hangs (say, a kernel that does not come up) until the machine is reset, and the

@@ -71,6 +71,7 @@ patch_minutes = 20
 name = "ms1"
 checked_by = "rack1"
 patch_minutes = 15
+restart_with_apply = true
 
 [[job]]
 name = "backup-pull"
@@ -91,7 +92,8 @@ def _hub_up(world: SimWorld) -> bool:
 
 def _restart_pending(world: SimWorld) -> bool:
     """ms1 has installed its update and waits only for its agent to restart it. Install and restart are one
-    outage on the real machine, so here only ms1's own agent may act (to reboot), and nobody else is asked."""
+    outage on the real machine, so here only ms1's own agent may act (to reboot), and nobody else is asked.
+    With restart_with_apply (the real-day config) the update step restarts ms1 itself, so this never holds."""
     m = world.machines[HUB_MACHINE]
     return m.up and not world.busy(HUB_MACHINE) and m.reboot_required and bool(m.applied)
 
@@ -355,6 +357,9 @@ def run_sim(
     cfg = cfg or loads(DEFAULT_CONFIG)
     clock = SimClock()
     world = SimWorld(homelab(clock), clock, scenario_faults(scenario), homelab_jobs(cfg))
+    for mc in cfg.machines:
+        if mc.name in world.machines:
+            world.machines[mc.name].restart_with_apply = mc.restart_with_apply
     store = store or Store(":memory:")
     run = run or f"sim-{scenario}"
     channel = Channel(cfg, store, run, clock=clock, config_text=DEFAULT_CONFIG)

@@ -22,7 +22,7 @@ for the protocol and the rules.
 | relay hub (`relay serve`) | ms1 | The channel's HTTP API and rules, the SQLite log, the model queue, the console page, the report generator, and the only reader of LabMon |
 | Model server | ms1 | [oMLX](https://github.com/jundot/omlx) serving Qwen4-35B-A3B (oQ3e) behind an OpenAI-compatible endpoint. Only the hub calls it |
 | relay agent (`relay agent --machine NAME`) | Each machine | The agent loop: one schema-checked action per model turn, through an allowlist |
-| relay-priv | Each machine, owned by root | The only way an agent gets root: `list`, `apply`, `reboot`, `rollback`, `status` |
+| relay-priv | Each machine, owned by root | The only way an agent gets root: `list`, `apply` (`apply-restart` on ms1: the install ends in a restart), `reboot`, `rollback`, `status` |
 | relay bridge | The person's Mac | Stages approvals in Tabby; nothing runs until the person presses Enter |
 
 [LabMon](https://github.com/FakeZhiyuanLi/LabMon) is not changed. relay reads it through its `labmon`

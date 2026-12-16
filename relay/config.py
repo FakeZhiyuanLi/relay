@@ -37,6 +37,9 @@ class Machine:
     checks: List[str] = field(default_factory=list)
     # Expected minutes to apply the updates and restart, from the last patch day (0 = unknown).
     patch_minutes: int = 0
+    # The update step restarts the machine itself (no separate reboot action). For the machine that hosts the
+    # hub and the model: its agent cannot be asked anything once its install has started.
+    restart_with_apply: bool = False
 
 
 @dataclass
@@ -196,6 +199,8 @@ def validate(cfg: Config) -> None:
     for m in cfg.machines:
         if not isinstance(m.patch_minutes, int) or not (0 <= m.patch_minutes <= 1440):
             raise ConfigError(f"{m.name}: patch_minutes must be 0 to 1440")
+        if not isinstance(m.restart_with_apply, bool):
+            raise ConfigError(f"{m.name}: restart_with_apply must be true or false")
     for k in ("overdue_wait_s",):
         if getattr(r, k) < 5:
             raise ConfigError(f"[rules] {k} must be at least 5 seconds")

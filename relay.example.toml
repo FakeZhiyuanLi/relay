@@ -75,6 +75,8 @@ name = "ms1"
 checked_by = "rack1"
 checks = ["tcp:ms1:22"]
 depends_on = []
+restart_with_apply = true   # ms1 hosts the hub and the model: its update step restarts it, so its agent
+                            # needs no model answer once the install has started
 
 # rack1 pulls vps1's LCP Sync backup every night; neither may be down then.
 [[job]]

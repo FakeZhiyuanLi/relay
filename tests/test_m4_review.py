@@ -267,7 +267,11 @@ class Hub(unittest.TestCase):
                     return inner(messages, ctx)
                 return model
 
-            res = run_sim("clean", factory, concurrency=c, seed=0)
+            # Without restart_with_apply, ms1's agent restarts it after the install.
+            from relay.config import loads
+            cfg = loads(DEFAULT_CONFIG)
+            cfg.machine("ms1").restart_with_apply = False
+            res = run_sim("clean", factory, cfg=cfg, concurrency=c, seed=0)
             applied = [e for e in res.events if e["machine"] == "ms1" and e["what"] == "applied"][0]
             reboot = [e for e in res.events if e["machine"] == "ms1" and e["what"] == "reboot"][0]
             start, end = applied["t"], applied["t"] + applied["seconds"]

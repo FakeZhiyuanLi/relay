@@ -2,7 +2,10 @@
 
 Listing updates and outside checks need no privileges. Applying updates, rebooting and rolling back go
 through relay-priv (`sudo -n relay-priv <subcommand>`), which is installed only with the person's approval
-(milestone 6). In dry-run mode the driver lists and checks for real but changes nothing: apply, reboot
+(milestone 6). A machine with `restart_with_apply` (ms1, which hosts the hub and the model) applies with
+`apply-restart`: the install ends in a restart, with no separate reboot step for its agent to decide.
+relay-priv must answer `apply-restart` (its JSON result, exit 0) before the restart begins, for example by
+scheduling the restart a minute ahead, so the agent can log the apply; it then posts `back` after the boot. In dry-run mode the driver lists and checks for real but changes nothing: apply, reboot
 and rollback report what they would do and succeed, so a rehearsal can run the whole protocol.
 """
 
@@ -25,7 +28,10 @@ PRIV = ["sudo", "-n", "/usr/local/sbin/relay-priv"]
 
 
 def _run(argv: List[str], timeout: float = 120.0) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        return subprocess.CompletedProcess(argv, 124, e.stdout or "", f"timed out after {int(timeout)} s")
 
 
 def detect_manager() -> str:
@@ -110,11 +116,13 @@ class RealDriver:
         return out
 
     def apply_updates(self) -> Dict[str, Any]:
+        restart = self.cfg.machine(self.machine).restart_with_apply
         if self.dry_run:
             self._dry_state["applied"] = True
             n = self._cache.get("last_list", {}).get("count")
-            return {"ok": True, "dry_run": True, "would_apply": n, "reboot_required": False}
-        return self._priv("apply", 3600)
+            return {"ok": True, "dry_run": True, "would_apply": n, "reboot_required": False,
+                    **({"would_restart": True} if restart else {})}
+        return self._priv("apply-restart" if restart else "apply", 3600)
 
     def reboot(self) -> Dict[str, Any]:
         if self.dry_run:

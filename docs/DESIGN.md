@@ -212,6 +212,10 @@ and the records of that answer are logged when the hub is back. A machine that n
 `your_slot_blocked_by_lost` and no open slot. `checks_asked` names, for each open check request, the machine
 asked to answer it: only that agent may run the check.
 
+A machine with `restart_with_apply` in the config (ms1, which hosts the hub and the model) applies its updates
+with relay-priv's `apply-restart`: the install ends in a restart, its agent is told not to reboot it, and it
+posts `back` once the machine is up again. Its agent needs no model answer after the install has started.
+
 A machine whose check failed rolls back, and when its re-check passes it is done for the day on its old
 packages: the state's `rolled_back` names it, the agent's view says `you_rolled_back`, and the updates
 wait for the person. There is no second attempt on the same day.
@@ -224,7 +228,9 @@ each round gives every agent the same snapshot, asks the models at once and carr
 the order they arrive (or in an order shuffled by `--seed`), so agents act on states that have moved on
 the way real agents do. The hub and the model run on ms1, so while ms1 installs its updates and reboots
 (a macOS update installs during its restart) no agent can act, the person gets nothing and no deadline
-is checked (one that falls in the outage fires when the hub is back); between the end of the install and the restart only ms1's own agent is asked, to restart it. An
+is checked (one that falls in the outage fires when the hub is back). ms1 has `restart_with_apply`, so its
+install ends in its own restart and its agent is asked nothing in between (without it, only ms1's agent would
+be asked then, to restart it). An
 answer that arrives during the outage, or after a limit was reached, is lost. The agents are not told that
 ms1 hosts the hub; `facts` on ms1 shows its services, as LabMon would. A model call that fails costs that agent its turn; ten in a row for one agent end
 the run. Applying updates blocks the agent for the machine's apply time, and rack1 pulls vps1's backup

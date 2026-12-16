@@ -1021,3 +1021,116 @@ class FixedLastSlot(unittest.TestCase):
         self.assertEqual(res.outcome, "done")
         self.assertEqual(res.order[-1], "rack2")
         self.assertEqual(res.refused.get("fixed_slot", 0), 0)
+
+
+class RestartWithApply(unittest.TestCase):
+    """The person chose: ms1's update step restarts it, so its agent needs no model answer mid-outage."""
+
+    def test_the_configs_restart_ms1_within_apply(self):
+        import os
+        from relay.config import loads
+        with open(os.path.join(os.path.dirname(__file__), "..", "relay.example.toml")) as f:
+            cfg = loads(f.read())
+        self.assertEqual([m.name for m in cfg.machines if m.restart_with_apply], ["ms1"])
+        self.assertEqual([m.name for m in loads(DEFAULT_CONFIG).machines if m.restart_with_apply], ["ms1"])
+
+    def test_the_sim_restarts_ms1_when_its_install_ends_and_asks_nobody(self):
+        for c in (1, 5):
+            asked = []
+
+            def factory(m):
+                inner = ScriptedModel("clean")
+
+                def model(messages, ctx):
+                    asked.append((m, ctx["now"]))
+                    return inner(messages, ctx)
+                return model
+
+            res = run_sim("clean", factory, concurrency=c, seed=0)
+            self.assertEqual(res.outcome, "done")
+            ev = [e for e in res.events if e["machine"] == "ms1"]
+            applied = [e for e in ev if e["what"] == "applied"][0]
+            reboot = [e for e in ev if e["what"] == "reboot"][0]
+            booted = [e for e in ev if e["what"] == "booted"][0]
+            self.assertEqual(reboot["t"], applied["t"] + applied["seconds"])  # no agent turn in between
+            self.assertEqual(len([e for e in ev if e["what"] == "reboot"]), 1)
+            self.assertEqual([a for a in asked if applied["t"] < a[1] < booted["t"]], [], f"concurrency {c}")
+
+    def test_the_apply_result_says_the_machine_restarts(self):
+        clock = SimClock()
+        world = SimWorld(homelab(clock), clock, [], [])
+        world.machines["ms1"].restart_with_apply = True
+        out = world.apply_updates("ms1")
+        self.assertEqual((out["restarts"], out["reboot_required"]), (True, False))
+        clock.advance(out["back_in_s"] - world.machines["ms1"].reboot_s)
+        world.tick()
+        self.assertFalse(world.machines["ms1"].up)
+        clock.advance(world.machines["ms1"].reboot_s)
+        world.tick()
+        self.assertTrue(world.machines["ms1"].up)
+        self.assertEqual(world.status("ms1")["reboot_required"], False)
+
+    def test_the_real_driver_uses_apply_restart(self):
+        from relay.config import loads
+        from relay.drivers import RealDriver
+        cfg = loads(DEFAULT_CONFIG)
+        self.assertTrue(RealDriver("ms1", cfg).apply_updates()["would_restart"])  # dry run
+        self.assertNotIn("would_restart", RealDriver("rack1", cfg).apply_updates())
+        calls = []
+        d = RealDriver("ms1", cfg, dry_run=False, priv=["echo"])
+        d._priv = lambda sub, timeout: calls.append(sub) or {"ok": True}
+        d.apply_updates()
+        self.assertEqual(calls, ["apply-restart"])
+
+    def test_the_agent_is_told_not_to_reboot_ms1(self):
+        clock = SimClock()
+        from relay.config import loads
+        cfg = loads(DEFAULT_CONFIG)
+        world = SimWorld(homelab(clock), clock, [], [])
+        ch = channel(cfg, clock=clock)
+        prompts = {}
+        for me in ("ms1", "rack1"):
+            agent = Agent(me, cfg, LocalClient(ch, world, me), SimDriver(world, me), lambda m, c: "", clock=clock)
+            prompts[me] = agent.prompt(agent.prepare().ctx, None)[0]["content"]
+        self.assertIn("on ms1 it also restarts the machine: do not reboot it yourself", prompts["ms1"])
+        self.assertIn("apply_updates, reboot if required, then post back.", prompts["rack1"])
+
+    def test_a_bad_value_is_refused(self):
+        from relay.config import ConfigError, loads
+        with self.assertRaises(ConfigError):
+            loads(DEFAULT_CONFIG.replace("restart_with_apply = true", 'restart_with_apply = "yes"'))
+
+
+class RestartReview(unittest.TestCase):
+    """What the review of restart_with_apply found, pinned."""
+
+    def test_a_reboot_cancels_a_pending_restart(self):
+        clock = SimClock()
+        world = SimWorld(homelab(clock), clock, [], [])
+        world.machines["ms1"].restart_with_apply = True
+        world.apply_updates("ms1")
+        clock.advance(600)
+        world.reboot("ms1")
+        clock.advance(2000)
+        world.tick()
+        self.assertEqual([e["what"] for e in world.events if e["machine"] == "ms1"], ["applied", "reboot", "booted"])
+
+    def test_ms1_may_reboot_only_after_a_rollback(self):
+        from relay.config import loads
+        cfg = loads(DEFAULT_CONFIG)
+        ch = channel(cfg)
+        s = Script(ch)
+        s.scheduled_and_approved(["ms1", "vps1", "rack2", "rack-laptop", "rack1"])
+        s.ok("ms1", "going_down")
+        ok, why = may_act(ch.referee, "ms1", "reboot")
+        self.assertFalse(ok)
+        self.assertIn("apply_updates restarts ms1 itself", why)
+        self.assertTrue(may_act(ch.referee, "rack1", "apply_updates")[0] is False)
+        s.ok("ms1", "rollback")
+        self.assertTrue(may_act(ch.referee, "ms1", "reboot")[0])
+
+    def test_a_privileged_call_that_times_out_is_a_failure_not_a_crash(self):
+        from relay.drivers import _run
+        p = _run(["sleep", "5"], timeout=0.2)
+        self.assertEqual(p.returncode, 124)
+        self.assertIn("timed out", p.stderr)

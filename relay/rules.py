@@ -1428,6 +1428,9 @@ def may_act_summary(
             return True, ""
         return False, "apply_updates is allowed only in your own approved slot, after going_down"
     if action == "reboot":
+        if cfg.machine(machine).restart_with_apply and not (phase == DOWN and reason == "rollback"):
+            # Its update step restarts it; a second restart would be a second outage of the hub.
+            return False, f"apply_updates restarts {machine} itself; reboot only after a rollback"
         if phase in (DOWN, SKIPPED):
             return True, ""
         return False, "reboot is allowed only while your machine is down in its own slot"

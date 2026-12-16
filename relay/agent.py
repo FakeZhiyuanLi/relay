@@ -332,6 +332,12 @@ class Agent:
         held = [m for m, k in (st.get("skipped_down") or {}).items() if k == "down" and m in self.cfg.related(self.machine)]
         return sorted(set([m for m in self.me.depends_on if m in lost] + held))
 
+    def _apply_step(self) -> str:
+        if self.me.restart_with_apply:
+            return (f"apply_updates (on {self.machine} it also restarts the machine: do not reboot it yourself), "
+                    "then, when your machine is up again, post back. After a rollback (step 6), do reboot if required.")
+        return "apply_updates, reboot if required, then post back."
+
     def _fixed_line(self) -> str:
         """Slots the person fixed before the day (a rule the channel enforces); the reason is not given."""
         fixed = {m: len(self.cfg.names) - len(self.cfg.rules.last_slots) + 1 + i for i, m in enumerate(self.cfg.rules.last_slots)}
@@ -446,7 +452,7 @@ Goal: every machine gets its updates, one slot at a time, and every check passes
    Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
 3. When every machine holds a slot, agree to the current schedule version (data.version).
 4. After the person approves, when your_slot_is_open: post going_down. Then, while your_phase is down:
-   apply_updates, reboot if required, then post back.
+   {self._apply_step()}
 5. When the channel sends you a check_request, check that machine from outside and post check_result
    with data.machine and re the request (the channel fills data.pass and data.evidence from your check).
    A check_request to you is always yours to answer, also when it names you in place of a lost checker,
