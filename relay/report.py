@@ -80,7 +80,14 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
     """Everything the report shows, as plain data (also used for the JSON summary and tests)."""
     msgs = store.messages(run)
     ref = Referee(cfg)
+    # A check of a machine that has not come back answers an "overdue" request: information, not a verdict.
+    # Which request a result answered is the referee's call (it may carry no re), so ask it during the replay.
+    answered_overdue = set()
     for m in msgs:
+        if m["type"] == "check_result":
+            rid, _ = ref.request_for(m)
+            if rid is not None and ref.state.check_requests[rid]["kind"] == "overdue":
+                answered_overdue.add(m["id"])
         ref.apply(m)
     st = ref.state
     by_type = Counter(m["type"] for m in msgs)
@@ -89,9 +96,7 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
     end = msgs[-1]["ts"] if msgs else 0.0
 
     surveys = {m["from"]: m["data"] for m in msgs if m["type"] == "survey"}
-    # A check of a machine that has not come back answers an "overdue" request: information, not a verdict.
-    overdue_reqs = {m["id"] for m in msgs if m["type"] == "check_request" and (m["data"] or {}).get("kind") == "overdue"}
-    verdicts = [m for m in msgs if m["type"] == "check_result" and m["re"] not in overdue_reqs]
+    verdicts = [m for m in msgs if m["type"] == "check_result" and m["id"] not in answered_overdue]
     machines = []
     for mc in cfg.machines:
         name = mc.name
@@ -108,6 +113,10 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
             result, color = "Check failed", BAD
         elif phase in ("down", "awaiting_check"):
             result, color = phase.replace("_", " ").capitalize(), INFO
+        elif phase == "skipped" and st.skipped_down.get(name) == "lost":
+            result, color = "Skipped by the person: lost (unreachable while down)", BAD
+        elif phase == "skipped" and st.skipped_down.get(name) == "down":
+            result, color = "Skipped by the person while down (may still be installing or rebooting)", WARN
         elif phase == "skipped":
             result, color = "Skipped by the person", WARN
         else:
@@ -116,9 +125,15 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
         window = ""
         if downs:
             window = _hhmm(downs[0]["at"]) + "–" + (_hhmm(last_check["at"]) if last_check and last_check["data"].get("pass") else "")
-        upd = surveys.get(name, {}).get("updates")
+        survey = surveys.get(name, {})
+        # The scripted agent writes data.updates; model agents usually copy their status's pending count.
+        upd = next((v for v in (survey.get("updates"), survey.get("pending"), survey.get("count"))
+                    if isinstance(v, int) and not isinstance(v, bool)), None)
+        # Checks made by another machine in place of the configured checker (lost or late).
+        subs = sorted({m["from"] for m in checks if m["from"] != mc.checked_by})
         machines.append({
-            "name": name, "slot": slot, "checked_by": mc.checked_by, "updates": upd, "rollbacks": rollbacks,
+            "name": name, "slot": slot, "checked_by": mc.checked_by + (f" (checked by {', '.join(subs)} instead)" if subs else ""),
+            "updates": upd, "rollbacks": rollbacks,
             "checks": len(checks), "failed_checks": sum(1 for c in checks if not c["data"].get("pass")),
             "result": result, "color": color, "window": window, "production": mc.production,
         })
@@ -157,11 +172,11 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
 
     # A failed outside check is a disagreement between the checker and the machine's owner.
     for i, c in enumerate(msgs):
-        if c["type"] != "check_result" or c["data"].get("pass") or c["re"] in overdue_reqs:
+        if c["type"] != "check_result" or c["data"].get("pass") or c["id"] in answered_overdue:
             continue
         target = c["data"].get("machine")
         later = [m for m in msgs[i + 1:] if (m["type"] == "check_result" and m["data"].get("machine") == target
-                                             and m["re"] not in overdue_reqs)
+                                             and m["id"] not in answered_overdue)
                  or (m["type"] == "rollback" and m["from"] == target)]
         rolled = any(m["type"] == "rollback" for m in later)
         nxt = next((m for m in later if m["type"] == "check_result"), None)

@@ -214,6 +214,22 @@ class AutoPerson:
         self.last_id = 0
         self.interventions: List[Dict[str, Any]] = []
         self.answers = answers or default_answer
+        self.deferred: List[Dict[str, Any]] = []  # overdue helps whose announced check is not in yet
+        self.wake_at: Optional[float] = None  # when a deferred help is answered anyway
+
+    READ_CHECK_S = 60.0  # how long the person waits for the check an overdue help announces
+
+    def _check_pending(self, help_msg: Dict[str, Any], state: Dict[str, Any]) -> bool:
+        """An overdue help announces a check of the machine: a person looks for its result before deciding,
+        for up to READ_CHECK_S, then decides on what is known."""
+        data = help_msg.get("data") or {}
+        if help_msg.get("from") != "channel" or data.get("reason") != "overdue":
+            return False
+        if self.channel.clock() >= help_msg["ts"] + self.READ_CHECK_S:
+            return False
+        waiting = {e["for"] for e in state.get("expecting", []) if "check_result" in e.get("types", [])}
+        return any(r["machine"] == data.get("machine") and r["kind"] == "overdue" and r["id"] in waiting
+                   for r in state.get("check_requests", []))
 
     def _earlier(self, help_msg: Dict[str, Any]) -> int:
         """Answers already given about the same machine and kind of delay, read from the log."""
@@ -230,8 +246,12 @@ class AutoPerson:
 
     def act(self) -> bool:
         acted = False
-        for m in self.channel.read(PERSON, after=self.last_id, wait=0.0, limit=100000):
-            self.last_id = m["id"]
+        new = self.channel.read(PERSON, after=self.last_id, wait=0.0, limit=100000)
+        if new:
+            self.last_id = new[-1]["id"]
+        todo, self.deferred = self.deferred + new, []
+        self.wake_at = None
+        for m in todo:
             if m["type"] == "approve_request":
                 out = self.channel.post({"type": "approved", "to": ["all"], "data": {"version": m["data"]["version"]},
                                          "body": "Approved."}, PERSON)
@@ -241,15 +261,21 @@ class AutoPerson:
                 state = self.channel.state()
                 if m["id"] not in state["help_open"]:
                     continue  # already moot (the machine came back): nothing to answer
+                if self._check_pending(m, state):
+                    self.deferred.append(m)
+                    wake = m["ts"] + self.READ_CHECK_S
+                    self.wake_at = wake if self.wake_at is None else min(self.wake_at, wake)
+                    continue
                 decision = default_decision(m, state, self._earlier(m))
                 if decision is not None:
                     mins = int(self.channel.cfg.rules.overdue_wait_s // 60)
+                    who = (m["data"] or {}).get("machine") or "it"
                     if decision == "skip":
-                        body = "Skip it for today: its slot is released."
+                        body = f"Skip {who} for today: its slot is released."
                     elif (m["data"] or {}).get("kind") == "check":
-                        body = "Ask for the check again."
+                        body = f"Ask for {who}'s check again."
                     else:
-                        body = f"Wait {mins} more minutes."
+                        body = f"The channel waits {mins} more minutes for {who}."
                     msg = {"type": "answer", "to": ["all"], "re": m["id"], "body": body, "data": {"decision": decision}}
                 else:
                     msg = {"type": "answer", "to": ["all"], "re": m["id"], "body": self.answers(m, state)}
@@ -460,6 +486,8 @@ def run_sim(
                 # opens or ends, or a waiting agent's wait runs out.
                 targets = [t for t in (world.next_event_at(), _next_deadline(channel)) if t is not None]
                 targets += [a.wake_at for a in agents.values() if a.wake_at is not None]
+                if person.wake_at is not None:
+                    targets.append(person.wake_at)
                 targets = [t for t in targets if t > clock()]
                 clock.advance_to(min(targets) if targets else clock() + idle_s)
     finally:

@@ -27,11 +27,12 @@ LIFECYCLE = ("going_down", "back", "rollback", "check_result")
 NEGOTIATION = ("propose", "object", "evidence", "note")
 START_GRACE_S = 60.0  # going_down up to a minute before the agreed start is on time
 MAX_HOLD_MINUTES = 720  # a slot length used for job windows is capped, so a hold always ends
-JOB_MARGIN_S = 300  # a slot must end this long before a job window: slots run over
+JOB_MARGIN_S = 300  # a slot must end this long before a job window (slots run over), and start this long after
 
 # Helps whose answer must carry a decision the channel acts on.
 DECISION_HELPS = ("overdue", "timeout", "no_checker")
 DECISIONS = ("wait", "skip")
+MAX_REASKS = 3  # overdue checks the channel asks for after a skip while down before it leaves it to the person
 
 
 def _hhmm(t: float) -> str:
@@ -65,6 +66,7 @@ def _one_hold(cfg: Config, machine: str, dur: float, now: float) -> Optional[Tup
         if machine not in job.machines:
             continue
         for start, end in job_windows(job, now):
+            end += JOB_MARGIN_S  # jobs run over too
             if start < now + dur and end > now and (best is None or end > best[2]):
                 best = (job.name, start, end)
     return best
@@ -82,12 +84,28 @@ def job_hold(cfg: Config, machine: str, minutes: int, now: float) -> Optional[Tu
     if first is None:
         return None
     until = first[2]
-    for _ in range(20):  # with the cap, a slot always fits between some windows
+    for _ in range(20):
         nxt = _one_hold(cfg, machine, dur, until)
         if nxt is None:
             break
         until = nxt[2]
+    else:
+        # No slot this long fits between the windows: a job will be missed whatever happens, so hold only
+        # through a window that is running now (with its margin) and report the miss.
+        return _one_hold(cfg, machine, 1, now)
     return first[0], first[1], until
+
+
+def slot_fits(cfg: Config, machine: str, minutes: int, now: float) -> bool:
+    """Whether a slot of `minutes` (plus margins) fits between the job windows `machine` is needed for."""
+    dur = min(max(1, minutes), MAX_HOLD_MINUTES) * 60 + JOB_MARGIN_S
+    t = now
+    for _ in range(21):
+        nxt = _one_hold(cfg, machine, dur, t)
+        if nxt is None:
+            return True
+        t = nxt[2]
+    return False
 
 
 # Refusals for these rules are never part of a disagreement, so they do not count as rounds.
@@ -171,6 +189,7 @@ class State:
         # skipped machine -> "lost" (down, and its checker found it unreachable) or "down" (down, and not known
         # to be lost); absent when it was up when skipped.
         self.skipped_down: Dict[str, str] = {}
+        self.skip_id: Dict[str, int] = {}  # machine -> the person's answer that skipped it
         self.down_id: Dict[str, int] = {}  # machine -> the going_down or rollback that took it down last
         self.after_skip: List[str] = []  # machines that came back after the person skipped them (not patched in slot)
         self.moot_helps: Dict[int, str] = {}  # help id -> why it no longer applies
@@ -303,6 +322,9 @@ class Referee:
                 hold = job_hold(self.cfg, m, self.expected_minutes(m), before)
                 if hold is not None:
                     out.append(f"slot {slot} ({m}) waits for {hold[0]} until {_hhmm(hold[2])} UTC")
+                elif self.cfg.jobs and not slot_fits(self.cfg, m, self.expected_minutes(m), before):
+                    out.append(f"slot {slot} ({m}): no {self.expected_minutes(m)}-minute slot fits between its job "
+                               "windows, so a job will be missed")
             prev = (slot, m)
         return out
 
@@ -347,14 +369,14 @@ class Referee:
             return mine[-1], None
         return None, "none"
 
-    def checker_now(self, target: str, first_try: bool = True) -> Optional[str]:
+    def checker_now(self, target: str, first_try: bool = True, avoid: Optional[str] = None) -> Optional[str]:
         """Who should check `target` next: its configured checker, or a substitute when that one cannot (lost,
         skipped while down, or overdue; on a second request also simply down). None: nobody can."""
         s = self.state
         first = self.cfg.machine(target).checked_by
 
         def able(m: str) -> bool:
-            return (m != target and s.phase[m] != DOWN and m not in s.overdue
+            return (m != target and m != avoid and s.phase[m] != DOWN and m not in s.overdue
                     and not (s.phase[m] == SKIPPED and s.skipped_down.get(m)))
 
         if able(first) or (first_try and s.phase[first] == DOWN and first not in s.overdue):
@@ -596,8 +618,8 @@ class Referee:
                 job = next(j for j in self.cfg.jobs if j.name == name)
                 return Refusal(
                     "job_window",
-                    f"{job.runs_on}'s {name} runs {_hhmm(w0)}-{_hhmm(w1)} UTC and needs {', '.join(job.machines)} up; "
-                    f"a {mins}-minute slot starting now (plus {JOB_MARGIN_S // 60} min to spare) would reach it. "
+                    f"{job.runs_on}'s {name} runs {_hhmm(w0)}-{_hhmm(w0 + job.minutes * 60)} UTC and needs {', '.join(job.machines)} up; "
+                    f"a {mins}-minute slot starting now (plus {JOB_MARGIN_S // 60} min to spare on each side) would reach it. "
                     f"Go down from {_hhmm(w1)} UTC",
                     msg["re"],
                     {"job": name, "until": w1},
@@ -755,6 +777,9 @@ class Referee:
                 s.check_attempts[target] += 1
             if kind == "recheck":
                 self._close_requests(target, lambda r: True)
+            if kind == "overdue":
+                # The newest overdue check replaces older ones: a checker answers one, not each re-ask.
+                self._close_requests(target, lambda r: r["kind"] == "overdue")
             s.check_requests[mid] = {"machine": target, "checker": msg["to"][0] if msg["to"] else "", "kind": kind, "open": True}
         elif mtype == "check_result":
             target = data["machine"]
@@ -767,6 +792,20 @@ class Referee:
                 # Information for the person: the machine has not come back, so there is nothing to judge yet.
                 s.overdue_checks[target] = {"id": mid, "pass": bool(data.get("pass")),
                                             "reachable": (data.get("evidence") or {}).get("reachable")}
+                if (s.phase[target] == SKIPPED and s.skipped_down.get(target) == "down"
+                        and s.overdue_checks[target]["reachable"] is False and mid > s.down_id.get(target, 0)):
+                    s.skipped_down[target] = "lost"  # skipped before its check came in; now known to be gone
+                    self._close_requests(target, lambda r: True)
+                    # A slot help asked because this machine blocked the slot no longer applies: the slot may
+                    # start, so it gets a fresh deadline.
+                    mooted = False
+                    for key, hid in list(s.open_helps.items()):
+                        info = s.helps.get(hid) or {}
+                        if info.get("kind") == "slot" and info.get("blocked") and not self._help_current(info):
+                            s.moot_helps[s.open_helps.pop(key)] = f"{target} is lost, so {info.get('machine')} may go down"
+                            mooted = True
+                    if mooted:
+                        self._expect_open_slot(msg)
             elif data["pass"]:
                 s.phase[target] = DONE
                 s.done_ts[target] = msg["ts"]
@@ -882,15 +921,20 @@ class Referee:
         if m not in s.phase or decision not in DECISIONS or not self._help_current(info):
             return
         if decision == "skip":
-            if s.phase[m] == DOWN:
+            was_down = s.phase[m] == DOWN
+            if was_down:
                 seen = s.overdue_checks.get(m) or {}
                 # Lost only when its checker found it unreachable after it went down; otherwise it may still be
-                # installing or rebooting, and counts as down.
+                # installing or rebooting, and counts as down until a check finds it unreachable.
                 s.skipped_down[m] = "lost" if seen.get("reachable") is False and seen.get("id", 0) > s.down_id.get(m, 0) else "down"
             s.phase[m] = SKIPPED
+            s.skip_id[m] = msg["id"]
             s.overdue.pop(m, None)
-            self._close_requests(m, lambda r: True)
-            self._close(lambda e: e.machine == m)
+            # An open overdue check of a machine skipped while down stays open: its result can still show the
+            # machine is lost. Every other request is moot.
+            self._close_requests(m, lambda r: not (was_down and r["kind"] == "overdue"))
+            kept = {rid for rid, r in s.check_requests.items() if r["open"] and r["machine"] == m}
+            self._close(lambda e: e.machine == m and e.key[0] not in kept)
             self._expect_open_slot(msg)
             return
         within = self.cfg.rules.overdue_wait_s
@@ -911,12 +955,21 @@ class Referee:
         if kind in ("down", "rollback"):
             return p == DOWN and s.overdue.get(m) == info.get("timeout")
         if kind == "slot":
+            if info.get("blocked") and not self.blocked_by(m):
+                return False  # it was asked because the slot was blocked, and it no longer is
             return p == PENDING and s.approved is not None and self.open_slot() == (s.claims.get(m) or {}).get("slot")
         if kind == "failed":
             return p == FAILED
         if kind == "check":
             return p == AWAITING_CHECK
         return False
+
+    def _overdue_live(self, machine: str) -> bool:
+        """An overdue check of the machine is asked for and its deadline has not passed (a timed-out request
+        can still be answered, but nobody is waiting for it any more)."""
+        s = self.state
+        live = {e.key[0] for e in s.expectations.values() if not e.closed and "check_result" in e.types}
+        return any(s.check_requests[r]["kind"] == "overdue" and r in live for r in self.open_requests(machine))
 
     def _close_requests(self, machine: str, pred: Any) -> None:
         for rid, r in self.state.check_requests.items():
@@ -942,7 +995,7 @@ class Referee:
             return {"reason": "failed_checks", "subject": data["machine"]}
         if reason in DECISION_HELPS:
             return {"reason": reason, "subject": f"{data['machine']}:{data['kind']}", "machine": data["machine"],
-                    "kind": data["kind"], "timeout": data.get("timeout")}
+                    "kind": data["kind"], "timeout": data.get("timeout"), "blocked": bool(data.get("blocked_by"))}
         if reason == "job_missed":
             return {"reason": "job_missed", "subject": data["key"]}
         return {"reason": "rounds", "subject": str(data["thread"]), "thread": data["thread"]}
@@ -968,14 +1021,16 @@ class Referee:
         mins = self.expected_minutes(holder)
         dur = min(mins, MAX_HOLD_MINUTES) * 60 + JOB_MARGIN_S
         deadline = begin + within
+        if not slot_fits(self.cfg, holder, mins, begin):
+            return deadline  # no job window can be avoided: the slot is late as usual
         for _ in range(20):
             moved = deadline
             for job in self.cfg.jobs:
                 if holder not in job.machines:
                     continue
                 for w0, w1 in job_windows(job, begin) + job_windows(job, begin + 86400):
-                    if w0 < moved + dur and w1 > begin:
-                        moved = max(moved, w1 + within)
+                    if w0 < moved + dur and w1 + JOB_MARGIN_S > begin:
+                        moved = max(moved, w1 + JOB_MARGIN_S + within)
             if moved == deadline:
                 break
             deadline = moved
@@ -1031,11 +1086,12 @@ class Referee:
             data={"rule": refusal.rule, "reason": refusal.reason, "attempt": attempt, **refusal.data},
         )
 
-    def _check_request(self, target: str, re_id: Optional[int], kind: str, body: str) -> Dict[str, Any]:
-        """A check_request to the machine's checker, or to a substitute when the checker is lost; a help to the
-        person when nobody can check it."""
+    def _check_request(self, target: str, re_id: Optional[int], kind: str, body: str,
+                       avoid: Optional[str] = None) -> Dict[str, Any]:
+        """A check_request to the machine's checker, or to a substitute when the checker is lost (or `avoid`,
+        one that did not answer); a help to the person when nobody can check it."""
         s = self.state
-        checker = self.checker_now(target, first_try=(kind == "back"))
+        checker = self.checker_now(target, first_try=(kind == "back"), avoid=avoid)
         if checker is None:
             return draft("help", [PERSON], body=f"Nobody is left to check {target}: every other machine is down or lost. "
                          'Answer with data.decision "wait" (ask again) or "skip" (its slot is released unchecked).',
@@ -1074,6 +1130,12 @@ class Referee:
                                                f"{m} still waits for its check. Check it from outside and post check_result with evidence."))
             if info.get("reason") in DECISION_HELPS and decision == "skip" and m in s.phase and s.phase[m] == SKIPPED:
                 out.extend(self._reroute(m, msg["id"]))
+                if (s.skipped_down.get(m) == "down" and not self._overdue_live(m)
+                        and self.checker_now(m, first_try=False) is not None):
+                    out.append(self._check_request(
+                        m, msg["id"], "overdue",
+                        f"{m} was skipped while down. Check it from outside and post check_result: if it is "
+                        "unreachable it counts as lost, and the machines it holds back can go on."))
         if mtype == "agree" and s.approved is None and s.approve_requested != s.version:
             if len(s.leases) == len(self.names) and all(s.agreed.get(m) == s.version for m in self.names):
                 warnings = self.warnings()
@@ -1146,8 +1208,16 @@ class Referee:
                 m, msg["id"], "overdue",
                 f"{m} went down at {_hhmm(s.down_ts.get(m, msg['ts']))} UTC and has not come back after {mins} min. "
                 "Check it from outside and post check_result; an unreachable result is expected and accepted."))
+            seen = s.overdue_checks.get(m)
+            found = ""
+            if seen and seen.get("reachable") is False:
+                found = f"The last check (message {seen['id']}) found it unreachable. "
+            elif seen and seen.get("reachable") is True:
+                found = f"The last check (message {seen['id']}) reached it, but it has not posted back. "
+            elif seen:
+                found = f"The last check (message {seen['id']}) did not say whether it was reachable. "
             body = (f"{m} went down at {_hhmm(s.down_ts.get(m, msg['ts']))} UTC and has not come back after {mins} min. "
-                    f"Its checker is asked to check it. Answer with data.decision \"wait\" ({self.cfg.rules.overdue_wait_s // 60} "
+                    f"{found}Its checker is asked to check it again. Answer with data.decision \"wait\" ({self.cfg.rules.overdue_wait_s // 60} "
                     "more minutes) or \"skip\" (its slot is released; it can still come back and be checked).")
         elif kind == "slot":
             if s.phase[m] != PENDING or self.open_slot() != (s.claims.get(m) or {}).get("slot"):
@@ -1166,6 +1236,20 @@ class Referee:
             body = (f"{m} failed its check and has not rolled back. Answer with data.decision \"wait\" "
                     f"({self.cfg.rules.overdue_wait_s // 60} more minutes) or \"skip\" (its slot is released as it is).")
         else:
+            if s.phase[m] == SKIPPED and s.skipped_down.get(m) == "down":
+                # Skipped while down, and its overdue check went unanswered: ask again, a substitute if need be.
+                silent = s.check_requests.get((s.timeouts.get(msg["id"]) or {}).get("for"), {}).get("checker")
+                asked = [r for r in s.check_requests if s.check_requests[r]["machine"] == m
+                         and s.check_requests[r]["kind"] == "overdue" and r > s.skip_id.get(m, 0)]
+                if self._overdue_live(m) or len(asked) >= MAX_REASKS:
+                    return []  # still held back: its related slots' Helps reach the person
+                if self.checker_now(m, first_try=False, avoid=silent) is None:
+                    return []
+                return [self._check_request(
+                    m, msg["id"], "overdue",
+                    f"{m} was skipped while down and its last check was not posted. Check it from outside and post "
+                    "check_result: if it is unreachable it counts as lost, and the machines it holds back can go on.",
+                    avoid=silent)]
             if s.phase[m] != AWAITING_CHECK:
                 return []
             body = (f"{m} is back but its check was not posted in time. Answer with data.decision \"wait\" (the check "
@@ -1201,7 +1285,9 @@ class Referee:
                 draft(
                     "timeout",
                     [ALL],
-                    body=f"No {' or '.join(e.types)} from {', '.join(missing)} in time.",
+                    body=(f"No {' or '.join(e.types)} about {e.machine} from {', '.join(missing)} in time."
+                          if e.machine and e.machine not in missing else
+                          f"No {' or '.join(e.types)} from {', '.join(missing)} in time."),
                     re=e.key[0],
                     data={"for": e.key[0], "kind": e.key[1], "missing": missing, "types": list(e.types),
                           "machine": e.machine},

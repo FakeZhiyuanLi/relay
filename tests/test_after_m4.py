@@ -94,9 +94,8 @@ class LateMachine(unittest.TestCase):
         st = self.ch.state()
         self.assertEqual(st["phases"]["rack-laptop"], "skipped")
         self.assertEqual(st["open_slot"], 3)
-        self.assertEqual(st["check_requests"], [])  # the overdue request is moot
-        self.assertIn({"for": st["expecting"][0]["for"], "kind": "slot", "from": ["vps1"]},
-                      [{k: e[k] for k in ("for", "kind", "from")} for e in st["expecting"]])
+        self.assertEqual([r["kind"] for r in st["check_requests"]], ["overdue"])  # kept: its result may show it lost
+        self.assertEqual([(e["kind"], e["from"]) for e in st["expecting"]], [("expects", ["rack2"]), ("slot", ["vps1"])])
         self.s.patch("vps1")  # not refused checker_first: the skipped slot no longer holds it back
 
     def test_a_skipped_machine_that_comes_back_is_checked(self):
@@ -256,12 +255,12 @@ class JobWindows(unittest.TestCase):
         self.s.scheduled_and_approved(["vps1", "rack2", "rack-laptop", "rack1", "ms1"])
         self.clock.advance(40 * 60)  # 08:40; the guard assumes 30 minutes, plus 5 to spare
         out = self.s.refused("vps1", "going_down", "job_window")
-        self.assertIn("Go down from 09:10 UTC", out["message"]["body"])
-        self.assertEqual(out["message"]["data"]["until"], 1_800_000_000 + 70 * 60)
+        self.assertIn("Go down from 09:15 UTC", out["message"]["body"])
+        self.assertEqual(out["message"]["data"]["until"], 1_800_000_000 + 75 * 60)  # window end plus its margin
         # The slot deadline now starts from the window's end, so the wait does not time out.
         slot = [e for e in self.ch.state()["expecting"] if e["kind"] == "slot"][0]
-        self.assertEqual(slot["deadline"], 1_800_000_000 + 70 * 60 + self.ch.cfg.rules.slot_within_s)
-        self.clock.advance(30 * 60)  # 09:10
+        self.assertEqual(slot["deadline"], 1_800_000_000 + 75 * 60 + self.ch.cfg.rules.slot_within_s)
+        self.clock.advance(35 * 60)  # 09:15: the window ended at 09:10, plus its margin
         self.s.ok("vps1", "going_down")
 
     def test_agreed_minutes_and_patch_minutes_set_the_length(self):
@@ -314,7 +313,7 @@ class Plans(unittest.TestCase):
         rows = {r["machine"]: r for r in ch.state()["schedule"]}
         self.assertEqual((rows["vps1"]["projected_start"], rows["vps1"]["projected_end"]), ("08:30", "08:50"))
         # rack1 cannot start at 08:35 (vps1 runs until 08:50), and 08:50 + 10 + 5 would reach the 09:00 job.
-        self.assertEqual(rows["rack1"]["projected_start"], "09:10")
+        self.assertEqual(rows["rack1"]["projected_start"], "09:15")
         v = ch.state()["version"]
         out = []
         for m in ORDER:
@@ -525,7 +524,7 @@ minutes = 10
         s.scheduled_and_approved(["vps1", "rack2", "rack-laptop", "rack1", "ms1"])
         clock.advance(40 * 60)
         out = s.refused("vps1", "going_down", "job_window")
-        self.assertIn("Go down from 09:25 UTC", out["message"]["body"])
+        self.assertIn("Go down from 09:30 UTC", out["message"]["body"])
 
     def test_warnings_name_the_real_cause(self):
         clock = Clock()
@@ -537,7 +536,7 @@ minutes = 10
             s.ok(m, "propose", data={"slot": i, "minutes": 10})
         w = ch.referee.warnings()
         self.assertFalse(any("runs until" in x for x in w), w)  # slot 1 ends 08:20, before vps1's 08:30
-        self.assertTrue(any("slot 2 (vps1) waits for backup-pull until 09:10" in x for x in w), w)
+        self.assertTrue(any("slot 2 (vps1) waits for backup-pull until 09:15" in x for x in w), w)
 
     def test_the_persons_refused_answers_are_not_rounds(self):
         clock, ch, s = self.late()
@@ -596,7 +595,7 @@ minutes = 10
         clock.advance(30 * 60)  # approved 08:30; vps1's slot opens at once, the job starts at 09:00
         s.scheduled_and_approved(["vps1", "rack2", "rack-laptop", "rack1", "ms1"])
         slot = [e for e in ch.state()["expecting"] if e["kind"] == "slot"][0]
-        self.assertEqual(slot["deadline"], 1_800_000_000 + 70 * 60 + 1800)  # past the window, not 09:00
+        self.assertEqual(slot["deadline"], 1_800_000_000 + 75 * 60 + 1800)  # past the window and its margin, not 09:00
 
 
 class AgentFindings(unittest.TestCase):
@@ -704,3 +703,285 @@ class FuzzFindings(unittest.TestCase):
         s.ok("rack2", "rollback")
         backs = [e for e in ch.state()["expecting"] if e["kind"] in ("down", "rollback")]
         self.assertEqual(len(backs), 1)
+
+
+class AfterBatch4(unittest.TestCase):
+    """Defects batch 4 (15 runs with Qwen) and its review found in the fixes above, each pinned."""
+
+    def late_vps1(self):
+        clock = Clock()
+        ch = channel(clock=clock)
+        s = Script(ch)
+        s.scheduled_and_approved(["vps1", "ms1", "rack2", "rack-laptop", "rack1"])
+        s.ok("vps1", "going_down")
+        clock.advance(1201)
+        out = ch.tick()
+        h = [m for m in of_type(out, "help") if m["data"]["reason"] == "overdue"][0]
+        req = of_type(out, "check_request")[0]
+        return clock, ch, s, h, req
+
+    def test_a_skip_before_the_check_comes_in_can_still_become_lost(self):
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("person", "answer", re=h["id"], body="skip", data={"decision": "skip"})
+        self.assertEqual(ch.state()["skipped_down"], {"vps1": "down"})
+        s.refused("ms1", "going_down", "needs_lost")
+        # The overdue check stays open after the skip; its unreachable result shows vps1 is gone.
+        s.ok("rack1", "check_result", re=req["id"], data={"machine": "vps1", "pass": False, "evidence": {"reachable": False}})
+        self.assertEqual((ch.state()["skipped_down"], ch.state()["lost"]), ({"vps1": "lost"}, ["vps1"]))
+        s.ok("ms1", "going_down")  # vps1 needs ms1, not the other way round: no longer held back
+
+    def test_a_skip_with_no_check_open_asks_for_one(self):
+        clock, ch, s, h, req = self.late_vps1()
+        # Reachable (it may be installing): the request is answered, so none is open at the skip.
+        s.ok("rack1", "check_result", re=req["id"], data={"machine": "vps1", "pass": False, "evidence": {"reachable": True}})
+        out = s.ok("person", "answer", re=h["id"], body="skip", data={"decision": "skip"})
+        again = of_type(out["derived"], "check_request")
+        self.assertEqual([(r["to"], r["data"]["kind"]) for r in again], [(["rack1"], "overdue")])
+        s.ok("rack1", "check_result", re=again[0]["id"], data={"machine": "vps1", "pass": False, "evidence": {"reachable": False}})
+        self.assertEqual(ch.state()["lost"], ["vps1"])
+
+    def test_a_reachable_result_after_the_skip_keeps_it_down(self):
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("person", "answer", re=h["id"], body="skip", data={"decision": "skip"})
+        s.ok("rack1", "check_result", re=req["id"], data={"machine": "vps1", "pass": False, "evidence": {"reachable": True}})
+        self.assertEqual(ch.state()["skipped_down"], {"vps1": "down"})
+
+    def test_the_next_overdue_help_says_what_the_last_check_found(self):
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("person", "answer", re=h["id"], body="wait", data={"decision": "wait"})
+        res = s.ok("rack1", "check_result", re=req["id"], data={"machine": "vps1", "pass": False, "evidence": {"reachable": False}})
+        clock.advance(901)
+        h2 = [m for m in of_type(ch.tick(), "help") if m["data"]["reason"] == "overdue"][0]
+        self.assertIn(f"The last check (message {res['message']['id']}) found it unreachable", h2["body"])
+
+    def test_a_late_check_timeout_names_the_machine_and_its_checker(self):
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("person", "answer", re=h["id"], body="wait", data={"decision": "wait"})
+        clock.advance(601)
+        t = [m for m in timeouts(ch.tick()) if m["data"]["kind"] == "expects"][0]
+        self.assertEqual(t["body"], "No check_result about vps1 from rack1 in time.")
+
+    def test_the_person_reads_the_announced_check_before_deciding(self):
+        from relay.simrun import AutoPerson
+        clock, ch, s, h, req = self.late_vps1()
+        person = AutoPerson(ch)
+        self.assertTrue(person.act())  # approvals before; the overdue help waits for its check
+        self.assertEqual([m for m in ch.store.messages("test") if m["type"] == "answer"], [])
+        s.ok("rack1", "check_result", re=req["id"], data={"machine": "vps1", "pass": False, "evidence": {"reachable": False}})
+        person.act()
+        ans = [m for m in ch.store.messages("test") if m["type"] == "answer"]
+        self.assertEqual([(a["re"], a["data"]["decision"]) for a in ans], [(h["id"], "wait")])
+        self.assertEqual(ans[0]["body"], "The channel waits 15 more minutes for vps1.")
+
+    def test_the_person_decides_when_the_announced_check_times_out(self):
+        from relay.simrun import AutoPerson
+        clock, ch, s, h, req = self.late_vps1()
+        person = AutoPerson(ch)
+        person.act()
+        clock.advance(601)
+        ch.tick()
+        person.act()
+        self.assertEqual([a["re"] for a in ch.store.messages("test") if a["type"] == "answer"], [h["id"]])
+
+    def test_the_view_says_who_was_asked_to_check(self):
+        clock = SimClock()
+        from relay.config import loads
+        cfg = loads(DEFAULT_CONFIG)
+        world = SimWorld(homelab(clock), clock, [], [])
+        ch = channel(cfg, clock=clock)
+        s = Script(ch)
+        s.scheduled_and_approved(["vps1", "rack2", "rack-laptop", "rack1", "ms1"])
+        s.ok("vps1", "going_down")
+        s.ok("vps1", "back")
+        agent = Agent("rack-laptop", cfg, LocalClient(ch, world, "rack-laptop"), SimDriver(world, "rack-laptop"),
+                      lambda m, c: "", clock=clock)
+        p = agent.prepare()
+        self.assertEqual(agent.view(p.ctx)["checks_asked"], {"vps1": "rack1"})
+        self.assertIn("Check a\n   machine only when a check_request names you", agent.prompt(p.ctx, None)[0]["content"])
+
+    def test_a_lost_answer_says_what_was_lost(self):
+        from relay.agent import Decision
+        clock = SimClock()
+        from relay.config import loads
+        cfg = loads(DEFAULT_CONFIG)
+        world = SimWorld(homelab(clock), clock, [], [])
+        ch = channel(cfg, clock=clock)
+        agent = Agent("rack1", cfg, LocalClient(ch, world, "rack1"), SimDriver(world, "rack1"), lambda m, c: "", clock=clock)
+        agent.hub_unreachable(Decision(act={"action": "post", "args": {}}, tries=1,
+                                       post={"type": "check_result", "data": {"machine": "ms1"}}))
+        rec = agent._unlogged[-1]
+        self.assertEqual(rec["args"], {"lost_action": "post", "type": "check_result", "machine": "ms1"})
+        self.assertIn("(post check_result ms1) was not delivered", rec["result"]["error"])
+
+    def test_a_job_window_keeps_a_margin_after_it_too(self):
+        clock = Clock()
+        ch = channel(config(JOB), clock=clock)
+        s = Script(ch)
+        s.scheduled_and_approved(["vps1", "rack2", "rack-laptop", "rack1", "ms1"])
+        clock.advance(55 * 60)  # 08:55; the job runs 09:00-09:10
+        s.refused("vps1", "going_down", "job_window")
+        clock.advance(17 * 60)  # 09:12: after the window, inside its margin
+        out = s.refused("vps1", "going_down", "job_window")
+        self.assertIn("runs 09:00-09:10 UTC", out["message"]["body"])
+        self.assertIn("Go down from 09:15 UTC", out["message"]["body"])
+        clock.advance(3 * 60)
+        s.ok("vps1", "going_down")
+
+    def test_the_report_shows_packages_lost_machines_and_substitute_checks(self):
+        from relay.report import collect
+        from relay.config import loads
+        store = Store(":memory:")
+        run_sim("lost-machine", lambda m: ScriptedModel("lost-machine"), store=store, run="l")
+        d = {m["name"]: m for m in collect(loads(DEFAULT_CONFIG), store, "l")["machines"]}
+        self.assertTrue(d["rack-laptop"]["result"].startswith("Skipped by the person"))
+        self.assertTrue(all(isinstance(m["updates"], int) for m in d.values()))
+        # A survey from a model agent carries data.pending, not data.updates.
+        st2 = Store(":memory:")
+        ch = channel(loads(DEFAULT_CONFIG), store=st2)
+        Script(ch).ok("rack1", "survey", data={"pending": 144})
+        self.assertEqual([m for m in collect(loads(DEFAULT_CONFIG), st2, ch.run)["machines"] if m["name"] == "rack1"][0]["updates"], 144)
+
+
+class AfterReview6(unittest.TestCase):
+    """Defects the review of the batch-4 fixes found, each pinned."""
+
+    late_vps1 = AfterBatch4.late_vps1
+
+    def test_a_kept_overdue_check_keeps_its_deadline_and_is_asked_again(self):
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("person", "answer", re=h["id"], body="skip", data={"decision": "skip"})
+        clock.advance(601)
+        out = ch.tick()
+        self.assertEqual([t["body"] for t in timeouts(out)], ["No check_result about vps1 from rack1 in time."])
+        again = of_type(out, "check_request")
+        self.assertEqual([r["data"]["kind"] for r in again], ["overdue"])
+        self.assertNotEqual(again[0]["to"], ["rack1"])  # rack1 did not answer: a substitute is asked
+        s.ok(again[0]["to"][0], "check_result", re=again[0]["id"],
+             data={"machine": "vps1", "pass": False, "evidence": {"reachable": False}})
+        self.assertEqual(ch.state()["lost"], ["vps1"])
+
+    def test_a_skip_after_the_check_timed_out_asks_again(self):
+        clock, ch, s, h, req = self.late_vps1()
+        clock.advance(601)
+        ch.tick()  # the overdue check times out unanswered; the help is still open
+        out = s.ok("person", "answer", re=h["id"], body="skip", data={"decision": "skip"})
+        self.assertEqual([r["data"]["kind"] for r in of_type(out["derived"], "check_request")], ["overdue"])
+
+    def test_a_blocked_slot_help_is_moot_once_the_blocker_is_lost(self):
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("person", "answer", re=h["id"], body="skip", data={"decision": "skip"})
+        clock.advance(1801)
+        slot_help = [m for m in of_type(ch.tick(), "help") if m["data"].get("kind") == "slot"]
+        self.assertEqual(slot_help[0]["data"]["blocked_by"], ["vps1"])
+        # The kept check has timed out and been asked again meanwhile; its answer shows vps1 is gone.
+        live = [r for r in ch.state()["check_requests"] if r["machine"] == "vps1"][-1]
+        s.ok(live["checker"], "check_result", re=live["id"], data={"machine": "vps1", "pass": False, "evidence": {"reachable": False}})
+        self.assertNotIn(slot_help[0]["id"], ch.state()["help_open"])
+        s.refused("person", "answer", "cite", re=slot_help[0]["id"], body="skip", data={"decision": "skip"})
+        s.ok("ms1", "going_down")
+
+    def test_unknown_reachability_is_not_reported_as_reached(self):
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("person", "answer", re=h["id"], body="wait", data={"decision": "wait"})
+        s.ok("rack1", "check_result", re=req["id"], data={"machine": "vps1", "pass": False, "evidence": {"tcp:x:22": "failed: OSError"}})
+        clock.advance(901)
+        h2 = [m for m in of_type(ch.tick(), "help") if m["data"]["reason"] == "overdue"][0]
+        self.assertIn("did not say whether it was reachable", h2["body"])
+
+    def test_no_slot_fits_between_job_windows_means_no_hold(self):
+        from relay.rules import job_hold, slot_fits
+        cfg = config(FIVE + """
+[[job]]
+name = "a"
+runs_on = "rack1"
+needs = ["vps1"]
+at_utc = "03:45"
+minutes = 120
+
+[[job]]
+name = "b"
+runs_on = "rack1"
+at_utc = "17:50"
+minutes = 10
+""")
+        now = 1_800_000_000 - 1_800_000_000 % 86400 + 5 * 3600 + 50 * 60  # 05:50
+        self.assertFalse(slot_fits(cfg, "rack1", 720, now))  # the 725-minute gap is 715 minutes once margins count
+        self.assertIsNone(job_hold(cfg, "rack1", 720, now))
+        self.assertTrue(slot_fits(cfg, "rack1", 60, now))
+
+    def test_after_a_skip_with_nobody_to_check_no_help_is_posted(self):
+        clock = Clock()
+        ch = channel(clock=clock)
+        s = Script(ch)
+        s.scheduled_and_approved(["vps1", "ms1", "rack2", "rack-laptop", "rack1"])
+        s.ok("vps1", "going_down")
+        clock.advance(1201)
+        out = ch.tick()
+        h = [m for m in of_type(out, "help") if m["data"]["reason"] == "overdue"][0]
+        req = of_type(out, "check_request")[0]
+        s.ok("rack1", "check_result", re=req["id"], data={"machine": "vps1", "pass": False, "evidence": {"reachable": True}})
+        # Make every other machine unable to check: nobody is left once vps1 is skipped.
+        for m in ("rack1", "rack2", "rack-laptop", "ms1"):
+            ch.referee.state.phase[m] = "down"
+            ch.referee.state.overdue[m] = 1
+        out = s.ok("person", "answer", re=h["id"], body="skip", data={"decision": "skip"})
+        self.assertEqual(of_type(out["derived"], "help"), [])
+
+    def test_the_person_waits_only_briefly_for_the_announced_check(self):
+        from relay.simrun import AutoPerson
+        clock, ch, s, h, req = self.late_vps1()
+        person = AutoPerson(ch)
+        person.act()
+        self.assertEqual(person.wake_at, h["ts"] + AutoPerson.READ_CHECK_S)
+        clock.advance(61)
+        person.act()
+        self.assertEqual([a["re"] for a in ch.store.messages("test") if a["type"] == "answer"], [h["id"]])
+
+    def test_a_result_without_re_to_an_overdue_request_is_no_verdict_in_the_report(self):
+        from relay.report import collect
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("rack1", "check_result", re=None, data={"machine": "vps1", "pass": False, "evidence": {"reachable": False}})
+        d = {m["name"]: m for m in collect(ch.cfg, ch.store, ch.run)["machines"]}
+        self.assertEqual((d["vps1"]["checks"], d["vps1"]["failed_checks"]), (0, 0))
+
+
+class AfterVerify7(unittest.TestCase):
+    """Defects the verification of the review fixes found, each pinned."""
+
+    late_vps1 = AfterBatch4.late_vps1
+
+    def test_re_asks_go_to_another_checker_replace_each_other_and_stop(self):
+        clock, ch, s, h, req = self.late_vps1()
+        s.ok("person", "answer", re=h["id"], body="skip", data={"decision": "skip"})
+        checkers = []
+        for _ in range(6):
+            clock.advance(601)
+            for r in of_type(ch.tick(), "check_request"):
+                checkers.append(r["to"][0])
+        self.assertEqual(len(checkers), 3)  # MAX_REASKS, then it is left to the person
+        self.assertNotEqual(checkers[0], "rack1")  # rack1 let the kept request time out
+        open_reqs = [r for r in ch.state()["check_requests"] if r["machine"] == "vps1"]
+        self.assertEqual(len(open_reqs), 1)  # each re-ask replaced the one before
+
+    def test_with_no_fit_a_running_window_still_holds(self):
+        from relay.rules import job_hold, slot_fits
+        cfg = config(FIVE + """
+[[job]]
+name = "nightly"
+runs_on = "rack1"
+needs = ["vps1"]
+at_utc = "03:45"
+minutes = 120
+
+[[job]]
+name = "evening"
+runs_on = "rack1"
+needs = ["vps1"]
+at_utc = "17:50"
+minutes = 10
+""")
+        day = 1_800_000_000 - 1_800_000_000 % 86400
+        self.assertFalse(slot_fits(cfg, "vps1", 720, day + 4 * 3600))
+        hold = job_hold(cfg, "vps1", 720, day + 4 * 3600)  # 04:00, inside nightly
+        self.assertEqual((hold[0], hold[2]), ("nightly", day + 5 * 3600 + 50 * 60))  # its end plus the margin
+        self.assertIsNone(job_hold(cfg, "vps1", 720, day + 6 * 3600))  # between windows: nothing to protect

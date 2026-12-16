@@ -77,7 +77,11 @@ any of pending, down, awaiting_check, failed --person's "skip"--> skipped --back
 A `skipped` machine no longer holds the later slots back. One skipped while down is *lost* when its checker
 found it unreachable after it went down: then only the machines that depend on it may not go down
 (`needs_lost`), and the machines it depends on may. Skipped while down but not known to be lost, it may still be
-installing or rebooting, so it counts as down both ways. A machine skipped while down may still roll back,
+installing or rebooting, so it counts as down both ways until a check finds it unreachable: an `overdue` check
+request open at the skip stays open with its deadline; when none is live, or it times out unanswered, the
+channel asks again (a substitute if need be); an unreachable result then makes it lost, and a slot Help asked
+because that machine blocked the slot becomes moot. A check counts as unreachable when the target answered
+none of its network checks (`evidence.reachable`). A machine skipped while down may still roll back,
 and may come back; it is then checked as usual, and a pass shows as "pass after it was skipped" (`after_skip`):
 its updates may not be applied.
 
@@ -97,7 +101,8 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | `stale_version` | An `agree` or `approved` for a version that is not current (or, for `approved`, not the one requested). The first such `agree` per agent and version is a race and not a round; repeating it is a round |
 | `not_approved` | `going_down` before the schedule is approved |
 | `checker_first` | `going_down` while an earlier slot's machine is neither `done` nor `skipped` |
-| `job_window` | `going_down` by a machine a scheduled job needs when its slot (the longer of its agreed minutes and its `patch_minutes`, else `job_guard_minutes`; a later estimate only if longer; plus 5 minutes) would reach a job's window. The refusal says from when no window is reached (after one window, the next may hold it too), and the slot's deadline counts from then. A `rollback` is never held: a broken machine is fixed first. Not a round |
+| `job_window` | `going_down` by a machine a scheduled job needs when its slot (the longer of its agreed minutes and its `patch_minutes`, else `job_guard_minutes`; a later estimate only if longer; plus 5 minutes) would reach a job's window, or the 5 minutes after it (jobs run over too). When no slot that long fits between the windows at all, nothing
+is held: the approval request warns that a job will be missed. The refusal says from when no window is reached (after one window, the next may hold it too), and the slot's deadline counts from then. A `rollback` is never held: a broken machine is fixed first. Not a round |
 | `needs_lost` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on is lost. Not a round |
 | `slot_move` | A `propose` for another slot by a machine that holds one, without `data.move: true`. Not a round |
 | `fixed_slot` | With `last_slots` set by the person, a `propose` that puts a listed machine anywhere but its fixed slot, or another machine in one. Not a round |
@@ -139,7 +144,7 @@ An agent may send `help` itself, for example after three invalid model answers i
 
 **Late machines.** When a machine misses its `back` deadline, the channel asks its checker to check it
 (`check_request` with `kind: overdue`; the result is information, it changes no phase) and sends the person an
-`overdue` help. The answer's `decision` is `wait` (one more `overdue_wait_s`, then another help) or `skip`
+`overdue` help, which says what the last such check found. The answer's `decision` is `wait` (one more `overdue_wait_s`, then another help) or `skip`
 (the machine becomes `skipped`). Other missed deadlines of a machine (a slot not started, a check not posted,
 a failed check not rolled back) send a `timeout` help with the same choice; `wait` on a check asks for it
 again (the new request replaces the old one, which until then can still be answered). A slot held by a job
@@ -202,9 +207,11 @@ latest check of that machine made after the request, moves keys the model added 
 not accepted ("run check first"). When the model's verdict was the opposite, the body is prefixed with the
 check tool's verdict. Recent messages carry their time (`at`, HH:MM). A machine a scheduled job
 needs sees `your_slot_waits_for_job` instead of an open slot, and a wait wakes when the window ends. An answer
-lost because the hub went down is shown on the next turn as a `hub_unreachable` record (a connection error),
+lost because the hub went down is shown on the next turn as a `hub_unreachable` record (a connection error
+that names the lost action),
 and the records of that answer are logged when the hub is back. A machine that needs a lost machine sees
-`your_slot_blocked_by_lost` and no open slot.
+`your_slot_blocked_by_lost` and no open slot. `checks_asked` names, for each open check request, the machine
+asked to answer it: only that agent may run the check.
 
 A machine whose check failed rolls back, and when its re-check passes it is done for the day on its old
 packages: the state's `rolled_back` names it, the agent's view says `you_rolled_back`, and the updates
@@ -231,7 +238,8 @@ vps1, `backup_source`: the source answers), and what LabMon shows for the target
 evidence, not the decision. A check of a machine that is installing updates says so and does not pass. The
 update list says whether the updates will need a restart (`restart_expected`). The sim's `patch_minutes`
 (15, 10, 20, 20, 15) are a guide with an error, as from an earlier, smaller patch day; the machines take 11,
-7, 17, 17 and 25 minutes. The automatic person approves every request, waits once for a late machine and
+7, 17, 17 and 25 minutes. The automatic person approves every request, looks for the check an `overdue` help announces before it
+answers (for up to a minute), waits once for a late machine and
 then skips it if its checker found it unreachable since it went down (otherwise on the fourth help), skips
 other late machines on the third help of the same kind, and skips a slot blocked by a lost machine at once. A refusal counts as stale when its rule reads the channel's
 state (a lease, a version, a phase) and the channel had logged other messages between the agent's snapshot

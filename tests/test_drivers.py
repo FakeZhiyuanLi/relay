@@ -57,8 +57,27 @@ class Checks(unittest.TestCase):
         cfg.machine("rack2").checks = [f"tcp:127.0.0.1:{self.port}", f"http://127.0.0.1:{self.port}/ok"]
         out = RealDriver("rack-laptop", cfg).check("rack2")
         self.assertTrue(out["pass"])
-        self.assertEqual(len(out["evidence"]), 2)
+        self.assertEqual(len(out["evidence"]), 3)
+        self.assertIs(out["evidence"]["reachable"], True)
         self.assertFalse(RealDriver("rack-laptop", cfg).check("vps1")["pass"])  # nothing configured
+        self.assertNotIn("reachable", RealDriver("rack-laptop", cfg).check("vps1")["evidence"])
+
+    def test_a_refused_connection_means_the_host_is_up(self):
+        cfg = config()
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+        s.close()  # nothing listens there now: the host refuses, so it answered
+        cfg.machine("rack2").checks = [f"tcp:127.0.0.1:{dead}", f"http://127.0.0.1:{dead}/"]
+        out = RealDriver("rack-laptop", cfg).check("rack2")
+        self.assertEqual((out["pass"], out["evidence"]["reachable"]), (False, True))
+        self.assertIn("ConnectionRefusedError", out["evidence"][f"http://127.0.0.1:{dead}/"])
+
+    def test_a_machine_that_answers_no_network_check_is_unreachable(self):
+        cfg = config()
+        cfg.machine("rack2").checks = ["tcp:relay-test-host.invalid:22"]  # never resolves
+        out = RealDriver("rack-laptop", cfg).check("rack2")
+        self.assertEqual((out["pass"], out["evidence"]["reachable"]), (False, False))
 
 
 class DryRun(unittest.TestCase):

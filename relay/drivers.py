@@ -150,14 +150,31 @@ class RealDriver:
         checks = self.cfg.machine(target).checks
         evidence: Dict[str, Any] = {}
         ok = True
+        answered = []  # for network checks: did the machine answer at all (any reply, even an error status)?
         for spec in checks:
             name, result, passed = run_check(spec)
             evidence[name] = result
             ok = ok and passed
+            if spec.partition(":")[0] in ("tcp", "http", "https"):
+                answered.append(_answered(str(result)))
         if not checks:
             evidence["note"] = "no checks configured"
             ok = False
+        if answered:
+            # The channel's late-machine rules read this: unreachable on every network check counts as gone.
+            evidence["reachable"] = any(answered)
         return {"pass": ok, "evidence": evidence}
+
+
+# A refused or reset connection, or a TLS error, comes from the target's own network stack: the host is up even
+# if the service is not. Only a timeout, an unreachable host or network, or a name that does not resolve is no
+# answer at all.
+_ANSWERED_ERRORS = ("ConnectionRefusedError", "ConnectionResetError", "ConnectionAbortedError", "SSL", "BadStatusLine",
+                    "RemoteDisconnected")
+
+
+def _answered(result: str) -> bool:
+    return not result.startswith("failed:") or any(x in result for x in _ANSWERED_ERRORS)
 
 
 def run_check(spec: str, timeout: float = 10.0) -> tuple:
@@ -181,7 +198,8 @@ def run_check(spec: str, timeout: float = 10.0) -> tuple:
         except urllib.error.HTTPError as e:
             return url, f"HTTP {e.code}", False
         except (urllib.error.URLError, OSError) as e:
-            return url, f"failed: {type(e).__name__}", False
+            reason = getattr(e, "reason", None)  # a URLError wraps the socket error that says what happened
+            return url, f"failed: {type(reason if isinstance(reason, BaseException) else e).__name__}", False
     if kind == "cmd":
         argv = rest.split()
         try:

@@ -303,6 +303,8 @@ class Agent:
             "you_agreed_current_version": ctx["agreed_current"],
             "you_posted_survey": ctx["surveyed"],
             "checks_waiting_for_you": ctx["pending_checks"],
+            # Who the channel asked to check each machine: only that agent may check it.
+            "checks_asked": {r["machine"]: r["checker"] for r in st.get("check_requests", [])},
             "your_machine_now": ctx["status"],
             "messages_left": st["budget"] - st["sent"].get(self.machine, 0),
             "help_open": st["help_open"],
@@ -354,8 +356,19 @@ class Agent:
             self._unlogged.extend({"action": "invalid_answer", "ok": False, **bad} for bad in d.invalid)
             if d.repaired:
                 self._unlogged.append({"action": "repaired_answer", "ok": True, "lost": True, **d.repaired})
-        self._unlogged.append({"action": "hub_unreachable", "args": {}, "ok": False,
-                               "result": {"error": "the hub did not answer (connection refused); your last answer was not delivered",
+        lost: Dict[str, Any] = {}
+        if d is not None and d.act:
+            lost["lost_action"] = d.act.get("action")
+            if d.post:
+                lost["type"] = d.post.get("type")
+                if (d.post.get("data") or {}).get("machine"):
+                    lost["machine"] = d.post["data"]["machine"]
+            elif isinstance(d.act.get("args"), dict) and d.act["args"].get("target"):
+                lost["machine"] = d.act["args"]["target"]
+        what = " ".join(str(v) for v in (lost.get("lost_action"), lost.get("type"), lost.get("machine")) if v)
+        self._unlogged.append({"action": "hub_unreachable", "args": lost, "ok": False,
+                               "result": {"error": "the hub did not answer (connection refused); your last answer"
+                                                   + (f" ({what})" if what else "") + " was not delivered",
                                           "at_utc": time.strftime("%H:%M", time.gmtime(self.clock()))}})
 
     def _tool_evidence(self, raw: Dict[str, Any], state: Dict[str, Any], act: Dict[str, Any]) -> Dict[str, Any]:
@@ -413,20 +426,22 @@ class Agent:
         others = [m for m in self.cfg.names if m != self.machine]
         system = f"""You are the relay agent for the machine "{self.machine}" on a homelab patch day.
 You change only {self.machine}. Other agents own {', '.join(others)}. You reach them only through
-channel messages. Your machine is checked from outside by {self.me.checked_by}; you check
-{', '.join(ctx['i_check']) or 'no machine'}. {self.machine} depends on {', '.join(self.me.depends_on) or 'no machine'}.
+channel messages. Your machine is checked from outside by {self.me.checked_by} (when you post back, the channel
+asks {self.me.checked_by}); you check {', '.join(ctx['i_check']) or 'no machine'}. {self.machine} depends on {', '.join(self.me.depends_on) or 'no machine'}.
 
 Goal: every machine gets its updates, one slot at a time, and every check passes.
 1. Post a survey of your machine (list_updates first).
 2. Claim a slot with propose (data.slot 1-{len(self.cfg.names)}, optional start "HH:MM" UTC and minutes).
+   Only an accepted propose holds a slot; a survey does not.
    Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
 3. When every machine holds a slot, agree to the current schedule version (data.version).
 4. After the person approves, when your_slot_is_open: post going_down. Then, while your_phase is down:
    apply_updates, reboot if required, then post back.
 5. When the channel sends you a check_request, check that machine from outside and post check_result
    with data.machine and re the request (the channel fills data.pass and data.evidence from your check).
-   A check_request to you is always yours to answer, also when you check a machine in place of its lost
-   checker, or one that has not come back (then "unreachable" is the expected result).
+   A check_request to you is always yours to answer, also when it names you in place of a lost checker,
+   or asks about a machine that has not come back (then "unreachable" is the expected result). Check a
+   machine only when a check_request names you: checks_asked shows who was asked.
 6. If the outside check of YOUR machine fails, post rollback, run rollback, reboot if required, then back.
    (If a check you ran of another machine fails, post check_result and leave the rollback to its owner.) When the re-check
    passes, your machine is done for today on its old packages: the person decides about those updates
