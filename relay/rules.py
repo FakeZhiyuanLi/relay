@@ -1419,7 +1419,7 @@ class Referee(ServiceRules):
             **({"services": self.services_summary(),
                 "service_checks": [{"id": rid, "machine": r["machine"], "service": r["service"], "checker": r["checker"]}
                                    for rid, r in sorted(s.service_checks.items()) if r["open"]],
-                "room": {m: self.push_room(m) for m in self.names if self.capacity(m) > 0},
+                "room": {m: max(0, self.push_room(m)) for m in self.names if self.capacity(m) > 0},
                 "waivers": {m: list(v) for m, v in s.waivers.items()},
                 "service_blockers": self.service_blockers()} if s.svc else {}),
             "last_id": s.last_id,

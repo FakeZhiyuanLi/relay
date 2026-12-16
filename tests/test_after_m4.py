@@ -1137,3 +1137,38 @@ class RestartReview(unittest.TestCase):
         p = _run(["sleep", "5"], timeout=0.2)
         self.assertEqual(p.returncode, 124)
         self.assertIn("timed out", p.stderr)
+
+
+class ModelKey(unittest.TestCase):
+    """A model server that needs a key (oMLX after its setup): the simulation's model lookup sends it too."""
+
+    def test_the_model_lookup_sends_the_key(self):
+        import http.server
+        import threading
+        from relay.cli import _first_model
+
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(self.headers.get("Authorization"))
+                ok = self.headers.get("Authorization") == "Bearer k1"
+                body = b'{"data": [{"id": "m1"}]}' if ok else b"{}"
+                self.send_response(200 if ok else 401)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+            self.assertEqual(_first_model(url, "k1"), "m1")
+            with self.assertRaises(SystemExit):
+                _first_model(url)
+            self.assertEqual(seen, ["Bearer k1", None])
+        finally:
+            srv.shutdown()
+            srv.server_close()

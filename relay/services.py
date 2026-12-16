@@ -78,11 +78,11 @@ class ServiceRules:
         return self.room(m) - self.home_reserve(m)
 
     def room_for(self, name: str, to: str) -> int:
-        """Room on `to` for this service: its home's reservation counts for it."""
-        r = self.push_room(to)
+        """Room on `to` for this service. A service going home may use all of its home's free room: what the home
+        keeps for its returning services is kept for any of them, whichever moves first."""
         if to == self.state.svc[name]["home"] and name in self.returning():
-            r += self.state.svc[name]["size"]
-        return r
+            return self.room(to)
+        return self.push_room(to)
 
     def held(self, m: str) -> List[str]:
         """Movable services that keep m from going down: hosted there, in a move to or from it, or a failed copy
@@ -118,19 +118,36 @@ class ServiceRules:
         v = self.state.svc[name]
         return v["movable"] and v["host"] != v["home"] and not v["left"] and not v["move"] and not v["stray"]
 
+    def _home_open(self, n: str) -> bool:
+        """The service is away and its home is released, up, and not ruled out for it today."""
+        v = self.state.svc[n]
+        return self._away(n) and self._home_released_up(v["home"]) and v["home"] not in self.not_again(n)
+
     def returning(self) -> List[str]:
-        """Services away whose home is released and can take them back: they go home before anything else."""
+        """Services away whose home is released and has free room for them now: they go home before anything
+        else."""
         s = self.state
-        return sorted(n for n, v in s.svc.items() if self._away(n) and self._home_released_up(v["home"])
-                      and v["home"] not in self.not_again(n))
+        return sorted(n for n, v in s.svc.items() if self._home_open(n) and self.room(v["home"]) >= v["size"])
+
+    def waiting_for_room(self) -> List[str]:
+        """Services away whose home is released but full (guests run there): they wait. While their host is pending,
+        its slot decides (they move, or the person lets them go down with it); once nothing moves or goes home
+        and their host is released, the person decides (stuck_away)."""
+        s = self.state
+        return sorted(n for n, v in s.svc.items() if self._home_open(n) and self.room(v["home"]) < v["size"])
 
     def stuck_away(self) -> List[str]:
-        """Services away whose home is released but cannot take them back (it failed there, or it is down or
-        lost): only the person can decide (leave them where they are)."""
+        """Services away whose home is released but cannot take them back (it failed there, it is down or lost, or
+        it stays full while nothing moves and their host has no slot left): only the person can decide (leave
+        them where they are)."""
         s = self.state
-        return sorted(n for n, v in s.svc.items() if self._away(n)
-                      and (s.phase[v["home"]] in ("done", "skipped"))
-                      and (v["home"] in self.not_again(n) or not self._home_released_up(v["home"])))
+        out = [n for n, v in s.svc.items() if self._away(n)
+               and (s.phase[v["home"]] in ("done", "skipped"))
+               and (v["home"] in self.not_again(n) or not self._home_released_up(v["home"]))]
+        full = [n for n in self.waiting_for_room() if s.phase[s.svc[n]["host"]] in ("done", "skipped")]
+        if full and not self.service_blockers():
+            out += full
+        return sorted(out)
 
     def service_blockers(self) -> List[str]:
         """What keeps every machine from going down now (moves_open), in words."""
@@ -166,6 +183,9 @@ class ServiceRules:
         v = self.state.svc[name]
         return [t for t in self.names if self._target_problem(name, t) is None and self.room_for(name, t) >= v["size"]
                 and t not in self.not_again(name)]
+
+    def hosted(self, m: str) -> List[str]:
+        return sorted(n for n, v in self.state.svc.items() if v["host"] == m and v["movable"])
 
     def services_away(self, home: str) -> List[str]:
         s = self.state
@@ -339,7 +359,7 @@ class ServiceRules:
         held = self.held(m)
         if held:
             moving = [n for n in held if s.svc[n]["move"] or s.svc[n]["stray"]]
-            detail = "; ".join(f"{n} " + ("is moving" if n in moving else "runs here") for n in held)
+            detail = ", ".join(f"{n} ({'moving' if n in moving else 'runs here'})" for n in held)
             return Refusal("services_held", f"{m} still holds {detail}. Move each to a machine with room "
                            "(move_service) and wait for its check, or ask the person", re_id, {"services": held})
         blockers = self.service_blockers()
@@ -413,6 +433,8 @@ class ServiceRules:
             if data.get("pass"):
                 mv["result"] = "moved"
                 v["host"] = mv["to"]
+                if v["host"] == v["home"]:
+                    v["left"] = False  # home after all: the person's "leave it" no longer applies
             else:
                 mv["result"] = "failed"
                 v["failed_on"].append(mv["to"])
@@ -549,9 +571,12 @@ class ServiceRules:
             if ts is not None and ts < s.away_wait.get(home, 0.0):
                 continue
             where = ", ".join(f"{n} on {s.svc[n]['host']}" for n in names)
+            full = [n for n in names if n in self.waiting_for_room()]
+            why = (f" ({home} is full: {', '.join(g for g in self.hosted(home) if s.svc[g]['home'] != home)} "
+                   "run there and cannot move)" if full else "")
             return draft("help", [PERSON], re=re_id,
-                         body=f"{home} cannot take back {where} today. Answer with data.decision \"skip\" (they stay "
-                              "where they are) or \"wait\" (ask again later).",
+                         body=f"{home} cannot take back {where} today{why}. Answer with data.decision \"skip\" (they "
+                              "stay where they run today) or \"wait\" (ask again later).",
                          data={"reason": "services_away", "machine": home, "kind": "away", "services": names})
         return None
 

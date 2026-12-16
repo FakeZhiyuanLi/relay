@@ -659,6 +659,82 @@ Not changed: the 5-minute minimum wait that made 3 slots 5 minutes longer, warni
 person, `stale-status` (it tests nothing now), the end-of-day message, and ms1's restart during its own
 outage (a decision for the real day, below).
 
+## Service migration under Qwen (9 runs on `c3ccb9c`)
+
+Three runs each of `service-migration`, `migration-capacity` and `migration-fails`, concurrency 5, scenarios
+interleaved (`runs/mig/`, analysis `runs/mig/batch-analysis.md`). The model server started to require an API
+key during the seventh run; that run stopped after 7 minutes and the last two never started. They were run
+again with the key (`mig1b`), and the stopped run is left out of every number below. Each finding was checked
+by a second analyst who tried to refute it from the log.
+
+| Scenario | Downtime (Qwen, each run) | Scripted | Day, sim min (Qwen) | Scripted |
+| --- | --- | --- | --- | --- |
+| `service-migration` | 0 for both services | 0 | 97.8, 94.8, 90.9 | 90.4 |
+| `migration-capacity` | one service per full machine, 1020 s each, planned | the same | 107.4, 106.1, 184.9 | 90.8 |
+| `migration-fails` | env-faas 1020 s, planned | the same | 145.6, 113.5, 87.8 | 87.2 |
+
+### The goal held, by the referee's rules
+
+- **Downtime was the least capacity allows in every run**, the same as the scripted model. Each second of it
+  was a service the person let go down (`services_held: down`) when, as a replay shows, no other machine had
+  room for it, and it lasted exactly its host's install and reboot.
+- **Capacity was never exceeded**, by the referee's count or by the copies the world ran; 5 moves that would
+  have over-committed a machine or used a home's reserved room were refused.
+- **Every service came home** in 8 runs; in the ninth the person left three away (below). Both failed copies
+  in `migration-fails` were rolled back within 5 s, before anything was patched.
+- **The rules, not the model, kept it that way.** Once an agent posted `going_down` while its own service still
+  ran there (it reasoned that a service on its home "is not hosted"); `services_held` refused it.
+
+### Where the time went
+
+Busy time (a machine down until its check passes) was about 77 min in every run, Qwen and scripted. Of the rest
+of the mean 114.3-minute day, 16.5 min had a service move open, 17.6 min the next machine waited for services with
+no move open (90.4 min in one run, under 1 min in five), and 1.7 min waited for agreed starts.
+
+- **Early moves.** In the first six runs, 33 of 46 `move_service` attempts came before the sender's own slot
+  (23 refused). In 5 of them an agent parked a service on a pending machine whose slot came first, which then
+  had to push it off again: two extra moves of about 3 minutes each, and the stalls below.
+- **Misread protocol steps** (counts from the first six runs). Hosts posted `move_back` to send a guest home
+  (12 `not_host`; a `move_service` to the home would have passed in 7); homes posted `move_back` before their own check (7 `move_target`); the
+  machine a service left posted `service_moved` (6 `no_move_pending`); agents checked services the channel had
+  asked of someone else (23 of 35 invalid answers). In one run a host ignored its `service_todo` for 45 minutes
+  while both agents insisted on a `move_back` the rules refuse; in another a move's target read `room 0`, which
+  already counted the move to it, and waited 12 minutes.
+- **37 agent Helps, none needed.** They asked for room, a target, a `down` or a skip; the simulated person
+  answered each with "Noted", and nothing changed.
+
+### A rule defect the scripted model never reached (fixed)
+
+In the 185-minute run the agents crossed their services: rack-laptop parked env-web on rack2 before rack2's
+slot, and rack2 sent env-faas into the room that left on rack-laptop. When rack2 was done, two of its services
+were away and it had one free seat. Each service's reservation counted its sibling against it, so both returns
+were refused ("room for 0 of 2"); both still counted as "going home", which blocked every machine (ms1
+included) and kept the `services_held` Help, which would have offered `down`, from being posted. The same
+happened at rack-laptop. Twice the day waited 45 minutes, through return deadlines whose Help offered only
+`wait` or `skip`, until the person's `skip` left the services away. The fix: a home's own returning service may
+use all of its free room; a service whose home is full waits without blocking other machines, its host's slot
+decides about it, and once nothing moves and its host has no slot left the person is asked at once; a service
+that later comes home is no longer "left". A test rebuilds the crossed state: one service goes home, one
+`down` decision for rack-laptop's slot, and all four come home with no other decision.
+
+### Measurement fixes
+
+The analyzer now leaves runs that stopped early out of the day means and counts only answered model calls; it
+splits "idle" into time held by services and time before an agreed start (67 of 74 "idle" minutes in the first
+six runs were services holding the slot); a return home by a push counts as a return; a skip on a service Help
+no longer marks a run as "the person skipped a machine". `relay sim` sends the model key when it asks the
+server for its model name, and refuses to reuse a run name already in the database (it printed a false
+summary).
+
+### Not fixed yet (the next iteration)
+
+The prompt and view changes the misreadings point to: say that services move out only when the sender's slot
+is next and never to an earlier-slot machine (or refuse such pushes); that a guest leaves with `move_service`,
+also to its home; that `move_back` is for a home after its own check; that only the machine taking a service
+runs `start_service` and posts `service_moved`; that only the asked checker checks a service; and show the
+target of an open move that `room` already counts it. Also: a stall where the slot holder could move its
+service but does not gets only the generic 30-minute slot Help, and `wait` answers are not logged.
+
 ## What this suggests for the real patch day
 
 The real day has 5 machines and one person, so these are ordered by what could go wrong there.

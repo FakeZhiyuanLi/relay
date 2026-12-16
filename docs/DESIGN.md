@@ -201,7 +201,11 @@ to check the service there (`check_request` with `kind: service`); a passing `ch
 from machine checks: they never change a machine's phase. After its own check passes, the home takes its
 services back with `move_back`, the same steps in the other direction; the channel expects that within
 `check_within_s`. A home that the person skipped while it was up runs, unpatched, and may take its services back
-too.
+too. A service goes home while its home has free room for it: the room the home keeps for its returning services
+is kept for any of them, whichever moves first. A service whose home is full (other machines' services run there)
+waits: it does not hold up other machines, its host's slot decides about it as about any service it hosts, and
+when nothing moves and its host has no slot left, the person decides (`services_away`). A service the person
+left away and that comes home later is no longer left.
 
 A copy that fails its check leaves the service where it was: it never stopped serving. The host's owner
 posts `move_back` to roll the copy back before anything is patched, and the service may not move to that
@@ -210,9 +214,9 @@ machine again that day.
 | Rule | Refuses |
 | --- | --- |
 | `services_held` | `going_down` while the machine hosts a movable service, a move to or from it is open, or a failed copy sits on it, except services the person let go down with it (`down`). Not a round |
-| `moves_open` | `going_down` while any move is open, a failed copy is not rolled back, or a done home's service waits to go home; a move while any machine is down. Services move between slots. Not a round |
-| `capacity` | A move whose target has no room: hosted services, open moves to it and failed copies on it count, and a home keeps room for its own services coming back. Not a round |
-| `not_host` | `move_service` by an agent whose machine does not host the service; `move_back` by an agent that is not the service's home (or, for a failed copy, its host); `service_moved` by a machine no move goes to. Not a round |
+| `moves_open` | `going_down` while any move is open, a failed copy is not rolled back, or a service can go home to a done home now (the home has room for it); a move while any machine is down. Services move between slots. Not a round |
+| `capacity` | A move whose target has no room: hosted services, open moves to it and failed copies on it count, and a home keeps room for its own services coming back (a push of another machine's service may not use it; any of the home's own may). Not a round |
+| `not_host` | `move_service` by an agent whose machine does not host the service; `move_back` by an agent that is not the service's home (or, for a failed copy, its host). Not a round |
 | `move_target` | A move to a machine that is not pending or done, is the open slot's holder, has capacity 0 or already hosts it; a service that is not movable; `move_back` before the home's own check passes. Not a round |
 | `move_open` | A second move of a service with one open, or of one with a failed copy not rolled back. Not a round |
 | `move_failed` | A move to a machine where the service failed its check today. Not a round |
@@ -231,8 +235,8 @@ Every state that is not settled has a deadline or a Help, so a day never stops i
 - A failed copy: the host's owner rolls it back within `back_within_s`; then the person (`skip` drops it).
 - A service waiting to go home: its home (done, or skipped while up) takes it back within `check_within_s`;
   then the person (`services_away`: `wait`, or `skip` to leave it where it runs today).
-- A service that cannot go home (its copy failed there, or the home is down or lost): the person at once
-  (`services_away`).
+- A service that cannot go home (its copy failed there, the home is down or lost, or the home stays full
+  while nothing moves and the service's host has no slot left): the person at once (`services_away`).
 - A slot whose machine is held by a service no machine has room for, while nothing moves: the person
   (`services_held`: `down` lets those services go down with the machine for its slot, `wait` asks again after
   `overdue_wait_s`, `skip` skips the slot).
@@ -244,8 +248,8 @@ rollback of a machine is never held: a broken machine is fixed first, and its se
 as such.
 
 The agent's view shows `services` (home, host, open move, failed copy), `room` (environments a push may use per
-machine), `your_slot_waits_for_services`, `services_moving` (what keeps every machine from going down) and
-`service_todo`, a few concrete next steps. `check` takes an
+machine, never below 0; moves on their way count), `your_slot_waits_for_services`, `services_moving` (what keeps
+every machine from going down) and `service_todo`, a few concrete next steps. `check` takes an
 optional `service`, and a check result for a service is filled from a check of that service on that host.
 
 ## Agent turns

@@ -157,7 +157,7 @@ class Rules(unittest.TestCase):
 
     def test_a_machine_that_runs_a_service_may_not_go_down(self):
         out = self.s.refused("rack2", "going_down", "services_held")
-        self.assertIn("env-faas runs here", out["message"]["body"])
+        self.assertIn("still holds env-faas (runs here)", out["message"]["body"])
 
     def test_a_push_is_checked_by_a_third_machine_and_frees_the_slot(self):
         req, _ = self.push()
@@ -587,3 +587,145 @@ class SecondReview(unittest.TestCase):
                 if m["data"]["reason"] == "move" and m["id"] in self.ch.state()["help_open"]:
                     self.s.ok("person", "answer", re=m["id"], data={"decision": "wait"}, body="Wait.")
         self.assertIn(("timeout", "slot"), self.helps(seen))
+
+
+class Analyzer(unittest.TestCase):
+    """bench/analyze_sim.py on a scripted service day: the day's parts add up, returns home count by either kind."""
+
+    def test_day_parts_add_up_and_every_return_home_counts(self):
+        import os
+        import sys
+        import tempfile
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bench"))
+        from analyze_sim import analyze, load
+        from relay.scripted import ScriptedModel
+        from relay.simrun import run_sim
+        from relay.store import Store
+
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "a.sqlite3")
+            store = Store(db)
+            res = run_sim("migration-capacity", lambda m: ScriptedModel("migration-capacity"), store=store, run="r")
+            store.close() if hasattr(store, "close") else None
+            x = analyze("r", load(db, "")["r"], res.to_dict())
+        day = x["day"]
+        parts = sum(day[k] for k in ("negotiation", "wait", "busy", "idle", "before_start", "moving", "held"))
+        self.assertAlmostEqual(parts, day["day"], places=6)
+        self.assertGreater(day["moving"], 0)
+        # env-ci and env-diayn each go out and come home once.
+        homes = {n: v["moves"]["home"] for n, v in x["services"].items()}
+        self.assertEqual(homes, {"env-ci": 1, "env-diayn": 1, "env-faas": 0, "env-web": 0})
+        self.assertEqual(x["stopped"], "")
+        self.assertEqual(x["call_errors"], 0)
+
+
+class CrossedServices(unittest.TestCase):
+    """The Qwen batch (migration-capacity, run mig1b-r3): rack2's services ended on rack-laptop and rack-laptop's on
+    rack2 and vps1. A home with two services away and one free seat took neither back, the day waited 90 minutes
+    and only the person's 'leave them' ended it. Now one goes home, the other goes down with its host's slot, and
+    everything else comes home on its own."""
+
+    def setUp(self):
+        import re
+        from relay.simrun import scenario_config_text
+        text = re.sub(r"\[\[job\]\].*?(?=\[\[service\]\])", "", scenario_config_text("migration-capacity"), flags=re.S)
+        self.clock = Clock()
+        self.ch = channel(loads(text), clock=self.clock)
+        self.s = Script(self.ch)
+        self.helps = []
+
+    def ok(self, *a, **k):
+        out = self.s.ok(*a, **k)
+        self.helps += of_type(out["derived"], "help")
+        return out
+
+    def push(self, svc, frm, to, kind="move_service"):
+        out = self.ok(frm, kind, data={"service": svc, "to": to} if kind == "move_service" else {"service": svc})
+        o2 = self.ok(to, "service_moved", data={"service": svc})
+        req = of_type(o2["derived"], "check_request")[0]
+        self.ok(req["to"][0], "check_result", re=req["id"],
+                data={"machine": to, "service": svc, "pass": True, "evidence": {svc: "ok"}})
+        return out
+
+    def patch(self, m, between=None):
+        self.ok(m, "going_down")
+        out = self.ok(m, "back")
+        if between:
+            between()
+        req = of_type(out["derived"], "check_request")[0]
+        self.ok(req["to"][0], "check_result", re=req["id"], data={"machine": m, "pass": True, "evidence": {"ok": 1}})
+
+    def answer(self, reason, decision):
+        h = [h for h in self.helps if h["data"].get("reason") == reason and h["id"] in self.ch.state()["help_open"]][-1]
+        self.ok("person", "answer", re=h["id"], data={"decision": decision}, body=decision)
+
+    def test_crossed_services_all_come_home_with_one_down_decision_per_full_slot(self):
+        self.s.scheduled_and_approved(["vps1", "rack1", "rack2", "rack-laptop", "ms1"])
+        self.patch("vps1")
+        self.push("env-diayn", "rack-laptop", "vps1")
+        self.push("env-ci", "rack2", "rack-laptop")
+        self.patch("rack1", between=lambda: self.push("env-web", "rack-laptop", "rack2"))
+        self.push("env-faas", "rack2", "rack-laptop")
+        self.answer("services_held", "down")  # env-web goes down with rack2
+        self.patch("rack2")
+        ref = self.ch.referee
+        # rack2 has one free seat and two of its services away: one of them goes home now.
+        self.assertEqual(ref.returning(), ["env-ci", "env-faas"])
+        self.push("env-faas", "rack2", "rack2", kind="move_back")
+        # env-ci waits for room; it does not block the other machines, and rack-laptop's slot asks the person.
+        self.assertEqual(ref.waiting_for_room(), ["env-ci"])
+        self.assertEqual(ref.service_blockers(), [])
+        self.s.refused("rack-laptop", "going_down", "services_held")
+        self.assertIn(("services_held", "rack-laptop:held"), ref.state.open_helps)
+        self.answer("services_held", "down")
+        self.patch("rack-laptop")
+        # rack-laptop is done: env-web (on rack2) and env-diayn (on vps1) go home; that frees rack2 for env-ci.
+        self.assertEqual(ref.returning(), ["env-diayn", "env-web"])
+        self.push("env-web", "rack-laptop", "rack-laptop", kind="move_back")
+        self.assertEqual(ref.returning(), ["env-ci"])  # rack2 has room again
+        self.push("env-ci", "rack2", "rack2", kind="move_back")
+        self.push("env-diayn", "rack-laptop", "rack-laptop", kind="move_back")
+        self.assertTrue(ref.services_settled())
+        self.assertEqual({n: v["host"] == v["home"] for n, v in ref.state.svc.items()},
+                         {"env-ci": True, "env-diayn": True, "env-faas": True, "env-web": True})
+        self.assertNotIn("services_away", [h["data"]["reason"] for h in self.helps])
+
+    def test_a_full_home_with_no_way_to_free_it_asks_the_person_at_once(self):
+        # Two homes each hold the other's service and are full: nothing can move, so the person decides now.
+        cfg = loads(SVC + """
+[[service]]
+name = "env-a"
+home = "rack2"
+data = "local"
+
+[[service]]
+name = "env-b"
+home = "rack-laptop"
+data = "local"
+""")
+        ch = channel(cfg, clock=self.clock)
+        s = Script(ch)
+        s.scheduled_and_approved(ORDER2)
+        ref = ch.referee
+        for n, host in (("env-faas", "rack-laptop"), ("env-a", "rack-laptop"), ("env-diayn", "rack2"), ("env-b", "rack2")):
+            ref.state.svc[n]["host"] = host  # crossed, by hand: both homes full of the other's services
+        for m in ("rack2", "rack-laptop"):
+            ref.state.phase[m] = "done"
+        self.assertEqual(ref.returning(), [])
+        self.assertEqual(ref.stuck_away(), ["env-a", "env-b", "env-diayn", "env-faas"])
+        h = ref._stuck_help(1)
+        self.assertEqual(h["data"]["reason"], "services_away")
+        self.assertIn("is full", h["body"])
+
+    def test_a_service_that_comes_home_is_no_longer_left(self):
+        Liveness.setUp(self)
+        Rules.push(self)
+        ref = self.ch.referee
+        ref.state.svc["env-faas"]["left"] = True  # the person said leave it...
+        self.s.patch("rack2")
+        out = self.s.ok("rack-laptop", "move_service", data={"service": "env-faas", "to": "rack2"})  # ...it goes home anyway
+        o2 = self.s.ok("rack2", "service_moved", data={"service": "env-faas"})
+        req = of_type(o2["derived"], "check_request")[0]
+        self.s.ok(req["to"][0], "check_result", re=req["id"],
+                  data={"machine": "rack2", "service": "env-faas", "pass": True, "evidence": {"env-faas": "ok"}})
+        self.assertFalse(ref.state.svc["env-faas"]["left"])

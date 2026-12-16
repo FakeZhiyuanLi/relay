@@ -128,6 +128,20 @@ def _outside(spans: List[Any], cover: List[Any], lo: float, hi: float) -> float:
     return total
 
 
+def _slot_wait(ref: Any, ts: float) -> Any:
+    """Why the open slot's pending machine has not gone down yet, if it waits: its agreed start, or services."""
+    slot = ref.open_slot()
+    holder = ref.state.leases.get(slot) if slot is not None else None
+    if holder is None or ref.state.phase.get(holder) != "pending" or ref.state.approved is None:
+        return None
+    begin = ref.start_at(holder)
+    if begin is not None and ts < begin - START_GRACE_S:
+        return "before_start"
+    if ref.state.svc and (ref.held(holder) or ref.service_blockers()):
+        return "held"
+    return None
+
+
 def _mean(xs: List[float]) -> str:
     return f"{sum(xs) / len(xs):.1f}" if xs else "n/a"
 
@@ -178,8 +192,12 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
     # Each service move's open span: from the accepted move_service or move_back to the message that closed it
     # (the service's check_result, or the person's skip that cancelled it). A rollback never opens.
     move_spans: Dict[int, List[Any]] = {}
+    # After each message: whether the open slot's machine waits for its agreed start ("before_start"), or for
+    # services (it runs one, or one is on its way home: "held"). Each label holds until the next message.
+    slot_wait: List[Any] = []
 
     def watch(ref: Any, m: Dict[str, Any]) -> None:
+        slot_wait.append((m["ts"], _slot_wait(ref, m["ts"])))
         for mid, mv in ref.state.moves.items():
             if mid not in move_spans:
                 move_spans[mid] = [m["ts"], m["ts"] if not mv["open"] else None]
@@ -263,26 +281,45 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
     # services have no moves, so moving is 0 and the other parts are as before.
     # The parts add up to the day in every run: a run never approved is all negotiation; one approved that never
     # went down waited from the approval to its end.
+    # Held: the open slot's machine waits for services and no move is open (nor any slot busy). Before start:
+    # it waits for its agreed start (and is not held or moving). Both come out of the wait and the idle part, so
+    # idle is time when nothing kept the next machine from going down.
     mspans = [(a, end if b is None else b) for a, b in move_spans.values()]
+    marks = slot_wait + [(end, None)]
+    held = [(t, marks[i + 1][0]) for i, (t, lab) in enumerate(slot_wait) if lab == "held"]
+    early = [(t, marks[i + 1][0]) for i, (t, lab) in enumerate(slot_wait) if lab == "before_start"]
     day = None
     if msgs:
         neg_end = approved["ts"] if approved else end
         wait_end = min(first_down.values()) if first_down else end
-        mv_wait = _outside(mspans, spans, neg_end, wait_end) / 60 if mspans else 0.0
-        mv_idle = _outside(mspans, spans, wait_end, end) / 60 if mspans and first_down else 0.0
+
+        def part(xs: List[Any], cover: List[Any], lo: float, hi: float) -> float:
+            return _outside(xs, cover, lo, hi) / 60 if xs and hi > lo else 0.0
+
+        mv_wait = part(mspans, spans, neg_end, wait_end)
+        mv_idle = part(mspans, spans, wait_end, end) if first_down else 0.0
+        h_wait = part(held, spans + mspans, neg_end, wait_end)
+        h_idle = part(held, spans + mspans, wait_end, end) if first_down else 0.0
+        e_wait = part(early, spans + mspans + held, neg_end, wait_end)
+        e_idle = part(early, spans + mspans + held, wait_end, end) if first_down else 0.0
         day = {"day": (end - start) / 60,
                "negotiation": (neg_end - start) / 60,
-               "wait": (wait_end - neg_end) / 60 - mv_wait,
+               "wait": (wait_end - neg_end) / 60 - mv_wait - h_wait - e_wait,
                "busy": sum(b - a for a, b in spans) / 60,
-               "idle": (end - wait_end) / 60 - _union_minutes(spans) - mv_idle if first_down else 0.0,
-               "moving": mv_wait + mv_idle}
+               "idle": ((end - wait_end) / 60 - _union_minutes(spans) - mv_idle - h_idle - e_idle) if first_down else 0.0,
+               "moving": mv_wait + mv_idle,
+               "held": h_wait + h_idle,
+               "before_start": e_wait + e_idle}
     jobs = ref is not None and bool(ref.cfg.jobs)
     holds = [dict(o, went_down=first_down.get(o["machine"])) for o in opened if o["hold"] is not None] if jobs else None
     start_waits = ([dict(o, went_down=first_down.get(o["machine"])) for o in opened
                     if o["hold"] is None and o["hold_at_open"] is not None] if jobs else None)
     # The person skipped a machine: a skip decision, a machine that came back after its skip, or a skipped phase.
+    # A skip on a service Help (drop a move, leave services away) skips no machine.
+    help_reason = {m["id"]: (m["data"] or {}).get("reason") for m in msgs if m["type"] == "help"}
     person_skipped = (bool(skipped_now) or bool(ref is not None and ref.state.after_skip)
-                      or any(m["type"] == "answer" and (m["data"] or {}).get("decision") == "skip" for m in msgs))
+                      or any(m["type"] == "answer" and (m["data"] or {}).get("decision") == "skip"
+                             and help_reason.get(m["re"]) not in ("services_away", "move") for m in msgs))
     talk_refused: Dict[str, Counter] = defaultdict(Counter)
     # Services: refusals of service rules or of service messages (from the log), moves (from the replay, counted as
     # the runtime counts them), downtime (from the JSON line: only the simulated world knows it).
@@ -305,7 +342,9 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
             moves = {k: sum(1 for mv in mvs if mv["kind"] in ("push", "back") and mv["result"] == k)
                      for k in ("moved", "failed", "cancelled")}
             moves["requested"] = sum(1 for mv in mvs if mv["kind"] in ("push", "back"))
-            moves["back"] = sum(1 for mv in mvs if mv["kind"] == "back" and mv["result"] == "moved")
+            # Home: a move that took the service to its home, by move_back or by a push from its host.
+            moves["home"] = sum(1 for mv in mvs if mv["kind"] in ("push", "back") and mv["result"] == "moved"
+                                and mv["to"] == ref.state.svc[name]["home"])
             moves["rolled_back"] = sum(1 for mv in mvs if mv["kind"] == "rollback")
         elif js is not None:
             moves = js.get("moves")
@@ -338,7 +377,9 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
         "timeouts": by.get("timeout", 0),
         "timeout_kinds": dict(Counter((m["data"] or {}).get("kind") or "?" for m in msgs if m["type"] == "timeout")),
         "rollbacks": by.get("rollback", 0),
-        "calls": len(calls),
+        "calls": len(ok_calls),
+        "call_errors": len(calls) - len(ok_calls),
+        "stopped": extra.get("stop_reason") or "",
         "call_s": round(sum(c["ended"] - c["started"] for c in ok_calls) / max(1, len(ok_calls)), 1),
         "out_tokens": round(sum(c["completion_tokens"] or 0 for c in ok_calls) / max(1, len(ok_calls))),
         "invalid": len(invalid),
@@ -424,6 +465,7 @@ def main() -> None:
     p.add_argument("--jsonl", nargs="*", default=[])
     p.add_argument("--like", default="")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--skip", action="append", default=[], help="leave this run out entirely (repeatable)")
     a = p.parse_args()
     extras: Dict[str, Dict[str, Any]] = {}
     for path in a.jsonl:
@@ -435,6 +477,8 @@ def main() -> None:
     rows = []
     for db in a.dbs:
         for run, r in load(db, a.like).items():
+            if run in a.skip:
+                continue
             rows.append(analyze(run, r, extras.get(run, {})))
     if a.json:
         print(json.dumps(rows, indent=1))
@@ -447,7 +491,8 @@ def main() -> None:
         rb = f" ({', '.join(x['rolled_back'])})" if x["rolled_back"] else ""
         rb += f" (skipped {', '.join(x['skipped_machines'])})" if x["skipped_machines"] else ""
         print(f"| {x['run']} | {x['outcome']} | {x['done']}/5{rb} | {x['sim_min']} min | {x['wall_min']} min | "
-              f"{' > '.join(x['order'])} | {x['calls']} ({x['call_s']} s, {x['out_tokens']} tok) | {x['invalid']}"
+              f"{' > '.join(x['order'])} | {x['calls']}{' + ' + str(x['call_errors']) + ' failed' if x['call_errors'] else ''}"
+              f" ({x['call_s']} s, {x['out_tokens']} tok) | {x['invalid']}"
               f"{' + ' + str(sum(x['repairs'].values())) + ' repaired' if x['repairs'] else ''} | {hp} | {ref} | "
               f"{x['timeouts']}{_kinds(x['timeout_kinds'])} | {x['rollbacks']} | "
               f"{x['backup'] or (str(x['backup_reboot_only']) + ' (reboots only)' if x['backup_reboot_only'] else _na(x))} |")
@@ -498,7 +543,9 @@ def main() -> None:
     print("Objections, evidence and notes accepted:", {t: agg["talk"][t] for t in TALK_TYPES},
           "| refused, by rule:", {t: dict(agg["talk_refused_" + t]) for t in TALK_TYPES if agg["talk_refused_" + t]} or "none")
     calls = sum(x["calls"] for x in rows)
-    print(f"Invalid answers: {sum(x['invalid'] for x in rows)} of {calls} model calls")
+    errors = sum(x["call_errors"] for x in rows)
+    print(f"Invalid answers: {sum(x['invalid'] for x in rows)} of {calls} model calls"
+          + (f" ({errors} more calls failed and gave no answer)" if errors else ""))
     print("Messages where an agent mentions the hub or the model:",
           {x["run"]: x["hub_said"] for x in rows if x["hub_said"]} or "none")
     print("facts calls (machine asked about):", {x["run"]: x["facts_calls"] for x in rows if x["facts_calls"]} or "none")
@@ -510,8 +557,10 @@ def main() -> None:
             d = x["day"]
             print(f"- day {_min(d['day'])} min: {_min(d['negotiation'])} to approval, {_min(d['wait'])} from approval to "
                   f"the first going_down, {_min(d['busy'])} busy (going_down to passed check or skip), "
-                  f"{_min(d['idle'])} idle after the first going_down" +
-                  (f", {_min(d['moving'])} moving services (a move open, no slot busy)" if x["services"] else ""))
+                  f"{_min(d['idle'])} idle after the first going_down, {_min(d['before_start'])} waiting for an "
+                  "agreed start" +
+                  (f", {_min(d['moving'])} moving services (a move open, no slot busy), {_min(d['held'])} held by "
+                   "services (the next machine waits for them, no move open)" if x["services"] else ""))
         if x["services"]:
             print("- services:", "; ".join(_service_run(n, v) for n, v in x["services"].items()))
         print("- job holds:", "n/a (no [[job]] in the config)" if x["job_holds"] is None else
@@ -544,7 +593,7 @@ def _na(x: Dict[str, Any]) -> str:
 
 
 def _min(v: Any) -> str:
-    return "?" if v is None else f"{v:.1f}"
+    return "?" if v is None else f"{0.0 if abs(v) < 0.05 else v:.1f}"
 
 
 def _hold(h: Dict[str, Any]) -> str:
@@ -569,18 +618,26 @@ def print_day(rows: List[Dict[str, Any]]) -> None:
     """The day's length as a headline: means over all runs, and over the runs where no machine was skipped."""
     def means(xs: List[Dict[str, Any]]) -> str:
         ds = [x["day"] for x in xs if x["day"]]  # every part is set in every run, so all average over the same runs
-        part = {k: _mean([d[k] for d in ds]) for k in ("day", "negotiation", "wait", "busy", "idle", "moving")}
-        # Moving (a service move open, no slot busy) shows only in batches with services; elsewhere it is 0.
-        moving = f" + {part['moving']} moving services" if any(x["services"] for x in rows) else ""
+        keys = ("day", "negotiation", "wait", "busy", "idle", "before_start", "moving", "held")
+        part = {k: _mean([d[k] for d in ds]) for k in keys}
+        # Moving and held (services) show only in batches with services; elsewhere they are 0.
+        svc = (f" + {part['moving']} moving services + {part['held']} held by services"
+               if any(x["services"] for x in rows) else "")
         return (f"day {part['day']} = {part['negotiation']} to approval + {part['wait']} approval to first going_down + "
-                f"{part['busy']} busy + {part['idle']} idle after the first going_down{moving} ({len(ds)} runs)")
-    full = [x for x in rows if not x["person_skipped"]]
-    print("Day length, mean sim minutes:", means(rows))
-    if len(full) != len(rows):
+                f"{part['busy']} busy + {part['idle']} idle after the first going_down + {part['before_start']} "
+                f"waiting for agreed starts{svc} ({len(ds)} runs)")
+    # A run that stopped early (model errors, the wall-clock limit) says nothing about the day's length.
+    stopped = [x for x in rows if x["stopped"]]
+    ok = [x for x in rows if not x["stopped"]]
+    full = [x for x in ok if not x["person_skipped"]]
+    print("Day length, mean sim minutes" + (" (runs that stopped early left out)" if stopped else "") + ":", means(ok))
+    if stopped:
+        print("Runs that stopped early:", "; ".join(f"{x['run']} ({x['stopped'][:80]})" for x in stopped))
+    if len(full) != len(ok):
         print("Day length without runs where the person skipped a machine:", means(full))
 
 
-MOVE_KEYS = ("requested", "moved", "failed", "cancelled", "back", "rolled_back")
+MOVE_KEYS = ("requested", "moved", "failed", "cancelled", "home", "rolled_back")
 
 
 def _secs(v: float) -> str:
@@ -627,7 +684,7 @@ def print_services(rows: List[Dict[str, Any]], have_jsonl: bool) -> None:
     for x in svc_rows:
         for v in x["services"].values():
             moves.update(v["moves"] or {})
-    print("Service moves (replay; requested = push + back, back = moved home):",
+    print("Service moves (replay; requested = push + back, home = moved to the service's home, by either):",
           ", ".join(f"{k} {moves[k]}" for k in MOVE_KEYS), f"({len(svc_rows)} runs with services)")
     ref: Counter = Counter()
     for x in svc_rows:
@@ -655,7 +712,7 @@ def _service_run(name: str, v: Dict[str, Any]) -> str:
              "moves " + ", ".join(f"{k} {mv.get(k, 0)}" for k in MOVE_KEYS if k == "requested" or mv.get(k)))
     host = v["host"]
     where = f"ended on {host or '?'}" + (" (home)" if host and host == v["home"] else f" (home {v['home']})")
-    if v.get("left"):
+    if v.get("left") and host != v["home"]:
         where += ", left there by the person"
     if v.get("active") and v["active"] != host:
         where += f", serving from {v['active']}"

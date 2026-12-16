@@ -207,12 +207,15 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def _first_model(endpoint: str) -> str:
+def _first_model(endpoint: str, key: str = "") -> str:
     """The endpoint's first model, when neither --model-name nor the config names one."""
     import urllib.request
 
+    req = urllib.request.Request(endpoint.rstrip("/") + "/models")
+    if key:
+        req.add_header("Authorization", "Bearer " + key)
     try:
-        with urllib.request.urlopen(endpoint.rstrip("/") + "/models", timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=10) as r:
             return json.loads(r.read().decode("utf-8"))["data"][0]["id"]
     except (OSError, ValueError, KeyError, IndexError) as e:
         raise SystemExit(f"relay: no model name given and {endpoint}/models did not name one: {e}")
@@ -227,16 +230,20 @@ def cmd_sim(args: argparse.Namespace) -> int:
     results = []
     for i in range(args.runs):
         run = f"sim-{args.scenario}-{args.model}-{i + 1}" + (f"-{args.tag}" if args.tag else "")
+        if store.messages(run, limit=1):
+            # Running again under the same name would resume the finished log and print a false summary.
+            raise SystemExit(f"relay: run {run} is already in {args.db}; give another --tag or --db")
         name = args.model
         if args.model == "scripted":
             factory = lambda m: ScriptedModel(args.scenario)  # noqa: E731
         else:
             cfg = load(args.config) if os.path.exists(expand(args.config)) else None
             endpoint = args.endpoint or (cfg.model.endpoint if cfg else "http://127.0.0.1:8000/v1")
-            name = args.model_name or (cfg.model.name if cfg else "") or _first_model(endpoint)
             mc = cfg.model if cfg else None
+            key = os.environ.get(mc.api_key_env if mc else "RELAY_MODEL_KEY", "")
+            name = args.model_name or (cfg.model.name if cfg else "") or _first_model(endpoint, key)
             factory = lambda m, run=run: DirectModel(  # noqa: E731
-                endpoint, name, m, store=store, run=run,
+                endpoint, name, m, store=store, run=run, api_key=key,
                 max_tokens=mc.max_tokens if mc else 2048, json_mode=mc.json_mode if mc else True,
                 thinking=mc.thinking if mc else True)
         concurrency = args.concurrency if args.concurrency is not None else (5 if args.model == "llm" else 1)
