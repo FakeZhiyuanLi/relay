@@ -46,6 +46,7 @@ class FakeHost(rp.Host):
         self.files = {}
         self.links = {}
         self.modes = {}  # path -> (st_mode, uid, gid)
+        self.dirlinks = {}  # a symlink path -> the (st_mode, uid, gid) of the root directory it leads to
         self.remote = {}  # url -> bytes
         self.boot = "boot-1"
         self.kernel_list = ["6.8.0-151-generic"]
@@ -101,6 +102,12 @@ class FakeHost(rp.Host):
         if path in self.links:
             return self.links[path]
         raise FileNotFoundError(path)
+
+    def dir_link(self, path):
+        if path in self.dirlinks:
+            mode, uid, gid = self.dirlinks[path]
+            return os.stat_result((mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+        return None
 
     def exists(self, path):
         return path in self.files or os.path.lexists(path)
@@ -291,6 +298,18 @@ class VerifyDeb(unittest.TestCase):
         self.h.modes["/usr/bin/sudo2"] = (REG | 0o755, 0, 0)
         self.d.data.append(("./usr/bin/sudo2", "link", "./usr/bin/sudo", 0o4755))
         self.assertIn("member ./usr/bin/sudo2 has mode bits 0o4000 the installed path lacks", self.check())
+
+    def test_a_directory_installed_through_a_root_symlink_passes(self):
+        # merged /usr: the deb ships ./lib/, the machine has /lib -> usr/lib
+        self.d.data.append(("./lib/", "dir", None, 0o755))
+        self.h.modes["/lib"] = (stat.S_IFLNK | 0o777, 0, 0)
+        self.h.dirlinks["/lib"] = (DIR | 0o755, 0, 0)
+        self.assertEqual(self.check(), [])
+
+    def test_a_directory_where_a_symlink_leads_elsewhere_fails(self):
+        self.d.data.append(("./lib/", "dir", None, 0o755))
+        self.h.modes["/lib"] = (stat.S_IFLNK | 0o777, 1000, 1000)  # not root's: dir_link gives nothing
+        self.assertIn("directory ./lib is not installed", self.check())
 
     def test_a_moved_symlink_fails(self):
         self.d.data[4] = ("./usr/bin/sudoedit", "sym", "/tmp/evil", 0o777)
@@ -540,6 +559,21 @@ class AptFlow(unittest.TestCase):
             rp.sys.stdout = real
         self.assertIn(["apt-mark", "unhold", "sudo"], self.h.calls)
         self.assertEqual(rp.State(self.h).data["temp_holds"], [])
+
+
+class MultiArch(unittest.TestCase):
+    def test_a_multi_arch_package_is_compared_under_its_plain_name(self):
+        h = FakeHost()
+        try:
+            h.answers[("dpkg-query", "-W")] = rp.Result(0, "libbpf1:amd64\tamd64\t1:1.3.0-2ubuntu0.1\tii \nsudo\tamd64\t1.1\tii \n")
+            after = rp.Apt(h).snapshot()
+            self.assertEqual(sorted(after), ["libbpf1", "sudo"])
+            plan = {"upgrade": {"libbpf1": {"old": "1:1.3.0-2build2", "new": "1:1.3.0-2ubuntu0.1", "arch": "amd64"},
+                                "sudo": {"old": "1.0", "new": "1.1", "arch": "amd64"}}, "install": {}, "remove": {}}
+            before = {"libbpf1": ("1:1.3.0-2build2", "ii"), "sudo": ("1.0", "ii")}
+            self.assertEqual(rp.Apt(h).outside_plan({"plan": plan}, before, after), {})
+        finally:
+            h.cleanup()
 
 
 class Status(unittest.TestCase):

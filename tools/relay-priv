@@ -189,6 +189,18 @@ class Host:
     def readlink(self, path: str) -> str:
         return os.readlink(path)
 
+    def dir_link(self, path: str):
+        """The directory a root-owned symlink leads to, when that directory is root's (merged /usr: /lib ->
+        usr/lib). dpkg unpacks a directory member's contents through such a link."""
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISLNK(st.st_mode) or st.st_uid != 0:
+                return None
+            target = os.stat(path)
+            return target if stat.S_ISDIR(target.st_mode) and target.st_uid == 0 else None
+        except OSError:
+            return None
+
     def exists(self, path: str) -> bool:
         return os.path.lexists(path)
 
@@ -392,7 +404,10 @@ class Apt:
         return self.h.run(["dpkg", "--audit"], 120).out.strip()
 
     def snapshot(self) -> dict:
-        return {n: (v["version"], v["status"]) for n, v in self.installed().items()}
+        """Every installed package once: a Multi-Arch "name:arch" is kept under its plain name, as apt's plan
+        names it, unless another architecture of it differs."""
+        out = {n: (v["version"], v["status"]) for n, v in self.installed().items()}
+        return {n: v for n, v in out.items() if not (":" in n and out.get(n.split(":")[0]) == v)}
 
     # ---- plan and stage
 
@@ -762,6 +777,8 @@ def verify_deb(host: Host, path: str, name: str, version: str, arch: str):
                     disk = host.lstat(live)
                 except OSError:
                     disk = None
+                if m.isdir() and disk is not None and stat.S_ISLNK(disk.st_mode):
+                    disk = host.dir_link(live)
                 if (m.uid, m.gid) != (0, 0) or (m.uname or "root") != "root" or (m.gname or "root") != "root":
                     if disk is None or (m.uid, m.gid) != (disk.st_uid, disk.st_gid):
                         problems.append(f"member {n} is owned by {m.uid}:{m.gid}, not as installed")
