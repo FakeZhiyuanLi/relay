@@ -25,11 +25,14 @@ sudo sh tools/install-relay-priv USER
    (read as you, not as root), its sha256, and a diff against an installed copy if there is one;
 2. shows the sudoers rule and checks it with `visudo`;
 3. asks `Install these? [y/N]`, at the terminal only;
-4. installs the copy it showed to `/usr/local/sbin/relay-priv` (root, 0755) and runs `relay-priv status` as
-   root. relay-priv refuses to run if its interpreter, its library paths, itself or anything it loaded can
-   be written by anyone but root; then, or if it reports another sha256 than the one shown, the installer
-   removes it again;
-5. installs the rule as `/etc/sudoers.d/relay-priv` (root, 0440) and checks all of sudoers again.
+4. installs the copy it showed beside the target (`/usr/local/sbin/relay-priv.new`) and runs its `status`
+   as root. relay-priv refuses to run if its interpreter, its library paths, itself or anything it loaded
+   can be written by anyone but root; then, or if it reports another sha256 than the one shown, the
+   installer deletes the new copy and changes nothing else. Otherwise it moves the copy over the target
+   (root, 0755);
+5. installs the rule as `/etc/sudoers.d/relay-priv` (root, 0440) and checks all of sudoers again;
+6. runs `sudo -n /usr/local/sbin/relay-priv status` as the agent's account and checks the sha256 (exit 3 if
+   the account cannot run it without a password).
 
 The rule, for an agent account `relay`:
 

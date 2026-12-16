@@ -79,10 +79,14 @@ head -1 "$COPY" | grep -qx '#!/usr/bin/python3 -I' || die "unexpected first line
 SHA=$(sha256sum "$COPY" | cut -d' ' -f1)
 
 echo "== relay-priv to install"
-if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v git >/dev/null && command -v runuser >/dev/null; then
+if [ -n "${RELAY_COMMIT:-}" ]; then
+  # set by a wrapper that copied the files here; compare the sha256 below with the one it showed
+  case "$RELAY_COMMIT" in *[!0-9a-f]*) die "unexpected RELAY_COMMIT" ;; esac
+  echo "commit $RELAY_COMMIT (as the sender states)"
+elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v git >/dev/null && command -v runuser >/dev/null; then
   # git runs as the person, not as root: their checkout's configuration is theirs to trust
   runuser -u "$SUDO_USER" -- git -C "$SRC_DIR" --no-pager log -1 --no-show-signature --format='commit %H %s' 2>/dev/null \
-    || echo "commit: (not shown)"
+    || echo "commit: (not a git checkout)"
 fi
 echo "sha256 $SHA"
 if [ -f "$TARGET" ]; then
@@ -103,16 +107,28 @@ visudo -cf "$WORK/sudoers" >/dev/null || die "the sudoers rule does not validate
 ask "Install these?" || die "nothing changed"
 
 install -d -o root -g root -m 0755 /usr/local/sbin
-install -o root -g root -m 0755 "$COPY" "$TARGET"
-if ! out=$("$TARGET" status); then
-  rm -f "$TARGET"
-  die "relay-priv refused to run, so it was removed again: $out"
+# Beside the target first, checked, then moved over it: a copy that fails its check leaves an installed
+# relay-priv as it was.
+install -o root -g root -m 0755 "$COPY" "$TARGET.new"
+if ! out=$("$TARGET.new" status); then
+  rm -f "$TARGET.new"
+  die "relay-priv refused to run, so nothing was changed: $out"
 fi
 case "$out" in
   *"\"sha256\": \"$SHA\""*) ;;
-  *) rm -f "$TARGET"; die "the installed relay-priv reports another sha256 than the one shown; removed again" ;;
+  *) rm -f "$TARGET.new"; die "the new relay-priv reports another sha256 than the one shown; nothing was changed" ;;
 esac
+mv -f "$TARGET.new" "$TARGET"
 install -o root -g root -m 0440 "$WORK/sudoers" "$SUDOERS"
 visudo -c >/dev/null || { rm -f "$SUDOERS"; die "sudoers no longer validates; the rule was removed"; }
+# The rule works for the agent's account, without a password:
+if command -v runuser >/dev/null; then
+  check=$(runuser -u "$USER_NAME" -- sudo -n "$TARGET" status 2>&1 || true)
+else
+  check=$(su -s /bin/sh "$USER_NAME" -c "sudo -n $TARGET status" 2>&1 || true)
+fi
+case "$check" in
+  *"\"sha256\": \"$SHA\""*) echo "checked: $USER_NAME runs sudo -n $TARGET status without a password" ;;
+  *) echo "install-relay-priv: installed, but $USER_NAME cannot run it through sudo yet: $check" >&2; exit 3 ;;
+esac
 echo "installed $TARGET (sha256 $SHA) and $SUDOERS."
-echo "Check as $USER_NAME: sudo -n $TARGET status"
