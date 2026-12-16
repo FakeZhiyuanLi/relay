@@ -954,6 +954,10 @@ class Driver(unittest.TestCase):
         self.answers = [(1, "", "sudo: a password is required\n")]
         self.assertIn("not allowed through sudo", self.driver().reboot()["error"])
 
+    def test_a_sudo_rs_refusal_is_summed_up(self):
+        self.answers = [(1, "", "sudo: interactive authentication is required\n")]  # sudo-rs on rack1
+        self.assertIn("not allowed through sudo", self.driver().reboot()["error"])
+
     def test_a_timed_out_apply_is_followed_to_its_outcome(self):
         self.answers = [(124, "", "timed out"),
                         (0, json.dumps({"ok": True, "running": True, "txn": {"state": "applying"}}), ""),
