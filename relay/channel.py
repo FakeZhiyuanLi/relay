@@ -36,7 +36,10 @@ class ConfigMismatch(RuntimeError):
 
 
 def _pinned(cfg: Config) -> Dict[str, Any]:
-    return {"machines": [vars(m) for m in cfg.machines], "rules": vars(cfg.rules), "jobs": [vars(j) for j in cfg.jobs]}
+    out = {"machines": [vars(m) for m in cfg.machines], "rules": vars(cfg.rules), "jobs": [vars(j) for j in cfg.jobs]}
+    if cfg.services:  # only then, so runs from before services resume as they were
+        out["services"] = [vars(s) for s in cfg.services]
+    return out
 
 
 class Channel:

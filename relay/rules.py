@@ -15,6 +15,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .config import Config, Job
 from .protocol import AGENT_TYPES, ALL, CHANNEL, PERSON, PERSON_TYPES, InvalidMessage, has_evidence
+from .services import (SERVICE_HELPS, SERVICE_RACE_RULES, SERVICE_RULES, SERVICE_TYPES, ServiceRules,
+                       init_service_state)
 
 PENDING, DOWN, AWAITING_CHECK, FAILED, DONE = "pending", "down", "awaiting_check", "failed", "done"
 # The person released the machine's slot: the day goes on without it. It may still come back and be checked.
@@ -22,7 +24,8 @@ SKIPPED = "skipped"
 
 # A machine's own lifecycle. These are never refused for the budget or the round limit: a machine that
 # is down must always be able to come back, roll back, and be checked.
-LIFECYCLE = ("going_down", "back", "rollback", "check_result")
+# Never refused for the budget or the round limit: a machine (or a service) must always be able to come back.
+LIFECYCLE = ("going_down", "back", "rollback", "check_result", "move_back", "service_moved")
 # Negotiation messages a party of an escalated thread may not send until the person answers.
 NEGOTIATION = ("propose", "object", "evidence", "note")
 START_GRACE_S = 60.0  # going_down up to a minute before the agreed start is on time
@@ -30,8 +33,8 @@ MAX_HOLD_MINUTES = 720  # a slot length used for job windows is capped, so a hol
 JOB_MARGIN_S = 300  # a slot must end this long before a job window (slots run over), and start this long after
 
 # Helps whose answer must carry a decision the channel acts on.
-DECISION_HELPS = ("overdue", "timeout", "no_checker")
-DECISIONS = ("wait", "skip")
+DECISION_HELPS = ("overdue", "timeout", "no_checker") + tuple(SERVICE_HELPS)
+DECISIONS = ("wait", "skip", "down")
 MAX_REASKS = 3  # overdue checks the channel asks for after a skip while down before it leaves it to the person
 
 
@@ -110,13 +113,13 @@ def slot_fits(cfg: Config, machine: str, minutes: int, now: float) -> bool:
 
 # Refusals for these rules are never part of a disagreement, so they do not count as rounds.
 _NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender", "help_open", "too_early", "job_window", "slot_move",
-                "fixed_slot", "stale_check", "needs_lost"}
+                "fixed_slot", "stale_check", "needs_lost"} | SERVICE_RULES
 
 # Rules whose outcome other agents' messages can change, so a refusal can come from a race between agents
 # that acted on the same snapshot. A rule that reads only the sender's own state (bad_phase, help_open,
 # not_approved) or the message's form (cite, no_evidence, ...) never can.
 RACE_RULES = {"lease", "stale_version", "locked", "one_machine_down", "round_limit", "checker_first", "stale_check",
-              "not_checker"}
+              "not_checker"} | SERVICE_RACE_RULES
 
 
 @dataclass
@@ -199,13 +202,14 @@ class State:
         self.down_spans: Dict[str, List[List[Optional[float]]]] = {m: [] for m in names}  # [start, end or None]
         self.estimates: Dict[str, int] = {}  # machine -> minutes its owner gave after approval (note)
         self.jobs_reported: List[str] = []  # "job|window start" already reported as missed
+        init_service_state(self, cfg)
         self.stopped = False
         self.first_ts = 0.0
         self.last_id = 0
         self.last_ts = 0.0
 
 
-class Referee:
+class Referee(ServiceRules):
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.names = cfg.names
@@ -429,6 +433,13 @@ class Referee:
             raise InvalidMessage("data.machine is not a machine of this run")
         if mtype in ("going_down", "back", "rollback") and data.get("machine") not in (None, *self.names):
             raise InvalidMessage("data.machine is not a machine of this run")
+        if mtype in SERVICE_TYPES or (mtype in ("check_result", "check_request") and data.get("service") is not None):
+            if not s.svc:
+                return Refusal("sender", "this run has no services to move")
+            if data.get("service") not in s.svc:
+                raise InvalidMessage(f"data.service is not a service of this run ({', '.join(sorted(s.svc))})")
+            if mtype == "move_service" and data.get("to") not in self.names:
+                raise InvalidMessage("data.to is the machine that takes the service; it must be a machine of this run")
 
         is_agent = sender in self.names
         if is_agent and mtype not in AGENT_TYPES:
@@ -497,8 +508,10 @@ class Referee:
                 return Refusal("cite", f"help {msg['re']} no longer applies: {s.moot_helps[msg['re']]}", msg["re"])
             return Refusal("cite", f"help {msg['re']} is already answered", msg["re"])
         info = s.helps.get(msg["re"]) or {}
-        if info.get("reason") in DECISION_HELPS and msg["data"].get("decision") not in DECISIONS:
-            return Refusal("cite", 'this help needs a decision: data.decision "wait" or "skip"', msg["re"])
+        allowed = SERVICE_HELPS.get(info.get("reason"), ("wait", "skip"))
+        if info.get("reason") in DECISION_HELPS and msg["data"].get("decision") not in allowed:
+            return Refusal("cite", "this help needs a decision: data.decision " + " or ".join(f'"{d}"' for d in allowed),
+                           msg["re"])
         if info.get("reason") in DECISION_HELPS and not self._help_current(info):
             m = info.get("machine")
             return Refusal("cite", f"help {msg['re']} no longer applies: {m} is {s.phase.get(m)} now", msg["re"])
@@ -629,6 +642,9 @@ class Referee:
                     msg["re"],
                     {"job": name, "until": w1},
                 )
+        r = self._check_services_down(m, msg["re"])
+        if r:
+            return r
         return self._one_down(m, msg["re"])
 
     def _check_back(self, msg: Dict[str, Any]) -> Optional[Refusal]:
@@ -658,6 +674,8 @@ class Referee:
 
     def _check_check_result(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         s = self.state
+        if msg["data"].get("service") is not None:
+            return self._check_service_result(msg)
         target = msg["data"]["machine"]
         rid, why = self.request_for(msg)
         if rid is None:
@@ -775,6 +793,8 @@ class Referee:
             self._close_requests(sender, lambda r: True)
             self._close_helps(sender, None, f"{sender} came back")
             self._close(lambda e: e.machine == sender and ("check_result" in e.types or e.key[1] in ("down", "rollback")))
+        elif mtype in SERVICE_TYPES or (mtype in ("check_request", "check_result") and data.get("service") is not None):
+            self._apply_service(msg)
         elif mtype == "check_request":
             target = data["machine"]
             kind = data.get("kind", "back")
@@ -814,6 +834,7 @@ class Referee:
             elif data["pass"]:
                 s.phase[target] = DONE
                 s.done_ts[target] = msg["ts"]
+                self._expect_return(msg, target)
                 self._close_helps(target, ("check",), f"{target}'s check was posted")
                 self._expect_open_slot(msg)
             else:
@@ -868,7 +889,12 @@ class Referee:
             if e is not None:
                 e.closed = True
             m = data.get("machine")
-            s.timeouts[mid] = {"kind": self._timeout_kind(data), "machine": m, "for": data["for"]}
+            tkind = self._timeout_kind(data)
+            if data["kind"] in ("move", "return"):
+                tkind = data["kind"]
+            elif data["for"] in s.service_checks:
+                tkind = "service_check"
+            s.timeouts[mid] = {"kind": tkind, "machine": m, "for": data["for"]}
             if m in s.phase and data["kind"] in ("down", "rollback") and s.phase[m] == DOWN:
                 s.overdue[m] = mid
             if s.timeouts[mid]["kind"] == "slot" and m in s.phase and s.phase[m] == PENDING:
@@ -903,7 +929,7 @@ class Referee:
 
         if msg.get("expects"):
             ex = msg["expects"]
-            loose = sender == CHANNEL
+            loose = sender == CHANNEL and data.get("kind") != "service"  # a service check answers its own request
             machine = data.get("machine") if loose else None
             self._expect(msg, "expects", set(ex["from"]), tuple(ex["types"]), ex["within_s"], machine, loose)
 
@@ -923,6 +949,11 @@ class Referee:
         m = info.get("machine")
         decision = msg["data"].get("decision")
         kind = info.get("kind")
+        if info.get("reason") in SERVICE_HELPS:
+            if not self._help_current(info):
+                return
+            if self._decide_service(msg, info):
+                return
         if m not in s.phase or decision not in DECISIONS or not self._help_current(info):
             return
         if decision == "skip":
@@ -967,7 +998,8 @@ class Referee:
             return p == FAILED
         if kind == "check":
             return p == AWAITING_CHECK
-        return False
+        svc = self._help_current_service(info)
+        return bool(svc)
 
     def _overdue_live(self, machine: str) -> bool:
         """An overdue check of the machine is asked for and its deadline has not passed (a timed-out request
@@ -1000,7 +1032,8 @@ class Referee:
             return {"reason": "failed_checks", "subject": data["machine"]}
         if reason in DECISION_HELPS:
             return {"reason": reason, "subject": f"{data['machine']}:{data['kind']}", "machine": data["machine"],
-                    "kind": data["kind"], "timeout": data.get("timeout"), "blocked": bool(data.get("blocked_by"))}
+                    "kind": data["kind"], "timeout": data.get("timeout"), "blocked": bool(data.get("blocked_by")),
+                    "services": data.get("services"), "move": data.get("move")}
         if reason == "job_missed":
             return {"reason": "job_missed", "subject": data["key"]}
         return {"reason": "rounds", "subject": str(data["thread"]), "thread": data["thread"]}
@@ -1067,6 +1100,8 @@ class Referee:
             if e.closed or sender not in e.waiting or mtype not in e.types:
                 continue
             if e.loose:
+                if mtype == "check_result" and msg["data"].get("service") is not None:
+                    continue  # a service check is not a check of its host machine
                 if e.machine is not None and self._machine_of(msg) != e.machine:
                     continue
             elif msg["re"] != e.key[0]:
@@ -1125,6 +1160,8 @@ class Referee:
                                            f"{m} is back. Check it from outside and post check_result with evidence."))
         if mtype == "timeout":
             out.extend(self._react_timeout(msg))
+        if s.svc:
+            out.extend(self._react_service(msg))
         if mtype == "answer":
             info = s.helps.get(msg["re"]) or {}
             m = info.get("machine")
@@ -1199,6 +1236,8 @@ class Referee:
         s = self.state
         info = s.timeouts.get(msg["id"]) or {}
         kind, m = info.get("kind"), info.get("machine")
+        if kind in ("move", "service_check", "return"):
+            return self._react_service_timeout(msg, info)
         if kind not in ("down", "rollback", "slot", "failed", "check") or m not in s.phase:
             return []
         out: List[Dict[str, Any]] = []
@@ -1364,6 +1403,11 @@ class Referee:
                 if not e.closed
             ],
             "stopped": s.stopped,
+            **({"services": self.services_summary(),
+                "service_checks": [{"id": rid, "machine": r["machine"], "service": r["service"], "checker": r["checker"]}
+                                   for rid, r in sorted(s.service_checks.items()) if r["open"]],
+                "room": {m: self.room(m) for m in self.names if self.capacity(m) > 0},
+                "waivers": {m: list(v) for m, v in s.waivers.items()}} if s.svc else {}),
             "last_id": s.last_id,
             "approved_at": s.approved_ts,
             "starts_at": {m: t for m in self.names if (t := self.start_at(m)) is not None},
@@ -1414,7 +1458,8 @@ def draft(
 
 
 def may_act_summary(
-    summary: Dict[str, Any], cfg: Config, machine: str, action: str, target: Optional[str] = None
+    summary: Dict[str, Any], cfg: Config, machine: str, action: str, target: Optional[str] = None,
+    service: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Whether `machine`'s agent may run `action` now, judged from the hub's state summary."""
     if summary.get("stopped"):
@@ -1438,6 +1483,25 @@ def may_act_summary(
         if phase == DOWN and reason == "rollback":
             return True, ""
         return False, "post rollback on the channel before rolling back"
+    if action == "start_service":
+        svc = (summary.get("services") or {}).get(service)
+        if svc is None:
+            return False, "start_service needs args.service, a service of this run"
+        mv = svc.get("move")
+        if mv is None or mv["to"] != machine:
+            return False, (f"no move of {service} to {machine} is open: wait for move_service"
+                           + (f" (or post move_back first: {service} is yours)" if svc["home"] == machine else ""))
+        if mv.get("moved"):
+            return False, f"{service} on {machine} was already reported (service_moved)"
+        return True, ""
+    if action == "check" and service is not None:
+        if target is None or target not in cfg.names:
+            return False, f"check of a service needs args.target, the machine that runs {service} now"
+        asked = [r["checker"] for r in summary.get("service_checks", []) if r["machine"] == target and r["service"] == service]
+        if machine not in asked:
+            return False, (f"you do not check {service} on {target}" + (f"; {', '.join(asked)} does" if asked else
+                           "; nobody asked for that check"))
+        return True, ""
     if action == "check":
         if target is None or target not in cfg.names:
             return False, "check needs args.target, a machine"

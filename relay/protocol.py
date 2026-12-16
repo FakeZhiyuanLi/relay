@@ -23,6 +23,9 @@ AGENT_TYPES = (
     "rollback",
     "help",
     "note",
+    "move_service",
+    "move_back",
+    "service_moved",
 )
 CHANNEL_TYPES = ("check_request", "refused", "timeout", "approve_request", "help")
 PERSON_TYPES = ("approved", "answer", "stop")
@@ -217,8 +220,17 @@ def _check_data(mtype: str, data: Dict[str, Any], machine_count: int) -> None:
         if minutes is not None and (not _int(minutes) or not (1 <= minutes <= 1440)):
             raise InvalidMessage("data.minutes must be an integer from 1 to 1440")
     elif mtype == "answer":
-        if data.get("decision") not in (None, "wait", "skip"):
-            raise InvalidMessage('data.decision must be "wait" or "skip"')
+        if data.get("decision") not in (None, "wait", "skip", "down"):
+            raise InvalidMessage('data.decision must be "wait", "skip" or "down"')
+    elif mtype in ("move_service", "move_back", "service_moved"):
+        if not isinstance(data.get("service"), str) or not data["service"]:
+            raise InvalidMessage(f"{mtype} needs data.service, the service's name")
+        if mtype == "move_service" and not isinstance(data.get("to"), str):
+            raise InvalidMessage("move_service needs data.to, the machine that takes the service "
+                                 "(the envelope's to only lists who reads the message)")
+        for k in ("from", "on"):
+            if k in data and not isinstance(data[k], str):
+                raise InvalidMessage(f"data.{k} must be a machine name")
 
 
 def has_evidence(data: Dict[str, Any]) -> bool:
