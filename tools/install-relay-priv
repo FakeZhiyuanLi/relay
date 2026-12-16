@@ -37,13 +37,43 @@ root_only() {  # root_only DIR: DIR is root's and only root can write it
 
 if [ "${1:-}" = "--remove" ]; then
   [ $# = 1 ] || die "usage: sudo sh $0 USER | --remove"
-  holds=""
+  holds="" open="" timers="" temp=""
   if [ -f "$STATE" ] && [ -x /usr/bin/python3 ]; then
-    holds=$(/usr/bin/python3 -I -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1])).get("relay_holds", [])))' "$STATE" 2>/dev/null || true)
+    # one line each: the open change's state (if any), stopped timers, temporary holds, rollback holds
+    info=$(/usr/bin/python3 -I -c '
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+t = d.get("txn") or {}
+ok = lambda xs: " ".join(x for x in xs if re.fullmatch(r"[A-Za-z0-9@._+:-]+", x))
+print(t.get("state", "") if t.get("state") in ("applying", "applied", "rolling_back", "rollback_failed") else "")
+print(ok(d.get("stopped_timers", [])))
+print(ok(d.get("temp_holds", [])))
+print(ok(d.get("relay_holds", [])))' "$STATE" 2>/dev/null || true)
+    open=$(printf '%s\n' "$info" | sed -n 1p)
+    timers=$(printf '%s\n' "$info" | sed -n 2p)
+    temp=$(printf '%s\n' "$info" | sed -n 3p)
+    holds=$(printf '%s\n' "$info" | sed -n 4p)
+  fi
+  if [ -n "$open" ]; then
+    die "a relay-priv change is open here (state $open): only relay-priv can roll it back. Finish it first (sudo $TARGET rollback, or done once checked), then remove"
   fi
   ask "Remove $SUDOERS and $TARGET?" || die "nothing changed"
-  rm -f "$SUDOERS" "$TARGET"
+  rm -f "$SUDOERS" "$TARGET" "$TARGET.new"
   echo "removed $SUDOERS and $TARGET"
+  for timer in $timers; do  # stopped by relay-priv during a change; only its done would start them again
+    systemctl start "$timer" && echo "started $timer again (relay-priv had stopped it)"
+  done
+  if [ -n "$temp" ] && command -v apt-mark >/dev/null; then
+    # shellcheck disable=SC2086
+    apt-mark unhold $temp >/dev/null && echo "lifted relay-priv's temporary holds: $temp"
+  fi
+  if [ -n "$timers$temp" ]; then
+    /usr/bin/python3 -I -c '
+import json, os, sys
+p = sys.argv[1]; d = json.load(open(p)); d["stopped_timers"] = []; d["temp_holds"] = []
+with open(p + ".tmp", "w") as f: json.dump(d, f)
+os.replace(p + ".tmp", p)' "$STATE" || true
+  fi
   if [ -n "$holds" ]; then
     echo "relay-priv held these packages after its last rollback: $holds"
     if command -v apt-mark >/dev/null && ask "Lift these holds now (apt-mark unhold)?"; then
