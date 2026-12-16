@@ -27,6 +27,7 @@ from .config import Config
 
 PRIV_PATH = "/usr/local/sbin/relay-priv"
 PRIV = ["sudo", "-n", PRIV_PATH]
+REBOOT_GRACE_S = 120.0  # how long a scheduled reboot may take to stop the agent
 PERSON_STEP = ("On macOS the update needs a volume owner's password, and with FileVault on the person must unlock "
                "the machine after its restart: ask the person (help) to install the update at the console, and post "
                "back once the machine is up and you are running again.")
@@ -189,7 +190,12 @@ class RealDriver:
             return {"ok": True, "dry_run": True, "would_reboot": True}
         if self.manager == "macos":
             return {"ok": False, "person_step": True, "error": PERSON_STEP}
-        return self._priv("reboot", 300)
+        out = self._priv("reboot", 300)
+        if out.get("ok"):
+            # The machine goes down within seconds and takes the agent with it: the agent records this result,
+            # then waits this long instead of asking its model again (and calling reboot again).
+            out["wait_down_s"] = float(out.get("in_s", 5)) + REBOOT_GRACE_S
+        return out
 
     def rollback(self) -> Dict[str, Any]:
         if self.dry_run:

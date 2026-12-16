@@ -102,8 +102,10 @@ reverse transaction built from what is installed now, after clearing duplicates 
 The result is judged from the final package set. A new kernel stays installed; the old one is made the
 default boot entry and a reboot is required.
 
-**Holds.** The holds from a rollback last until the next patch day: the next `apply` lifts them before it
-plans. A temporary hold used while planning is recorded and lifted by the next call if relay-priv was
+**Holds.** The holds from a rollback keep those updates out for the rest of that patch day (there is no
+second attempt on the same day). After 16 hours, the next `list` or `apply` lifts them before it plans, so the
+next patch day offers the updates again (`list` names them in `holds_lifted`). The person can lift them
+sooner with `sudo apt-mark unhold NAME`. A temporary hold used while planning is recorded and lifted by the next call if relay-priv was
 stopped in between.
 
 **Reboot.** `reboot` refuses when nothing needs it, and a second call within 10 minutes in the same boot.
@@ -147,3 +149,27 @@ closed change are deleted after 7 days.
 | `reboot_pending` | `done` before the reboot the change needs |
 | `untrusted_path` | relay-priv's own files or interpreter can be written by others than root |
 | `person_step` | macOS: the person updates and restarts ms1 |
+
+## Rehearsal (2026-12-16)
+
+Two throwaway containers on rack2 (Ubuntu 24.04 and Fedora 45, 2 CPUs and 2 GiB each) ran relay-priv for
+real, installed with the installer above. Each had its distribution's pending updates (Ubuntu: dpkg,
+perl-base, sudo, libbpf1; Fedora: 11, including dnf5 itself, and 2 new packages) and a stand-in service,
+`relay-fault`, whose version 1.1 breaks its health page. The hub ran on rack2, the agents in the containers
+with `--for-real` and the scripted model, and ms1's agent in dry run, checked over the tailnet.
+
+- **Direct:** `list`, `apply`, `reboot`, `rollback`, `reboot`, `done` on both, as the agent's account. Every
+  package came back to its old version, and the health page passed again.
+- **Three relay runs:** in each slot the machine applied, rebooted, failed its outside check (the fault),
+  rolled back for real, rebooted, passed the re-check and closed its change; ms1's dry run passed its check.
+  About two minutes per run.
+
+What the rehearsal found, and what was fixed:
+
+| Found | Fix |
+| --- | --- |
+| A Multi-Arch package (`libbpf1:amd64`) was reported as a change outside the plan | Packages are compared under the plain name apt plans with |
+| On merged /usr, a deb's `./lib/` directory failed verification (`/lib` is a symlink) | A directory member may be installed through a root symlink to a root directory |
+| After a rollback from local files, `Priority` differed from the archive's, so those versions could not be staged again | Archive overrides (`Priority`, `Section`, `Task`) are not compared |
+| After `reboot`, the agent called `reboot` again about 30 times in 5 seconds until the machine went down | The agent records the reboot, then waits for the machine to go down |
+| A rollback's holds would have hidden its updates on every later patch day | Holds end after 16 hours (above) |

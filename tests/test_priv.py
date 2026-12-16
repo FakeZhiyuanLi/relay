@@ -311,6 +311,11 @@ class VerifyDeb(unittest.TestCase):
         self.h.modes["/lib"] = (stat.S_IFLNK | 0o777, 1000, 1000)  # not root's: dir_link gives nothing
         self.assertIn("directory ./lib is not installed", self.check())
 
+    def test_archive_overrides_may_differ(self):
+        self.d.fields["Priority"] = "important"  # dpkg recorded "optional" from a local .deb after a rollback
+        self.d.fields["Section"] = "admin"
+        self.assertEqual(self.check(), [])
+
     def test_a_moved_symlink_fails(self):
         self.d.data[4] = ("./usr/bin/sudoedit", "sym", "/tmp/evil", 0o777)
         self.assertIn("symlink ./usr/bin/sudoedit points elsewhere than the installed one", self.check())
@@ -536,11 +541,34 @@ class AptFlow(unittest.TestCase):
             rp.cmd_rollback(self.h, self.state)
         self.assertEqual(e.exception.code, "nothing_to_roll_back")
 
-    def test_a_new_patch_day_lifts_the_last_rollbacks_holds_before_planning(self):
+    def rolled_back_and_closed(self):
         self.applied()
         rp.cmd_rollback(self.h, self.state)
         self.h.boot = "boot-2"
         rp.cmd_done(self.h, self.state)
+
+    def test_on_the_same_day_the_rolled_back_updates_stay_held(self):
+        self.rolled_back_and_closed()
+        self.sim = ""  # apt hides the held package
+        self.assertNotIn("holds_lifted", rp.cmd_list(self.h, self.state))
+        rp.cmd_apply(self.h, self.state)
+        self.assertNotIn(["apt-mark", "unhold", "sudo"], self.h.calls)
+        self.assertEqual(self.state.data["relay_holds"], ["sudo"])
+
+    def test_the_next_patch_days_list_offers_the_held_updates_again(self):
+        self.rolled_back_and_closed()
+        self.state.data["relay_holds_at"] -= rp.HOLD_S + 1
+        self.state.save()
+        out = rp.cmd_list(self.h, self.state)
+        self.assertEqual((out["holds_lifted"], out["relay_holds"]), (["sudo"], []))
+        unhold = self.h.calls.index(["apt-mark", "unhold", "sudo"])
+        first_sim = max(i for i, c in enumerate(self.h.calls) if c[:2] == ["apt-get", "-s"])
+        self.assertLess(unhold, first_sim)
+
+    def test_a_new_patch_day_lifts_the_last_rollbacks_holds_before_planning(self):
+        self.rolled_back_and_closed()
+        self.state.data["relay_holds_at"] -= rp.HOLD_S + 1
+        self.state.save()
         calls_before = len(self.h.calls)
         self.applied()
         later = self.h.calls[calls_before:]
@@ -917,6 +945,11 @@ class Driver(unittest.TestCase):
         self.assertEqual((out["ok"], out["error"]), (False, "busy"))
         self.assertNotIn("noise", json.dumps(out))
 
+    def test_a_scheduled_reboot_says_how_long_to_wait_for_the_machine_to_go_down(self):
+        self.answers = [(0, json.dumps({"ok": True, "in_s": 5}), "")]
+        out = self.driver().reboot()
+        self.assertEqual((out["ok"], out["wait_down_s"]), (True, 5 + self.drivers.REBOOT_GRACE_S))
+
     def test_a_sudo_refusal_is_summed_up(self):
         self.answers = [(1, "", "sudo: a password is required\n")]
         self.assertIn("not allowed through sudo", self.driver().reboot()["error"])
@@ -994,6 +1027,20 @@ class AgentAndChange(unittest.TestCase):
         self.assertEqual(closed, [1, 1])
         recs = [r for r in self.ch.actions("rack2") if r["action"] == "close_change"]
         self.assertEqual([r["ok"] for r in recs], [False, True])
+
+    def test_a_real_reboot_is_recorded_before_the_agent_waits_for_the_machine_to_go_down(self):
+        import relay.agent as agent_mod
+        events = []
+        self.drv.reboot = lambda: {"ok": True, "in_s": 5, "wait_down_s": 125.0}
+        real_log, real_sleep = self.agent.client.log_action, agent_mod.time.sleep
+        self.agent.client.log_action = lambda rec: events.append(("logged", rec["action"])) or real_log(rec)
+        agent_mod.time.sleep = lambda s: events.append(("slept", s))
+        try:
+            self.agent.act({"action": "reboot", "args": {}, "why": "x"}, None, 1, 0.0)
+        finally:
+            agent_mod.time.sleep = real_sleep
+            self.agent.client.log_action = real_log
+        self.assertEqual(events, [("logged", "reboot"), ("slept", 125.0)])
 
     def test_back_is_refused_while_the_machine_still_needs_a_reboot(self):
         self.s.ok("rack2", "going_down")

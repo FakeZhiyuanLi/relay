@@ -48,6 +48,10 @@ SUBCOMMANDS = ("list", "stage", "apply", "rollback", "reboot", "status", "done")
 STATE_DIR = "/var/lib/relay-priv"
 KEEP_DAYS = 7  # a closed transaction's staged copies are kept this long
 STAGE_FRESH_S = 6 * 3600  # a staged plan older than this is planned again
+# dpkg's own bookkeeping, and archive overrides that dpkg records from wherever the package was installed
+# from (the index or a local .deb): none of them changes what is unpacked or run.
+IGNORED_FIELDS = ("Status", "Conffiles", "Config-Version", "Priority", "Section", "Task")
+HOLD_S = 16 * 3600  # a rollback's holds keep its updates out for the rest of that patch day
 REBOOT_COOLDOWN_S = 600
 LAUNCHPAD = "https://launchpad.net/ubuntu/+archive/primary/+files/"
 LAUNCHPAD_HOSTS = ("launchpad.net", "launchpadlibrarian.net")
@@ -592,6 +596,7 @@ class Apt:
         if restored:  # unattended-upgrades must not quietly put the rejected versions back
             self.h.run(["apt-mark", "hold"] + restored, 120)
             state.data["relay_holds"] = sorted(set(state.data["relay_holds"]) | set(restored))
+            state.data["relay_holds_at"] = int(time.time())
             state.save()
         kernels = sorted(n for n, v in txn["plan"]["install"].items() if v.get("kernel"))
         return {"changed": bool(files or remove or redo), "not_restored": wrong, "not_removed": left,
@@ -693,7 +698,7 @@ def verify_deb(host: Host, path: str, name: str, version: str, arch: str):
     r = host.run(["dpkg-query", "-s", pkgref], 60)
     inst_fields = _parse_stanza(r.out) if r.rc == 0 else {}
     for k in sorted(set(deb_fields) | set(inst_fields)):
-        if k not in ("Status", "Conffiles", "Config-Version") and deb_fields.get(k) != inst_fields.get(k):
+        if k not in IGNORED_FIELDS and deb_fields.get(k) != inst_fields.get(k):
             problems.append(f"control field {k} differs from the installed one")
 
     def control_path(member: str) -> str:
@@ -1196,6 +1201,11 @@ def _close_record(state: State) -> None:
 
 def cmd_list(host: Host, state: State) -> dict:
     mgr = manager_for(host)
+    lifted = []
+    if state.data["relay_holds"] and time.time() - state.data.get("relay_holds_at", 0) > HOLD_S:
+        # The rollback was on an earlier patch day: offer its updates again (on the same day they wait).
+        lifted = list(state.data["relay_holds"])
+        mgr.release_holds(state)
     mgr.refresh()
     p = mgr.pending()
     state.data["last_list"] = {"count": p["count"], "at": int(time.time()), "boot_id": host.boot_id(),
@@ -1203,7 +1213,7 @@ def cmd_list(host: Host, state: State) -> dict:
     state.save()
     return {"ok": True, "manager": mgr.name, **p, "restart_expected": True, "rollback_supported": True,
             "relay_holds": state.data["relay_holds"], "running_guests": running_guests(host),
-            "txn": summary(state.txn)}
+            "txn": summary(state.txn), **({"holds_lifted": lifted} if lifted else {})}
 
 
 def _ensure_staged(host: Host, state: State, mgr) -> dict:
@@ -1216,7 +1226,8 @@ def _ensure_staged(host: Host, state: State, mgr) -> dict:
             and txn.get("boot_id") == host.boot_id():
         return txn
     _close_record(state)
-    mgr.release_holds(state)  # a new patch day: the person's decision lifts the last rollback's holds
+    if time.time() - state.data.get("relay_holds_at", 0) > HOLD_S:
+        mgr.release_holds(state)  # a new patch day: the last rollback's holds are lifted
     mgr.refresh()
     txn = new_txn(host, mgr.name)
     state.data["txn"] = txn

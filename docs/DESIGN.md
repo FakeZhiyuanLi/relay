@@ -212,9 +212,21 @@ and the records of that answer are logged when the hub is back. A machine that n
 `your_slot_blocked_by_lost` and no open slot. `checks_asked` names, for each open check request, the machine
 asked to answer it: only that agent may run the check.
 
-A machine with `restart_with_apply` in the config (ms1, which hosts the hub and the model) applies its updates
-with relay-priv's `apply-restart`: the install ends in a restart, its agent is told not to reboot it, and it
-posts `back` once the machine is up again. Its agent needs no model answer after the install has started.
+In the simulation, a machine with `restart_with_apply` in the config (ms1, which hosts the hub and the model)
+installs and restarts in one step: its agent is told not to reboot it, and it posts `back` once the machine is
+up again. On real hardware ms1's update is the person's step: a macOS update needs a volume owner's password,
+and with FileVault on, a restart waits at the unlock screen. The real driver says so (`person_step`), and the
+agent is told to ask the person in a Help and to post `back` when ms1 is up.
+
+## relay-priv
+
+On the Linux machines every change goes through relay-priv, a root-owned helper that the agent's account may
+run through sudo with exactly one argument (`list`, `stage`, `apply`, `rollback`, `reboot`, `status` or
+`done`). Before it applies anything it stages a verified copy of every installed version the plan replaces,
+so a rollback needs no network. A change stays open until the agent closes it with `done` after its machine
+is checked and rebooted; only an open change can be rolled back. The agent closes its change when its machine
+is done for the day, and the channel refuses `back` while relay-priv still reports a reboot as required.
+[RELAY-PRIV.md](RELAY-PRIV.md) has the install steps, the sudoers rule and every rule it keeps.
 
 A machine whose check failed rolls back, and when its re-check passes it is done for the day on its old
 packages: the state's `rolled_back` names it, the agent's view says `you_rolled_back`, and the updates
@@ -228,7 +240,7 @@ each round gives every agent the same snapshot, asks the models at once and carr
 the order they arrive (or in an order shuffled by `--seed`), so agents act on states that have moved on
 the way real agents do. The hub and the model run on ms1, so while ms1 installs its updates and reboots
 (a macOS update installs during its restart) no agent can act, the person gets nothing and no deadline
-is checked (one that falls in the outage fires when the hub is back). ms1 has `restart_with_apply`, so its
+is checked (one that falls in the outage fires when the hub is back). ms1 has `restart_with_apply`, so in the simulation its
 install ends in its own restart and its agent is asked nothing in between (without it, only ms1's agent would
 be asked then, to restart it). An
 answer that arrives during the outage, or after a limit was reached, is lost. The agents are not told that

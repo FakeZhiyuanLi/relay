@@ -748,6 +748,11 @@ Message types you may send: {', '.join(AGENT_TYPES)} (help goes to the person wh
             pass
         self.records.append(record)
         rec["result"] = record["result"]
+        if a == "reboot" and record["ok"] and isinstance(result.get("wait_down_s"), (int, float)):
+            # A real reboot is scheduled: the record is sent, and the machine goes down within seconds. Waiting
+            # keeps the model from being asked (and reboot from being called) again meanwhile. If the machine is
+            # still up afterwards, the next turn shows why.
+            time.sleep(float(result["wait_down_s"]))
         return rec
 
 
