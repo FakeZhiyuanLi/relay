@@ -27,7 +27,7 @@ for the protocol and the rules.
 | relay bridge | The person's Mac | Stages approvals in Tabby; nothing runs until the person presses Enter |
 
 [LabMon](https://github.com/FakeZhiyuanLi/LabMon) is not changed. relay reads it through its `labmon`
-command and adds one note per run.
+command. One LabMon note per run is planned; until relay writes it, the person adds it.
 
 ## Principles
 

@@ -20,7 +20,7 @@ Backlog on 2026-12-14:
 | ms1 (Mac Studio, macOS 27.2.1) | Coding agents; runs the model and the relay hub | macOS 27.3, Xcode tools, 2 Homebrew | Required for macOS |
 
 **Real output:** every machine updated and rebooted where needed, every LabMon health check green
-afterwards, and a patch report per machine in LabMon.
+afterwards, and the run's report page, with one LabMon note added by the person (relay does not write it yet).
 
 ## The agents
 
@@ -33,7 +33,7 @@ machine from outside, so no agent marks its own work done.
 | vps1 agent | vps1 | rack1 | Public sites: its reboot needs my approval and must avoid the backup window |
 | rack2 agent | rack2 | rack-laptop | Must not stop a development environment someone is using |
 | rack-laptop agent | rack-laptop | rack2 | Has a running environment to keep alive |
-| ms1 agent | ms1 | rack1's hub, as a second check | Its reboot stops the model and the hub, so every agent pauses. It must not reboot while a coding session is active |
+| ms1 agent | ms1 | rack1 (ssh and the hub's /healthz) | Its reboot stops the model and the hub, so every agent pauses. It must not reboot while a coding session is active |
 
 Dependencies that set the order:
 
@@ -68,7 +68,7 @@ up to a minute, so an agent confirms with the owning agent before acting on it.
    it returns.
 4. **Check:** the checker tests the machine from outside. A pass opens the next slot; a failure makes the
    owner roll back, and the agents involved diagnose it together.
-5. **Report:** each agent writes its machine's patch report as a LabMon note.
+5. **Report:** the hub writes the run's report page; the person adds one LabMon note (relay does not write it yet).
 
 ## Where conflicts will come up
 

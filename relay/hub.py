@@ -246,7 +246,10 @@ class LabMonFacts:
 
     @staticmethod
     def _run(argv: List[str]) -> str:
-        return subprocess.run(argv, check=True, capture_output=True, text=True, timeout=20).stdout
+        # stdin from /dev/null: an ssh child must not read the hub's terminal (SIGTTIN in the background,
+        # swallowed keystrokes in the foreground).
+        return subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=20).stdout
 
     def __call__(self, machine: str) -> Dict[str, Any]:
         if not self.command:

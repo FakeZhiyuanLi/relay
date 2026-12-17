@@ -19,9 +19,9 @@ json_mode = true     # 95% valid actions instead of 60%
 max_tokens = 2048    # thinking uses 700-1300 tokens per action
 
 [labmon]
-command = ["ssh", "rack1", "~/.local/bin/labmon"]
+command = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "rack1", "~/.local/bin/labmon"]
 project = "30a375fab63c4bacadce56c377aa96cb"
-note = true
+note = true          # not written by relay yet: the person adds the run's LabMon note
 cache_s = 30
 
 [rules]
@@ -32,6 +32,7 @@ checker_must_pass = true
 check_within_s = 900
 back_within_s = 2700
 approve_within_s = 3600
+slot_within_s = 1800
 overdue_wait_s = 900        # one more wait for a machine that is late, when the person says "wait"
 job_guard_minutes = 30      # slot length assumed for job windows when nothing better is known
 last_slots = ["ms1"]        # the person fixed ms1 last (it hosts the hub and the model); the agents see the
@@ -55,7 +56,7 @@ depends_on = ["vps1", "ms1"]
 name = "vps1"
 production = true
 checked_by = "rack1"
-checks = ["tcp:vps1:22", "tcp:vps1:443"]
+checks = ["tcp:vps1:22", "tcp:vps1:443", "https://labmon.betanine.dev/", "https://docs.labmon.betanine.dev/"]
 depends_on = ["ms1"]
 
 [[machine]]
@@ -67,13 +68,13 @@ depends_on = ["ms1"]
 [[machine]]
 name = "rack-laptop"
 checked_by = "rack2"
-checks = ["tcp:rack-laptop:22"]
+checks = ["tcp:rack-laptop:22"]   # Tailscale SSH answers on 22 (no sshd)
 depends_on = ["ms1"]
 
 [[machine]]
 name = "ms1"
 checked_by = "rack1"
-checks = ["tcp:ms1:22"]
+checks = ["tcp:ms1:22", "http://100.120.134.59:8190/healthz"]   # the hub coming back counts
 depends_on = []
 restart_with_apply = true   # ms1 hosts the hub and the model: its update step restarts it, so its agent
                             # needs no model answer once the install has started
@@ -84,4 +85,6 @@ name = "backup-pull"
 runs_on = "rack1"
 needs = ["vps1"]
 at_utc = "06:15"
-minutes = 9
+minutes = 20   # the timer has RandomizedDelaySec=10min, and a pull can run long
+
+# [[service]] (movable services) is for the simulation only: `relay agent` refuses a config that has any.

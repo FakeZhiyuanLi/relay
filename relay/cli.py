@@ -151,6 +151,15 @@ def cmd_post(args: argparse.Namespace) -> int:
     return 0 if out["accepted"] else 1
 
 
+def _say(line: str, stream=None) -> None:
+    """A line (on stderr unless told) that never ends the agent: a closed pipe or terminal only loses the line,
+    and is never mistaken for a hub failure."""
+    try:
+        print(line, file=stream or sys.stderr, flush=True)
+    except (BrokenPipeError, OSError):
+        pass
+
+
 def cmd_agent(args: argparse.Namespace) -> int:
     """Run one machine's agent against the hub until the run is finished or stopped."""
     import time as _time
@@ -164,30 +173,40 @@ def cmd_agent(args: argparse.Namespace) -> int:
     if args.machine not in cfg.names:
         print(f"relay: {args.machine} is not a machine in the config", file=sys.stderr)
         return 2
+    if cfg.services:
+        # The real driver cannot start a service copy or check one; an agent asked to would crash mid-run.
+        print("relay: [[service]] entries are for the simulation only; the real driver cannot move services",
+              file=sys.stderr)
+        return 2
     with open(expand(args.token_file), "r", encoding="utf-8") as f:
         token = f.read().strip()
     host, port = _split_listen(cfg.hub.listen)
     client = HubClient(args.hub or f"http://{host}:{port}", token, timeout=90)
     driver = RealDriver(args.machine, cfg, dry_run=not args.for_real)
     model = ScriptedModel(args.scripted) if args.scripted else HubModel(client)
-    agent = Agent(args.machine, cfg, client, driver, model)
     mode = "FOR REAL" if args.for_real else "dry run"
-    print(f"relay agent {args.machine} ({mode}): {len(agent.inbox)} messages replayed", flush=True)
+    agent = None
     errors = 0
     while True:
         try:
+            if agent is None:  # the hub may not be up yet (or restarting): retry like any later call
+                agent = Agent(args.machine, cfg, client, driver, model)
+                _say(f"relay agent {args.machine} ({mode}): {len(agent.inbox)} messages replayed", sys.stdout)
             st = client.state()
             if st["stopped"] or all(p in ("done", "skipped") for p in st["phases"].values()):
                 agent._close_if_done(st)  # this machine's change, if its check passed last
-                print(f"relay agent {args.machine}: run {'stopped' if st['stopped'] else 'finished'}", flush=True)
+                _say(f"relay agent {args.machine}: run {'stopped' if st['stopped'] else 'finished'}", sys.stdout)
                 return 0
             rec = agent.step(wait=args.wait)
             errors = 0
             if args.verbose or rec["action"] != "wait":
-                print(json.dumps({k: rec.get(k) for k in ("action", "args", "why", "accepted", "refused", "tries")}), flush=True)
+                _say(json.dumps({k: rec.get(k) for k in ("action", "args", "why", "accepted", "refused", "tries")}), sys.stdout)
         except (HubError, OSError) as e:
+            if isinstance(e, HubError) and e.status in (401, 403):
+                _say(f"relay agent {args.machine}: the hub refused this token ({e}); not retrying")
+                return 3
             errors += 1
-            print(f"relay agent {args.machine}: {e}; retrying", file=sys.stderr, flush=True)
+            _say(f"relay agent {args.machine}: {e}; retrying")
             _time.sleep(min(60, 2 ** min(errors, 6)))
 
 

@@ -35,9 +35,22 @@ PERSON_STEP = ("On macOS the update needs a volume owner's password, and with Fi
 
 def _run(argv: List[str], timeout: float = 120.0) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as e:
-        return subprocess.CompletedProcess(argv, 124, e.stdout or "", f"timed out after {int(timeout)} s")
+        out = e.stdout or ""
+        if isinstance(out, bytes):  # TimeoutExpired keeps the partial output undecoded, even with text=True
+            out = out.decode("utf-8", "replace")
+        return subprocess.CompletedProcess(argv, 124, out, f"timed out after {int(timeout)} s")
+
+
+def _dnf5_reboot(p: subprocess.CompletedProcess) -> Optional[bool]:
+    """True only when dnf5 says a reboot is needed; an error exit (also rc 1) is unknown (None), not a reboot."""
+    if p.returncode == 0:
+        return False
+    text = ((p.stdout or "") + (p.stderr or "")).lower()
+    if p.returncode == 1 and ("reboot" in text or "since boot" in text):
+        return True
+    return None
 
 
 def detect_manager() -> str:
@@ -68,10 +81,10 @@ def list_updates_native(manager: str) -> Dict[str, Any]:
             parts = line.split()
             if len(parts) == 3 and "." in parts[0] and not line.startswith(" "):
                 pkgs.append({"name": parts[0], "from": "", "to": parts[1]})
-        # dnf5 has no needs-restarting binary: `dnf5 needs-restarting` exits 1 when a reboot is needed.
+        # dnf5 has no needs-restarting binary: `dnf5 needs-restarting` exits 1 when a reboot is needed, but also
+        # on errors (without root and without a user cache: 'Cache-only enabled but no cache for repository').
         if shutil.which("dnf5"):
-            rc = _run(["dnf5", "-C", "-q", "needs-restarting"], 120).returncode
-            reboot = {0: False, 1: True}.get(rc)
+            reboot = _dnf5_reboot(_run(["dnf5", "-C", "-q", "needs-restarting"], 120))
         elif shutil.which("needs-restarting"):
             reboot = _run(["needs-restarting", "-r"], 60).returncode == 1
     elif manager == "macos":

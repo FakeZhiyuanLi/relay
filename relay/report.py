@@ -349,7 +349,7 @@ def render(cfg: Config, store: Store, run: str, reasoning: str = "summary", mode
     if model_name:
         w(f"<span>Model: {e(model_name)}</span>")
     w(f"<span>Generated {e(time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime()))} from the run's log</span>")
-    w("<span style='flex-basis:100%'>relay only reads LabMon and adds one note per run; it never changes LabMon.</span>")
+    w("<span style='flex-basis:100%'>relay only reads LabMon; it never changes LabMon.</span>")
     w("</footer></main></body></html>")
     return "\n".join(out)
 

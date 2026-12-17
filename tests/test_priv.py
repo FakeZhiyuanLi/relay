@@ -985,7 +985,9 @@ class Driver(unittest.TestCase):
     def test_dnf5_tells_whether_a_reboot_is_needed(self):
         real_which = self.drivers.shutil.which
         self.drivers.shutil.which = lambda n: "/usr/bin/" + n if n == "dnf5" else None
-        self.answers = [(100, "glibc.x86_64  2.44-3.fc45  updates\n", ""), (1, "", "")]
+        self.answers = [(100, "glibc.x86_64  2.44-3.fc45  updates\n", ""),
+                        (1, "Core libraries or services have been updated since boot-up:\n  * kernel\n\n"
+                            "Reboot is required to fully utilize these updates.\n", "")]
         try:
             out = self.drivers.list_updates_native("dnf")
         finally:
