@@ -207,6 +207,21 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _revision() -> str:
+    """The checkout's commit, with "+" if it has changes; "" outside a git checkout."""
+    import subprocess
+
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        rev = subprocess.run(["git", "-C", here, "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+        dirty = subprocess.run(["git", "-C", here, "status", "--porcelain", "--", "relay"], capture_output=True,
+                               text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return rev + ("+" if rev and dirty else "")
+
+
 def _first_model(endpoint: str, key: str = "") -> str:
     """The endpoint's first model, when neither --model-name nor the config names one."""
     import urllib.request
@@ -270,6 +285,9 @@ def cmd_sim(args: argparse.Namespace) -> int:
                                title=f"Simulated patch day: {args.scenario}", note="Simulation · scripted machines"))
         out = res.to_dict()
         out.pop("events")
+        # What produced the run, so batches can be compared later (the key itself is never recorded).
+        out["harness"] = {"model": name, "seed": seed, "concurrency": concurrency, "revision": _revision(),
+                          "max_tokens": mc.max_tokens if args.model == "llm" and mc else None}
         results.append(out)
         print(json.dumps(out) if args.json else
               f"{run}: {res.outcome} in {res.steps} steps, {res.sim_seconds:.0f} sim-s, {res.messages} messages, "

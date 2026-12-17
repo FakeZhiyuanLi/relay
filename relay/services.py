@@ -647,10 +647,26 @@ class ServiceRules:
         if ts is not None and ts < s.held_wait.get(m, 0.0):
             return None  # the person said wait
         return draft("help", [PERSON], re=re_id,
-                     body=f"{m}'s slot is open, but no machine has room for {', '.join(stuck)}. Answer with data.decision "
+                     body=f"{m}'s slot is open, but no machine can take {self._why_stuck(stuck)}. Answer with data.decision "
                           f"\"down\" ({', '.join(stuck)} go{'es' if len(stuck) == 1 else ''} down with {m} during its slot), "
                           f"\"wait\" (try again later) or \"skip\" ({m} is not patched today).",
                      data={"reason": "services_held", "machine": m, "kind": "held", "services": stuck})
+
+    def _why_stuck(self, names: List[str]) -> str:
+        """Each service with why no machine can take it: no room, or a machine ruled out for it today."""
+        s = self.state
+        parts = []
+        for n in names:
+            out = self.not_again(n)
+            failed = [t for t in out if t in s.svc[n]["failed_on"]]
+            why = []
+            if failed:
+                why.append(f"its copy failed its check on {', '.join(failed)} today")
+            dropped = [t for t in out if t not in failed]
+            if dropped:
+                why.append(f"the person dropped its move to {', '.join(dropped)}")
+            parts.append(f"{n} ({'; '.join(why)}; no other machine has room)" if why else f"{n} (no machine has room)")
+        return ", ".join(parts)
 
     def _stuck_help(self, re_id: int, ts: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Services whose home cannot take them back: the person leaves them where they are (or waits)."""

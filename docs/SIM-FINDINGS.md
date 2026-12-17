@@ -726,14 +726,53 @@ no longer marks a run as "the person skipped a machine". `relay sim` sends the m
 server for its model name, and refuses to reuse a run name already in the database (it printed a false
 summary).
 
-### Not fixed yet (the next iteration)
+### Iteration 2 (`8ab1491`): steering the agents, and a second batch
 
-The prompt and view changes the misreadings point to: say that services move out only when the sender's slot
-is next and never to an earlier-slot machine (or refuse such pushes); that a guest leaves with `move_service`,
-also to its home; that `move_back` is for a home after its own check; that only the machine taking a service
-runs `start_service` and posts `service_moved`; that only the asked checker checks a service; and show the
-target of an open move that `room` already counts it. Also: a stall where the slot holder could move its
-service but does not gets only the generic 30-minute slot Help, and `wait` answers are not logged.
+The changes, designed from these findings, critiqued before the build and reviewed after it (docs/DESIGN.md,
+Services): a pending machine moves services out only in its own slot (`move_early`), a service goes home only
+to its home, and one on a done machine moves only home; a slot holder that could move a service but does not
+gets a `held_move` timeout naming the step (never a Help); refusals name the step that works; the view shows
+`moves_allowed_now`, `your_targets` (dry runs of the channel's own rules) and `your_room`; `service_todo` gives
+every agent its part, with one owner per step; the services prompt is rewritten as one story; a wait while the
+agent's own step is listed ends after 5 minutes with a reminder (at most twice); service messages written as
+actions are repaired when their meaning is clear. The scripted model's runs did not change.
+
+Nine more Qwen runs (`runs/mig/mig2.*`, same scenarios, configs and concurrency):
+
+| | Batch 1 | Batch 2 | Scripted |
+| --- | --- | --- | --- |
+| Day, mean (median) sim min | 114.3 (106.1) | 97.3 (91.1) | 89.5 |
+| Day less waits for agreed starts (service, capacity, fails) | 88-185 | 91.0-91.1, 91.1-91.2, 87.9-88.0 | 90.4, 90.8, 87.2 |
+| Moves requested | 44 | 33 (the scripted moves, run by run) | 33 |
+| Service refusals | 113 | 0 (8 race refusals in negotiation) | - |
+| Invalid or repaired answers per non-wait answer | 58 of 1057 (5.5%) | 8 of 620 (1.3%) | - |
+| Agent Helps; timeouts | 37; 12 | 0; 0 | - |
+| Real time per run | 18-47 min | 12-14 min | - |
+
+Downtime was again the least capacity allows, and Qwen now let the same services go down as the scripted model;
+capacity was never exceeded; every service ended at home in all 9 runs; each failed copy was rolled back 5 s
+after its check. Each of these was checked by replaying the referee message by message.
+
+What the numbers do not show:
+
+- **The agents had no choice to make.** Each move had exactly one legal target and `service_todo` named it with
+  its arguments; batch 2 shows that the agents follow the channel's steps, not that they plan. A scenario with
+  two feasible targets, or an order that matters, would test that.
+- **Some of the gain is instruction, not judgment.** No agent Help follows partly from the prompt line "do not ask
+  about services or room"; the new repair accepts 2-4 answer shapes batch 1 counted as invalid.
+- **The safety rules were not exercised live.** No agent attempted an unsafe step, so no service rule refused
+  anything; `move_early` and `held_move` have never fired in a model run (unit tests and fuzzers cover them).
+  Batch 1 remains the live evidence that the rules refuse what they should.
+- **The person answers at once.** The simulated person answers every Help in the same second; a real person's
+  delay would add to the day.
+- **The one long day was a scheduling mistake.** In capacity run 3, rack1 asked for a 06:30 start to stay clear of
+  its 06:15 job, which its slot would have cleared anyway; every agent agreed and the channel gave no warning.
+  The day waited 52 minutes for that start.
+
+Also fixed after batch 2: the `services_held` Help now says why no machine can take a service (its copy failed
+there today, the person dropped a move, or no room), not always "no machine has room"; each run's JSON line
+records the model, seed, concurrency, revision and max_tokens; the analyzer reports invalid or repaired answers
+per non-wait answer.
 
 ## What this suggests for the real patch day
 

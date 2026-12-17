@@ -967,3 +967,12 @@ class Iteration2(unittest.TestCase):
         out = s.refused("vps1", "move_service", "move_target", data={"service": "env-faas", "to": "rack-laptop"})
         self.assertIn("stays on vps1", out["message"]["body"])
         self.assertEqual(ch.referee.move_targets("env-faas"), [])
+
+    def test_the_services_held_help_says_why_no_machine_can_take_a_service(self):
+        from relay.scripted import ScriptedModel
+        from relay.simrun import run_sim
+        from relay.store import Store
+        store = Store(":memory:")
+        run_sim("migration-fails", lambda m: ScriptedModel("migration-fails"), store=store, run="r")
+        h = [m for m in store.messages("r") if m["type"] == "help" and m["data"].get("reason") == "services_held"]
+        self.assertIn("env-faas (its copy failed its check on rack-laptop today; no other machine has room)", h[0]["body"])

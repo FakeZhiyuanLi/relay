@@ -550,11 +550,18 @@ def main() -> None:
           "| refused, by rule:", {t: dict(agg["talk_refused_" + t]) for t in TALK_TYPES if agg["talk_refused_" + t]} or "none")
     calls = sum(x["calls"] for x in rows)
     errors = sum(x["call_errors"] for x in rows)
+    wrows = [x["waits"] for x in rows if x.get("waits")]
     print(f"Invalid answers: {sum(x['invalid'] for x in rows)} of {calls} model calls"
           + (f" ({errors} more calls failed and gave no answer)" if errors else ""))
+    # Waits are nearly always valid, and their share changes with how often agents are asked: per non-wait answer
+    # (invalid ones included) is the fairer rate. Needs the wait records (iteration 2 on).
+    if wrows:
+        nonwait = calls - sum(w["answers"] for w in wrows) - sum(x["unreachable_shown"] for x in rows)
+        bad = sum(x["invalid"] for x in rows) + sum(sum(x["repairs"].values()) for x in rows)
+        print(f"Invalid or repaired answers per non-wait answer: {bad} of {nonwait}"
+              + (f" ({100 * bad / nonwait:.1f}%)" if nonwait > 0 else ""))
     print("Messages where an agent mentions the hub or the model:",
           {x["run"]: x["hub_said"] for x in rows if x["hub_said"]} or "none")
-    wrows = [x["waits"] for x in rows if x.get("waits")]
     print("Wait answers (all; while service_todo listed the agent's own step; cut short with a reminder):",
           (f"{sum(w['answers'] for w in wrows)}; {sum(w['with_step'] for w in wrows)}; {sum(w['reminded'] for w in wrows)}"
            if wrows else "n/a (not recorded before iteration 2)"))
