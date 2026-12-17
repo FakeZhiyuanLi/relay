@@ -285,6 +285,8 @@ class Agent:
         self._last_status: Dict[str, Any] = {}  # the driver's status as the model last saw it
         self._wait_key: Optional[str] = None
         self._wait_until = 0.0
+        self._help_until = 0.0  # after a Help for invalid answers: not asked again until something changes or this passes
+        self._help_view: Optional[str] = None  # what the agent saw when it posted that Help (see _help_key)
         self._nudges: Dict[str, int] = {}  # service steps an agent waited on -> reminders given
         self._nudge: Optional[str] = None  # the step to remind the agent of when it is asked again
         self._resume()
@@ -785,7 +787,14 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
     @property
     def wake_at(self) -> Optional[float]:
         """When a waiting agent will be asked again even if nothing changes (None: not waiting)."""
-        return self._wait_until if self._wait_key is not None else None
+        times = ([self._wait_until] if self._wait_key is not None else []) + \
+                ([self._help_until] if self._help_until > self.clock() else [])
+        return min(times) if times else None
+
+    def _help_key(self, ctx: Dict[str, Any]) -> str:
+        """What the agent sees, less what its own Help changes (the Help itself and its message count)."""
+        view = {k: v for k, v in self.view(ctx).items() if k not in ("help_open", "messages_left")}
+        return json.dumps(view, sort_keys=True, default=str)
 
     def _close_if_done(self, state: Dict[str, Any]) -> None:
         """Once the channel has this machine done (its outside check passed), close its change on the machine
@@ -821,6 +830,13 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         ctx = self.context(state, new)
         key = self.key(ctx)
         skip = self._wait_key == key and self.clock() < self._wait_until
+        if not skip and self.clock() < self._help_until:
+            # The model could not produce a valid action and the person was asked. Asking the model again
+            # before anything changes (its own posts and the channel's refusals of them are not news) would
+            # only repeat the Help: on the real hub that was 760 refused Helps in 90 s. Any other message, or
+            # any change in what it sees (a slot opening at its agreed start, a job window ending), ends the hold.
+            skip = (all(m.get("type") == "refused" or m.get("from") == self.machine for m in new)
+                    and self._help_key(ctx) == self._help_view)
         return Prepared(new, state, ctx, key, skip)
 
     def decide(self, prep: Prepared) -> Decision:
@@ -877,7 +893,17 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
                 "body": f"{self.machine}'s model gave {d.tries} invalid answers in a row; last error: {d.error}"[:2000],
                 "why": "The model cannot produce a valid action.",
             })
+            self._help_until = self.clock() + WAIT_MIN_S
+            self._help_view = self._help_key(d.prepared.ctx) if d.prepared is not None else None
+            if d.prepared is not None:  # wake on time for an agreed start or the end of a job hold, as a wait does
+                start = d.prepared.ctx.get("my_start_at")
+                if start is not None and self.clock() < start - START_GRACE_S < self._help_until:
+                    self._help_until = start - START_GRACE_S
+                hold = d.prepared.ctx.get("job_hold")
+                if hold and self.clock() < hold[2] < self._help_until:
+                    self._help_until = hold[2]
             return {"machine": self.machine, "action": "help", "tries": d.tries, "error": d.error, "posted": out}
+        self._help_until = 0.0
         self._nudge = None
         if d.act["action"] == "wait" and d.prepared is not None:
             seconds = d.act["args"].get("seconds", 60)
@@ -906,6 +932,9 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
                                         "last_id": d.prepared.state.get("last_id")})
             except Exception:  # best effort, like every action record
                 pass
+        if d.prepared is not None:
+            # A check answers the requests in the state the model saw, which can be newer than the inbox.
+            d.act["_seen"] = d.prepared.state.get("last_id")
         rec = self.act(d.act, d.post, d.tries, wait)
         if d.contradicted:  # after the post, so the record says whether the channel took the check result
             try:
@@ -994,7 +1023,9 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         record = {"action": a, "args": args, "ok": bool(result.get("ok", True)),
                   "result": _trim_check(result) if a == "check" else _trim(result), "why": act["why"]}
         if a in ("check", "start_service"):
-            record["seen"] = self.last_id  # which check requests (or moves) this action can answer
+            # which check requests (or moves) this action can answer: the newest of what it had read and
+            # the state its decision was based on (the state can name a check request the inbox has not shown)
+            record["seen"] = max(self.last_id, act.get("_seen") or 0)
         if a == "start_service" and act.get("move_id") is not None:
             record["move"] = act["move_id"]  # the move it starts the copy for (from the state, not the inbox)
         try:

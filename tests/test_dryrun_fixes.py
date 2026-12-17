@@ -209,3 +209,110 @@ class ExampleConfig(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RealHubTiming(unittest.TestCase):
+    """Found in the dry run's first pass on the real hub (2026-12-17), where agents are not in lockstep."""
+
+    def setUp(self):
+        import json as _json
+        from helpers import Script, channel
+        from relay.agent import Agent
+        from relay.sim import SimDriver, SimWorld, homelab
+        from relay.simrun import DEFAULT_CONFIG, LocalClient, SimClock
+        self.json = _json
+        self.clock = SimClock()
+        self.cfg = loads(DEFAULT_CONFIG)
+        self.world = SimWorld(homelab(self.clock), self.clock, [], [])
+        self.ch = channel(self.cfg, clock=self.clock)
+        self.s = Script(self.ch)
+        self.s.scheduled_and_approved(["rack1", "vps1", "rack2", "rack-laptop", "ms1"])
+        self.answers = {}
+        self.agents = {m: Agent(m, self.cfg, LocalClient(self.ch, self.world, m), SimDriver(self.world, m),
+                                lambda msgs, c, m=m: self.answers[m].pop(0), clock=self.clock) for m in self.cfg.names}
+
+    def say(self, m, **act):
+        act.setdefault("why", "test")
+        self.answers[m] = [self.json.dumps(act)] * 3
+        return self.agents[m].step()
+
+    def test_a_check_answers_the_request_the_state_showed_before_the_inbox(self):
+        checker = self.s.checker("rack1")
+        agent = self.agents[checker]
+        agent.read()  # up to date before rack1's slot
+        self.s.ok("rack1", "going_down")
+        req = [d for d in self.s.ok("rack1", "back")["derived"] if d["type"] == "check_request"][0]
+        real_read = agent.read
+        agent.read = lambda wait=0.0: []  # the long poll has not delivered the request yet; the state has it
+        try:
+            self.say(checker, action="check", args={"target": "rack1"})
+        finally:
+            agent.read = real_read
+        rec = [r for r in agent.records if r.get("action") == "check"][-1]
+        self.assertGreaterEqual(rec["seen"], req["id"])
+        out = self.say(checker, action="post", args={"type": "check_result", "to": ["all"], "re": req["id"],
+                                                     "data": {"machine": "rack1"}, "body": "rack1 passes"})
+        self.assertTrue(out.get("accepted"), out)
+
+    def test_an_unanswered_help_is_not_asked_again_and_again(self):
+        bad = {"action": "post", "args": {"type": "nonsense", "to": ["all"], "body": "x"}}
+        first = self.say("rack2", **bad)
+        self.assertEqual(first["action"], "help")
+        self.assertTrue(first["posted"]["accepted"])
+        n = len(self.ch.store.messages(self.ch.run))
+        for _ in range(20):  # the model would answer the same; nothing new arrives but our own refusals
+            self.answers["rack2"] = [self.json.dumps({**bad, "why": "test"})] * 3
+            self.assertEqual(self.agents["rack2"].step()["action"], "wait")
+        self.assertEqual(len(self.ch.store.messages(self.ch.run)), n)
+        out = self.s.send("person", "answer", re=first["posted"]["message"]["id"], body="look again")
+        self.assertTrue(out["accepted"], out)  # the person's answer is news: the agent is asked again
+        self.answers["rack2"] = [self.json.dumps({"action": "wait", "args": {"seconds": 60}, "why": "test"})]
+        self.assertNotEqual(self.agents["rack2"].step().get("skipped"), True)
+
+    def test_the_hold_ends_by_itself(self):
+        bad = {"action": "post", "args": {"type": "nonsense", "to": ["all"], "body": "x"}, "why": "test"}
+        self.say("rack2", **bad)
+        self.clock.advance(301)
+        self.answers["rack2"] = [self.json.dumps({"action": "wait", "args": {"seconds": 60}, "why": "test"})]
+        self.assertNotEqual(self.agents["rack2"].step().get("skipped"), True)
+
+
+class HelpHoldAndSlots(unittest.TestCase):
+    """The Help hold must not make an agent miss its own agreed start (review of the hold, 2026-12-17)."""
+
+    def test_the_agreed_start_ends_the_hold(self):
+        import json as _json
+        from helpers import Script, channel
+        from relay.agent import Agent
+        from relay.sim import SimDriver, SimWorld, homelab
+        from relay.simrun import DEFAULT_CONFIG, LocalClient, SimClock
+        clock = SimClock()
+        cfg = loads(DEFAULT_CONFIG)
+        world = SimWorld(homelab(clock), clock, [], [])
+        ch = channel(cfg, clock=clock)
+        s = Script(ch)
+        names = ["vps1", "rack1", "rack2", "rack-laptop", "ms1"]
+        for i, m in enumerate(names, 1):
+            s.ok(m, "propose", data={"slot": i, **({"start": "05:58"} if m == "vps1" else {})})
+        v = ch.state()["version"]
+        for m in names:
+            s.ok(m, "agree", data={"version": v})
+        s.approve(v)
+        answers = []
+        a = Agent("vps1", cfg, LocalClient(ch, world, "vps1"), SimDriver(world, "vps1"),
+                  lambda msgs, c: answers.pop(0), clock=clock)
+        t0 = clock() + 26 * 60  # 05:56, two minutes before the agreed start; backup-pull at 06:15 needs vps1
+        clock.advance_to(t0)
+        answers[:] = [_json.dumps({"action": "post", "args": {"type": "nonsense", "to": ["all"], "body": "x"},
+                                   "why": "t"})] * 3
+        self.assertEqual(a.step()["action"], "help")
+        self.assertLessEqual(a.wake_at, t0 + 120)  # the hold ends by the agreed start, as a wait would
+        down = _json.dumps({"action": "post", "args": {"type": "going_down", "to": ["all"], "body": "down"}, "why": "t"})
+        accepted_at = None
+        while clock() < t0 + 6 * 60 and accepted_at is None:
+            clock.advance(30)
+            answers[:] = [down] * 3
+            if a.step().get("accepted"):
+                accepted_at = clock()
+        self.assertIsNotNone(accepted_at)
+        self.assertLessEqual(accepted_at, t0 + 90)  # asked as soon as the slot opened (05:57), not after the hold

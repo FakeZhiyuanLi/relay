@@ -366,6 +366,7 @@ class Agents(unittest.TestCase):
         import json
         act.setdefault("why", "test")
         self.answers[m] = [json.dumps(act)] * 3
+        self.agents[m]._help_until = 0.0  # each answer here is driven, as if any earlier Help had been answered
         return self.agents[m].step()
 
     def test_the_prompt_and_view_explain_services_only_when_there_are_some(self):
