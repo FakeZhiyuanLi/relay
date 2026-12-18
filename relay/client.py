@@ -64,5 +64,10 @@ class HubClient:
     def actions(self) -> Dict[str, Any]:
         return self._request("GET", "/actions")
 
-    def approve(self, version: int, body: str = "") -> Dict[str, Any]:
-        return self._request("POST", "/approve", {"version": version, "body": body})
+    def approve(self, version: int, body: str = "", allow_reboot: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Approve a schedule version. allow_reboot names the machines the person allows to reboot while their
+        containers or VMs run (approved data.allow_reboot); None sends no such field."""
+        payload: Dict[str, Any] = {"version": version, "body": body}
+        if allow_reboot is not None:
+            payload["allow_reboot"] = list(allow_reboot)
+        return self._request("POST", "/approve", payload)

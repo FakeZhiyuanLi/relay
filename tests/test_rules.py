@@ -500,7 +500,7 @@ class Replay(unittest.TestCase):
         again = Channel(ch.cfg, store, "test", clock=clock)
         self.assertEqual(again.state(), before)
         self.assertEqual(snapshot(again.referee), snapshot(ch.referee))
-        self.assertEqual(replay_state(ch.cfg, store.messages("test")), {k: v for k, v in before.items() if k != "run"})
+        self.assertEqual(replay_state(ch.cfg, store.messages("test")), {k: v for k, v in before.items() if k not in ("run", "tool")})
         # The restarted channel keeps enforcing: the replayed lease still holds.
         Script(again).refused("rack2", "going_down", "bad_phase")
 

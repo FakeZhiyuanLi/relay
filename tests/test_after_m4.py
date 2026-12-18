@@ -264,7 +264,7 @@ class JobWindows(unittest.TestCase):
         self.s.ok("vps1", "going_down")
 
     def test_agreed_minutes_and_patch_minutes_set_the_length(self):
-        cfg = config(JOB)
+        cfg = config(JOB, job_guard_minutes=5)  # the guard is a floor: lowered here so patch_minutes decides
         cfg.machine("vps1").patch_minutes = 10
         ch = channel(cfg, clock=self.clock)
         s = Script(ch)
@@ -304,7 +304,7 @@ class JobWindows(unittest.TestCase):
 class Plans(unittest.TestCase):
     def test_the_schedule_shows_projected_times_and_warns_the_person(self):
         clock = Clock()
-        ch = channel(config(JOB), clock=clock)
+        ch = channel(config(JOB, job_guard_minutes=10), clock=clock)  # the guard is a floor: lowered for this plan
         s = Script(ch)
         s.ok("vps1", "propose", data={"slot": 1, "start": "08:30", "minutes": 20})
         s.ok("rack1", "propose", data={"slot": 2, "start": "08:35", "minutes": 10})

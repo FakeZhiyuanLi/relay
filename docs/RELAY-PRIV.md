@@ -9,7 +9,9 @@ and URL it acts on, it works out itself.
 macOS (ms1) has no relay-priv. A macOS update needs a volume owner's password, and with FileVault on, a
 restart stops at the unlock screen until the person types their password. So on ms1 the person installs
 the updates and restarts; ms1's agent posts `going_down`, tells the person, and posts `back` when ms1 is
-up. Listing ms1's updates (`softwareupdate --list`) needs no root.
+up. ms1 also runs the hub and the model, so after its restart the person starts them again in order (DESIGN.md,
+ms1 restart during its person step): unlock, Tailscale, oMLX, the hub without `--new-run`, then ms1's agent in
+the same mode as before. Listing ms1's updates (`softwareupdate --list`) needs no root.
 
 ## Install (the person, once per Linux machine)
 
@@ -56,8 +58,26 @@ sudo sh tools/install-relay-priv --remove
 This removes the program and the rule. If the last rollback left packages held, it names them and asks
 before it lifts the holds. Its state in `/var/lib/relay-priv` (staged packages, the log) is kept.
 
-The relay agent finds relay-priv by its path. Without it, a `--for-real` agent can list updates but every
-change fails with a message that says relay-priv is missing.
+The relay agent finds relay-priv by its path. A `--for-real` agent checks it before it starts (the preflight):
+it runs `sudo -n /usr/local/sbin/relay-priv status`, a read-only call, up to three times 10 s apart, and
+compares the sha256 it reports with `RELAY_PRIV_SHA256` in `relay/drivers.py`. That constant is the sha256 of
+the same revision's `tools/relay-priv` (a test fails when they differ), so a deployed copy of the `relay/`
+package alone, without `tools/`, still checks the installed file. If `status` gives no sha256, the agent hashes
+`/usr/local/sbin/relay-priv` itself (it is installed 0755). If relay-priv is missing, sudo refuses, the
+installed file cannot be hashed, or the sha256 differs, the agent exits with status 4 and changes nothing; an
+agent unit must not restart on it (`RestartPreventExitStatus=2 3 4`: `relay agent` also exits 2 for a bad
+config or arguments and for the mode lock, and 3 for a refused token; see the README). An interrupted change or a broken dpkg state only warns, so the agent still
+starts and can roll back. To check a machine without starting an agent:
+
+```sh
+python3 -m relay --config relay.toml agent --machine NAME --for-real --preflight-only   # the sudo call above
+python3 -m relay --config relay.toml agent --machine NAME --preflight-only              # dry run: reads files only
+```
+
+The dry form never calls sudo: it says whether relay-priv is installed and whether its file has the expected
+sha256 (`RELAY_PRIV_SHA256`, a constant in the code, not a file of the checkout). Neither needs a token file or the hub.
+If relay-priv stops answering later, a `--for-real` agent's survey says so (`priv_error`, a warning in the
+approval request), and its `going_down` and `apply_updates` wait until it answers.
 
 ## Subcommands
 
@@ -66,7 +86,7 @@ a time; a second call gets `busy`.
 
 | Subcommand | What it does |
 | --- | --- |
-| `list` | Refreshes the package index and lists the pending updates, the packages relay-priv holds, whether a reboot is needed, and running guests (Incus, libvirt, Docker) |
+| `list` | Refreshes the package index and lists the pending updates, the packages relay-priv holds, whether a reboot is needed, and running guests (Incus instances, Podman and Docker containers; not libvirt) |
 | `stage` | Plans the upgrade and stages a verified copy of every installed version the plan would replace |
 | `apply` | Stages (or reuses a fresh staged plan), checks the machine is idle, then applies exactly that plan |
 | `rollback` | Puts back the staged versions of the open change and removes what it newly installed |
@@ -112,18 +132,72 @@ sooner with `sudo apt-mark unhold NAME`. A temporary hold used while planning is
 stopped in between.
 
 **Reboot.** `reboot` refuses when nothing needs it, and a second call within 10 minutes in the same boot.
-If guests are running (Incus, libvirt or Docker), it refuses with their names, because the reboot would stop
-them. The person allows one such reboot by creating `/var/lib/relay-priv/allow-reboot` as root:
+If guests are running, it refuses with their names (`guests_running`), because the reboot would stop them.
+"Guests" are what `running_guests` finds: running Incus instances (`incus list --all-projects`), Podman
+containers (a count of `conmon` processes) and Docker containers (`docker ps`). **libvirt guests are not
+checked**: a VM started through libvirt (`virsh`) does not block the reboot and stops with it. The person
+allows one such reboot, on the real day only (never in a dry run, see below), by creating
+`/var/lib/relay-priv/allow-reboot` as root:
 
 ```sh
 sudo touch /var/lib/relay-priv/allow-reboot
 ```
 
-The file is used up by that reboot.
+Only a reboot that finds guests running uses the file up (relay-priv deletes it then), so a rollback's second
+reboot needs it again. A file that no such reboot used (no reboot was needed, the slot was skipped or never ran,
+or the guests were stopped after all) stays, and it would let the next reboot run with guests, for example on the
+next patch day. So after the day, as root on each machine where it was created and not used:
+
+```sh
+sudo rm -f /var/lib/relay-priv/allow-reboot
+```
+
+The real texts say so too, and the report names each allowed machine that finished without a reboot that found
+guests running. `apply` does not look at
+guests: it applies the updates and leaves the reboot to be refused. The relay agent therefore checks before it
+starts its slot. Guests block a Linux machine (apt, dnf) when it has updates to apply, its update count is
+unknown, or it already needs a reboot, and the person has not allowed its reboot; a machine with guests, a known
+0 updates and no reboot required is not blocked anywhere (the agent's gate and the approval brief's
+`reboot_blocked` call the same function, `rules.guests_block_reboot`). The agent's gate asks it about the
+status facts and about the survey facts the brief used, and blocks when either blocks, so guests the survey saw
+still block after they are stopped. A blocked machine's `going_down` and `apply_updates` wait until the person
+allows its reboot; only that allowance lifts the block: `relay approve N --allow-reboot m1,m2` before the
+approval, or `relay answer HELP_ID --allow-reboot` to that agent's help after it (no answer text is needed;
+the answer then says "reboot allowed"). For real, that is
+the person's statement; the agent cannot read `/var/lib/relay-priv` (root, 0700). The person then either stops
+the guests before the slot (relay-priv then needs no file) or keeps them running and creates the file as root
+before the slot. relay-priv's own `guests_running` detail still says "stop them"; the agent's driver keeps it as
+`priv_detail` and gives the agent the after-approval text instead (Guests in [DESIGN.md](DESIGN.md)).
+
+The guests the agent's gate sees on a real run are its own unprivileged probe joined with the `running_guests`
+of this boot's latest `relay-priv list` (root's view), because the probe can see less without saying so. That
+root list stays when the person answers one of the machine's helps (the answer only makes the next status list
+the pending updates again); only a newer `relay-priv list` (the agent's `list_updates`) or a new boot replaces
+it. In the probe, `incus list` and `docker ps` share a 30 s budget; the process counts that stand in when they
+fail or time out (`pgrep` for the lxc monitor, qemu-system, conmon and containerd-shim) always run outside that
+budget, each with its own 5 s timeout, so a wedged daemon cannot hide its containers. What the probe could not
+count is listed in `guests_unknown` and says "not counted".
+
+**In a dry run nobody creates the file or stops a guest.** relay-priv never reboots in a dry run, so nothing
+would use the file up: it would stay and disarm relay-priv's guest guard for the real day's first reboot. The
+dry-run guests texts (the agent's gate, the console, the approval brief and `relay status`) say instead:
+"Reboot blocked by running guests on M (G); dry run: allow it with relay approve N --allow-reboot M (before
+approval) or relay answer HELP_ID --allow-reboot (after approval). Do not stop any guest and do not create the
+allow-reboot file in a dry run." `relay approve --allow-reboot` prints, for a dry machine, only "dry run: do not
+stop any guest and do not create the allow-reboot file in a dry run." A dry `reboot` that finds guests running
+says, when the person allowed it, "dry run: the reboot with guests running (G) was allowed; for real, relay-priv
+also needs the guests stopped or its allow-reboot file."; when the person did not (guests that started after
+the gate), it gives the dry guests text and "For real, relay-priv would refuse the reboot."
+Only real-mode texts give the `touch` command. An allowance given while the machine's survey was dry does not
+count for a real agent of that machine. See Guests in [DESIGN.md](DESIGN.md).
 
 **Closing.** `done` closes an applied change (when its outcome was ok) or a rolled-back one, and only after
 the reboot it needed. The relay agent calls it when its machine is done for the day. Staged copies of a
-closed change are deleted after 7 days.
+closed change are deleted after 7 days. A change whose rollback failed (`rollback_incomplete`, state
+`rollback_failed`) is still open, and `done` answers `nothing_to_close` for it: the agent does not take that as
+closed but asks the person (help), and the report says "rollback failed" with a CHANGE STILL OPEN banner. As
+root, `relay-priv rollback` can be run again, or the person repairs the packages by hand; the next patch day's
+`apply` answers `transaction_open` until the change is closed.
 
 ## Safety rules it keeps
 
@@ -152,6 +226,22 @@ closed change are deleted after 7 days.
 | `reboot_pending` | `done` before the reboot the change needs |
 | `untrusted_path` | relay-priv's own files or interpreter can be written by others than root |
 | `person_step` | macOS: the person updates and restarts ms1 |
+
+## Optional change: guests and allow-reboot in `status` (not done)
+
+relay-priv is not changed by the dry-run fixes; its sha256 stays the one the installer showed. One change
+would make the guest rule checkable by the agent instead of resting on the person's statement:
+
+1. `status` also reports `running_guests` (root's view) and `allow_reboot`: whether the allow-reboot file
+   exists, by the same test `reboot` uses, without using it up.
+2. Optionally, `apply` refuses with `guests_running` before it stages anything when guests run and the file is
+   absent, so nothing is applied that cannot be rebooted.
+
+The agent's gate would then pass on `status.allow_reboot` instead of `--allow-reboot`, and the guests it sees
+would be root's. The cost: the person reinstalls relay-priv with `sudo sh tools/install-relay-priv USER` on every
+Linux machine (rack1, vps1, rack2, rack-laptop) and reviews the new copy, the expected sha256 changes (update
+`RELAY_PRIV_SHA256` in `relay/drivers.py` in the same commit: a test fails until it matches), and
+`status` stops being cheap (`incus list` adds about a second). It is optional future work.
 
 ## Rehearsal (2026-12-16)
 

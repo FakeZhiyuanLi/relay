@@ -382,6 +382,141 @@ class Events(HubCase):
         resp.close()
 
 
+class AllowReboot(HubCase):
+    """The person's allowance to reboot a machine with containers or VMs running: on the approval, or on the answer
+    to that machine's help (approved/answer data.allow_reboot)."""
+
+    def scheduled(self):
+        for i, m in enumerate(ORDER, start=1):
+            self.agents[m].send("propose", data={"slot": i})
+        v = self.person.state()["version"]
+        for m in ORDER:
+            self.agents[m].send("agree", data={"version": v})
+        return v
+
+    def cli(self, *argv):
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+
+        from relay import cli
+        from helpers import FIVE
+
+        path = os.path.join(self.tmp, "relay.toml")
+        tokens = os.path.join(self.tmp, "tokens.json")
+        with open(tokens, "w", encoding="utf-8") as f:
+            json.dump({"agents": AGENT_TOKENS, "person": PERSON_TOKEN, "console": CONSOLE_TOKEN}, f)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f'[hub]\ntokens = "{tokens}"\n' + FIVE)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli.main(["--config", path, "--hub", self.url, *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_the_approval_carries_the_allowed_machines(self):
+        v = self.scheduled()
+        out = self.person.approve(v, allow_reboot=["rack2", "rack-laptop"])
+        self.assertTrue(out["accepted"])
+        self.assertEqual(out["message"]["data"], {"version": v, "allow_reboot": ["rack2", "rack-laptop"]})
+        self.assertEqual(self.person.state()["allow_reboot"], ["rack2", "rack-laptop"])
+
+    def test_an_approval_without_the_option_sends_no_allowance(self):
+        v = self.scheduled()
+        out = self.person.approve(v)
+        self.assertEqual(out["message"]["data"], {"version": v})
+        self.assertEqual(self.person.state()["allow_reboot"], [])
+
+    def test_a_bad_allowance_is_refused_by_the_hub(self):
+        v = self.scheduled()
+        for bad in (["nope"], "rack2", ["rack2", "rack2"], [1]):
+            with self.assertRaises(HubError) as e:
+                self.person._request("POST", "/approve", {"version": v, "allow_reboot": bad})
+            self.assertEqual(e.exception.status, 400, bad)
+        self.assertIsNone(self.person.state()["approved"])
+
+    def test_relay_approve_allow_reboot(self):
+        v = self.scheduled()
+        rc, out, err = self.cli("approve", str(v), "--allow-reboot", "rack2, rack-laptop")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("allowed to reboot with containers or VMs running: rack2, rack-laptop", out)
+        approved = [m for m in self.person.messages()["messages"] if m["type"] == "approved"][-1]
+        self.assertEqual(approved["data"]["allow_reboot"], ["rack2", "rack-laptop"])
+        self.assertEqual(self.person.state()["allow_reboot"], ["rack2", "rack-laptop"])
+
+    def test_relay_approve_checks_the_names_before_the_hub(self):
+        v = self.scheduled()
+        for bad, says in (("rack2,nope", "nope is not a machine"), ("rack2,rack2", "more than once"),
+                          (",", "needs machine names")):
+            rc, out, err = self.cli("approve", str(v), "--allow-reboot", bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertIn(says, err)
+        self.assertIsNone(self.person.state()["approved"])
+
+    def test_relay_answer_allow_reboot(self):
+        self.person.approve(self.scheduled())
+        h = self.agents["rack2"].send("help", ["person"], body="podman containers: 3 run; allow the reboot?")
+        self.assertTrue(h["accepted"])
+        rc, out, err = self.cli("answer", str(h["message"]["id"]), "allowed; file touched", "--allow-reboot")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["data"], {"allow_reboot": True})
+        self.assertEqual(self.person.state()["allow_reboot"], ["rack2"])
+
+    def test_relay_answer_without_the_option_allows_nothing(self):
+        self.person.approve(self.scheduled())
+        h = self.agents["rack2"].send("help", ["person"], body="question")
+        rc, out, err = self.cli("answer", str(h["message"]["id"]), "fine")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("allow_reboot", json.loads(out)["data"])
+        self.assertEqual(self.person.state()["allow_reboot"], [])
+
+    def test_relay_answer_allow_reboot_is_only_for_an_agents_help(self):
+        from unittest import mock
+
+        from relay import cli
+
+        client = mock.Mock()
+        client.state.return_value = {"helps": [{"id": 7, "reason": "overdue", "machine": "rack2", "kind": "back"}]}
+        args = mock.Mock(help_id=7, text="t", decision=None, allow_reboot=True)
+        from contextlib import redirect_stderr
+        import io
+
+        err = io.StringIO()
+        with mock.patch.object(cli, "_client", return_value=client), redirect_stderr(err):
+            self.assertEqual(cli.cmd_answer(args), 2)
+        client.send.assert_not_called()
+        self.assertIn("overdue help", err.getvalue())
+
+
+class DownSpans(HubCase):
+    def test_the_state_shows_the_hubs_down_spans(self):
+        a = self.agents
+        for i, m in enumerate(ORDER, start=1):
+            a[m].send("propose", data={"slot": i})
+        v = self.person.state()["version"]
+        for m in ORDER:
+            a[m].send("agree", data={"version": v})
+        self.person.approve(v)
+        self.assertEqual(self.person.state()["down_spans"], {m: [] for m in ORDER})
+        down = a["rack2"].send("going_down")["message"]
+        st = self.person.state()
+        self.assertEqual(len(st["down_spans"]["rack2"]), 1)
+        start, end = st["down_spans"]["rack2"][0]
+        self.assertIsNone(end)
+        self.assertEqual(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)), down["at"])
+        back = a["rack2"].send("back")["message"]
+        start2, end2 = self.person.state()["down_spans"]["rack2"][0]
+        self.assertEqual(start2, start)
+        # The console matches a back to its span by the second of its time.
+        self.assertEqual(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end2)), back["at"])
+        self.assertEqual(self.agents["vps1"].state()["down_spans"], self.person.state()["down_spans"])
+
+    def test_the_console_shows_them_and_the_approval_brief(self):
+        from relay.console import CONSOLE_JS
+
+        for needle in ("state.down_spans", "Down \\u2192 back by the hub", "reboot_blocked", "--allow-reboot",
+                       "Approval brief", "state.allow_reboot"):
+            self.assertIn(needle, CONSOLE_JS)
+
+
 class Ticker(unittest.TestCase):
     def test_hub_posts_timeouts_on_its_own(self):
         cfg = config()

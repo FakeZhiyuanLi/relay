@@ -1,6 +1,7 @@
 # relay: patch day plan
 
-Plan as of 2026-12-14; updated 2026-12-15 (renamed to relay; model decided).
+Plan as of 2026-12-14; updated 2026-12-15 (renamed to relay; model decided) and 2026-12-17 (fixes from the dry
+run on the real machines).
 
 Five agents, one per machine in my homelab, clear a backlog of about 1,200 updates in one coordinated patch
 day. They negotiate the order among themselves, each changes only its own machine, and each one's work is
@@ -114,6 +115,105 @@ missing is the channel they talk on and the agents themselves; that is this repo
    second, wait times and failures.
 4. **Agent status in Tabby:** agents tell Tabby directly whether they are working, waiting or done, instead
    of Tabby reading their screen. This is the first thing to cut if time runs short.
+
+## Fixes from the dry run on the real machines (2026-12-17)
+
+Stage A of the dry run (ms1, rack2 and rack-laptop; nothing installed) met its criteria, and its review found paths
+that would go wrong or be reported wrongly on the real day (see the Stage A section in
+[SIM-FINDINGS.md](SIM-FINDINGS.md)). This milestone fixes them, with tests, before Stage B:
+
+- **Real-day paths.** ms1 lists again after the person's step and reports what it lists (`system_pending`,
+  without Homebrew); `back` needs that list. Running containers or VMs on a Linux machine stop its
+  `going_down` until the person allows the reboot (`relay approve N --allow-reboot m1,m2`, or `relay answer
+  HELP --allow-reboot`, the text optional). A `--for-real` agent checks relay-priv with a
+  read-only `sudo -n relay-priv status` first and exits 4 when it fails (`--preflight-only` runs only that
+  check). One `apply_updates` per slot.
+- **Plans.** A slot is expected to take at least `job_guard_minutes` (a floor; the example sets 45), whatever
+  the agent guessed; the approval warns about guessed minutes and slots that end close to a job.
+  `pin_starts = ["ms1"]` keeps ms1's slot from opening before the time the person approved. A Help while down
+  and its answer restart the `back` deadline. The approval request now carries a brief the channel computes:
+  per slot, how it opens, its minutes and their source, updates, reboot, guests and job overlaps, plus the
+  production machines and the reboots that guests block.
+- **Records.** Survey, `back` and `check_result` facts come from the tool records, and the model's differing
+  values are kept apart (`reported`, `contradicted_back`). The report counts updated machines from the apply
+  records, shows a DRY RUN banner, the hub's down and back times, and races apart from conflicts. The dry
+  driver behaves like relay-priv (a reboot after apply on Linux, `transaction_open` on a second apply).
+  Agents see which machines depend on theirs.
+- **Rehearsal.** `relay agent --dry-person-step` rehearses ms1's person step in a dry run.
+
+The milestone's own review (m3) then led to these rules, which the agent, the channel, the console and the
+report share:
+
+- **Guests block only a reboot that will or may happen.** On a Linux machine, guests block its slot (agent
+  gate and the brief's `reboot_blocked`, one function: `rules.guests_block_reboot`) only when it has updates to
+  apply, an unknown update count or already needs a reboot, and the person has not allowed its reboot. The
+  agent's gate asks the rule about the status facts and about the survey facts the brief used, and blocks when
+  either blocks. Only the person's allowance lifts the block (`relay approve N --allow-reboot M` before the
+  approval, `relay answer HELP_ID --allow-reboot` after it); stopping the guests does not, and no text offers
+  "stop them" as a way to lift it. In real mode the agent always joins relay-priv's root guest list with its own
+  probe, and a person's answer keeps that list (only a newer `relay-priv list` or a new boot replaces it). In
+  the probe, `incus list` and `docker ps` share a 30 s budget, and each process count runs outside it with its
+  own 5 s timeout; the probe is cached from its end.
+- **No allow-reboot file in a dry run, and no stopped guests.** Dry-run texts (`rules.guests_text`, the one
+  source of the guests texts) say "dry run: allow it with relay approve N --allow-reboot M (before approval) or
+  relay answer HELP_ID --allow-reboot (after approval). Do not stop any guest and do not create the allow-reboot
+  file in a dry run." An allowance given while a machine's
+  survey was dry does not count for a real agent of that machine.
+- **A rollback that did not work is not "old packages".** relay-priv's `rollback_incomplete` (Linux) or
+  macOS's missing rollback keeps the change open until the person answers: the back says `rollback_failed` or
+  `rollback_impossible` with `open_change`, a `done` that answers `nothing_to_close` then is not a close, and the
+  report says "rollback failed" or "rollback not possible", never "Pass after rollback".
+- **A check is retried before it fails.** A failing outside check is tried again `check_retries` times (default
+  2), `check_retry_s` apart (default 30), in a dry run and for real, so a service that starts a little after
+  the reboot does not force a rollback; the evidence lists every attempt. The retries run in rounds (every
+  check once, then only the failing ones), and the whole request takes at most half of `check_within_s`.
+- **One mode per machine and run.** `relay agent` exits 2 when its mode (dry unless `--for-real`) differs from
+  its machine's survey in this run, and refuses a survey whose `dry_run` differs from its earlier one.
+- **The agent checks it runs on its machine.** With `[[machine]] hostname` set, the `--for-real` preflight
+  (and `--preflight-only`) refuses (exit 4) when this host's short name differs; unset, it prints a warning.
+- **ms1's restart has a runbook.** DESIGN.md (ms1 restart during its person step): unlock, Tailscale, oMLX,
+  the hub without `--new-run`, ms1's agent in the same mode, then rack1's outside check.
+- **The expected relay-priv sha256 is in the code.** `RELAY_PRIV_SHA256` in `relay/drivers.py` equals
+  sha256(`tools/relay-priv`) (a test checks it). The `--for-real` preflight compares the installed file with
+  it and refuses (exit 4) on a mismatch or when the installed file cannot be hashed, so a deployed `relay/`
+  without `tools/` still checks.
+- **A hub restart makes nobody overdue.** When the hub serves a run again after it was not running for a
+  minute or more (measured from its heartbeat in the store), it posts `resumed` (to the person only), and every
+  open deadline moves later by exactly that outage; a quicker restart moves nothing (DESIGN.md, Hub restarts).
+- **ms1's back deadline is its own.** `[[machine]] back_within_s` replaces `[rules] back_within_s` for one
+  machine; the example gives ms1 90 minutes, as its console install can prepare for longer than 45 minutes
+  before it restarts.
+- **ms1's brief counts its system updates apart from Homebrew.** The survey carries `system_pending` on macOS,
+  and the brief says "N system updates + M brew"; only the system updates decide its reboot.
+- **The report reads the agent's records in its back** when the hub has no apply record (a lost record, or
+  ms1's person step without `apply_updates`), marked so on the page; a failed macOS listing is never "0
+  pending"; an inferred mode reads the surveys' `dry_run`. A dry run's restarted agent rebuilds its change
+  from all of the run's dry records, so a rollback after a restart still has something to roll back.
+
+**For Stage B and the real day.** The agent units need `RestartPreventExitStatus=2 3 4` (the units are not in
+this repository), and each `[[machine]]` should set `hostname`. After ms1's console restart the person follows
+the runbook in DESIGN.md (ms1 restart during its person step). Stage B adds what Stage A could not reach: ms1's person step with a hub stop and `serve --run`
+resume, the dry preflight on every Linux machine, a comparison of the agent's guest probe with root's view on
+the machines that run guests, `--allow-reboot` in the approval, a synthetic job window that makes a slot wait,
+a check that fails once and passes on its retry (no rollback), one that fails past its retries (rollback and re-check), a stopped agent with a short `back_within_s` (overdue, Help,
+`relay answer`), a late approval, and the production machines with five agents on the model queue. A pass
+needs exactly one ok `apply_updates` per machine and the DRY RUN banner in the report.
+
+**Deferred.**
+
+- A `check_result` that the hub accepts only with a matching check record (low; the runtime already fills the
+  verdict and evidence from the check tool).
+- The model queue's priority: an agent in a change can wait behind bystanders' calls.
+- Telling races from conflicts in runs older than this milestone (they have no `stale_refusal` records; every
+  refusal counts there).
+- A real reboot, and an agent surviving it: a dry run cannot rehearse it. Planned as one for-real run on a
+  non-production Linux machine, with the person's approval, before the real day.
+- Letting relay-priv report guests and the allow-reboot file in `status` (optional, needs a reinstall on every
+  Linux machine; see [RELAY-PRIV.md](RELAY-PRIV.md)).
+- The report's unused-file reminder does not notice a second allow-reboot file touched for a rollback's reboot
+  that then found the guests stopped (narrow; the after-the-day `rm -f` step in the docs covers it).
+- The "reboot with guests was allowed" dry-reboot note is written in drivers.py, not in rules.py with the other
+  guests texts (wording only).
 
 ## Model, measurements and timeline
 

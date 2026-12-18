@@ -34,19 +34,34 @@ back_within_s = 2700
 approve_within_s = 3600
 slot_within_s = 1800
 overdue_wait_s = 900        # one more wait for a machine that is late, when the person says "wait"
-job_guard_minutes = 30      # slot length assumed for job windows when nothing better is known
+job_guard_minutes = 45      # the shortest slot length assumed near a job window and in projections: agreed
+                            # minutes and patch_minutes can only lengthen it (the code default is 30; a Fedora
+                            # update of about 490 packages plus a kernel reboot can take longer). Lower it once
+                            # every machine has a measured patch_minutes.
 last_slots = ["ms1"]        # the person fixed ms1 last (it hosts the hub and the model); the agents see the
                             # fixed slot, not the reason
+pin_starts = ["ms1"]        # machines whose slot, with no agreed start, opens no earlier than its projected
+                            # start at the approval (ms1's install is the person's step: someone must be there)
+check_retries = 2           # a failing outside check is tried again up to this many times (0 to 5) before
+check_retry_s = 30          # its result is a fail, this many seconds apart (5 to 300): a service may still be
+                            # starting right after the boot, and a fail means a rollback
 
 # Every agent uses the model and the hub on ms1, so every machine depends on ms1.
 # rack1 pulls vps1's backup, so the two depend on each other.
 
+# hostname: the name of the host this machine's agent must run on (`hostname -s` on Linux; compared short and
+# case-insensitive with each of the host's names: on macOS also `scutil --get LocalHostName` and
+# `scutil --get HostName`). For ms1 use `scutil --get LocalHostName`: a Mac's `hostname -s` comes from the
+# router (DHCP) and changes with the network. With it, `relay agent --for-real` (and --preflight-only) refuses with exit 4 on any other
+# host, so a unit copied to the wrong host cannot patch and reboot that host. Left unset below: fill in each
+# machine's own host name. Unset, the preflight only warns that it cannot check the host.
 # patch_minutes: what the machine's last patch day took (apply and restart); 0 if unknown.
 # checks: what the checker runs from its own machine. tcp:HOST:PORT, an http(s) URL (2xx/3xx passes),
 # or cmd:COMMAND (run on the checker; exit 0 passes), e.g. a dry run of the backup pull.
 
 [[machine]]
 name = "rack1"
+# hostname = "..."          # rack1's host name (hostname -s): fill in
 production = true
 checked_by = "vps1"
 checks = ["http://rack1.tailde9d6d.ts.net:8187/healthz", "tcp:rack1:22"]
@@ -54,6 +69,7 @@ depends_on = ["vps1", "ms1"]
 
 [[machine]]
 name = "vps1"
+# hostname = "..."          # vps1's host name (hostname -s): fill in
 production = true
 checked_by = "rack1"
 checks = ["tcp:vps1:22", "tcp:vps1:443", "https://labmon.betanine.dev/", "https://docs.labmon.betanine.dev/"]
@@ -61,23 +77,33 @@ depends_on = ["ms1"]
 
 [[machine]]
 name = "rack2"
+# hostname = "..."          # rack2's host name (hostname -s): fill in
 checked_by = "rack-laptop"
 checks = ["tcp:rack2:22"]
 depends_on = ["ms1"]
 
 [[machine]]
 name = "rack-laptop"
+# hostname = "..."          # rack-laptop's host name (hostname -s): fill in
 checked_by = "rack2"
 checks = ["tcp:rack-laptop:22"]   # Tailscale SSH answers on 22 (no sshd)
 depends_on = ["ms1"]
 
 [[machine]]
 name = "ms1"
+# hostname = "..."          # ms1's LocalHostName (scutil --get LocalHostName): fill in
 checked_by = "rack1"
 checks = ["tcp:ms1:22", "http://100.120.134.59:8190/healthz"]   # the hub coming back counts
 depends_on = []
-restart_with_apply = true   # ms1 hosts the hub and the model: its update step restarts it, so its agent
-                            # needs no model answer once the install has started
+back_within_s = 5400        # 90 min, not [rules] back_within_s (45 min): the console install can download and
+                            # prepare for longer than 45 min before it restarts, and a healthy ms1 must not go
+                            # overdue meanwhile. The deadline counts from going_down, from its Help and from the
+                            # person's answer to it.
+restart_with_apply = true  # the simulation and a plain dry run only: there ms1's update step ends in its own
+                            # restart (its agent is asked nothing in between; a dry apply reports would_restart).
+                            # On the real day (--for-real) ms1's update is the person's step whatever this says:
+                            # the agent asks in a Help, the person installs and restarts at the console, and the
+                            # agent lists again and posts back. Rehearse that with `relay agent --dry-person-step`.
 
 # rack1 pulls vps1's LCP Sync backup every night; neither may be down then.
 [[job]]

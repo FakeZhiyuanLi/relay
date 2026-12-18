@@ -1,4 +1,4 @@
-"""The append-only SQLite log: messages, rejects and model calls."""
+"""The append-only SQLite log: messages, rejects and model calls (and the hub's heartbeat per run)."""
 
 from __future__ import annotations
 
@@ -61,7 +61,14 @@ CREATE TABLE IF NOT EXISTS runs (
   started TEXT NOT NULL,
   config TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS alive (
+  run TEXT PRIMARY KEY,
+  ts REAL NOT NULL
+);
 """
+# alive: the hub's heartbeat per run (Channel.heartbeat, from the hub's tick loop; not a channel message). A hub
+# that serves the run again measures the time it was not running from it. Created by CREATE TABLE IF NOT EXISTS,
+# so a log from before it opens as it is and has no heartbeat (the resume then counts from the last message).
 
 
 class Store:
@@ -124,7 +131,7 @@ class Store:
         out = []
         for r in rows:
             rec = json.loads(r["record"])
-            rec.update({"id": r["id"], "agent": r["agent"], "at": r["at"]})
+            rec.update({"id": r["id"], "agent": r["agent"], "at": r["at"], "ts": r["ts"]})
             out.append(rec)
         return out
 
@@ -136,6 +143,17 @@ class Store:
             )
             row = self._db.execute("SELECT config FROM runs WHERE run = ?", (run,)).fetchone()
             return row["config"] if row else config_text
+
+    def set_alive(self, run: str, ts: float) -> None:
+        """Record that the hub serving `run` was running at `ts` (its heartbeat)."""
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO alive (run, ts) VALUES (?, ?)", (run, float(ts)))
+
+    def alive_at(self, run: str) -> Optional[float]:
+        """The hub's last heartbeat for `run`, or None (none recorded: a new run, or a log from before heartbeats)."""
+        with self._lock:
+            row = self._db.execute("SELECT ts FROM alive WHERE run = ?", (run,)).fetchone()
+        return float(row["ts"]) if row else None
 
     def latest_run(self) -> Optional[str]:
         with self._lock:

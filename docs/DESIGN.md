@@ -38,13 +38,13 @@ message that breaks a rule is answered by a `refused` message in the log.
 
 | Type | Sent by | `data` | Notes |
 | --- | --- | --- | --- |
-| `survey` | agent | object | What my machine needs and runs |
+| `survey` | agent | object; the runtime fills `updates`, `reboot_required`, `restart_expected`, `manager`, `guests`, `guests_unknown`, `list_error`, `priv_error`, `priv`, `dry_run`, `system_pending` (macOS: the softwareupdate labels among `updates`; null when the listing failed) | What my machine needs and runs. The channel checks only the types of those keys (see Facts the runtime fills) |
 | `propose` | agent | `slot` (1..number of machines), optional `start` (`HH:MM` UTC), `minutes`, `move` | Claims a slot; moves the sender's earlier claim only with `move: true` |
 | `object` | agent | `rule` (text) or `evidence` (non-empty object) | Needs `re`, or `machine` (replies to that machine's claim) or `version` (replies to the proposal that made it); the channel logs the `re` |
 | `agree` | agent | `version` | Accepts schedule version N |
 | `evidence` | agent | `rule` or `evidence`, as `object` | Needs `re`, `machine` or `version`, as `object` |
 | `note` | agent | free; optional `minutes` | Changes no schedule. After approval, the owner's `minutes` is its new estimate: the projection uses it, and the job rule uses it only when it is longer |
-| `going_down`, `back`, `rollback` | agent | optional `machine` (must be the sender) | |
+| `going_down`, `back`, `rollback` | agent | optional `machine` (must be the sender); the runtime fills `back` data from the agent's records | |
 | `move_service` | agent | `service`, `to`, optional `from` | Asks `to` to take a movable service from the sender's machine (runs with services only; see Services) |
 | `move_back` | agent | `service` | The home takes its service back, or the host rolls back a copy that failed its check |
 | `service_moved` | agent | `service`, optional `on` | The move's target says its copy runs; the channel asks a third machine to check it |
@@ -53,10 +53,10 @@ message that breaks a rule is answered by a `refused` message in the log.
 | `check_request` | channel | `machine`, `attempt`, `kind` (`back`, `overdue`, `recheck`, `service`), `substitute_for`, `service`, `move` | Sent to the checker after `back`, or to a substitute (below); `kind: service` asks for a check of a moved service |
 | `refused` | channel | `rule`, `reason`, `attempt` (`job_window` adds `job`, `until`) | Sent to the sender |
 | `timeout` | channel | `for`, `kind`, `missing`, `types`, `machine` | Sent to all |
-| `approve_request` | channel | `version`, `schedule` (with projected times), `warnings` | Sent to the person |
+| `approve_request` | channel | `version`, `schedule` (with projected times), `warnings`, `machines`, `production`, `reboot_blocked` | Sent to the person; the body is the approval brief (see Plans) |
 | `help` | channel | `reason` (`rounds`, `budget`, `failed_checks`, `overdue`, `timeout`, `job_missed`, `no_checker`, `services_held`, `move`, `services_away`) and its subject | Sent to the person and the agents concerned |
-| `approved` | person | `version` | |
-| `answer` | person | free; `decision` (`wait`, `skip`, `down`) | Needs `re` to an open `help` message; a decision help needs a `decision` (`down` only for `services_held`) |
+| `approved` | person | `version`, optional `allow_reboot` (distinct machine names) | `allow_reboot` names the machines that may reboot while containers or VMs run (see Guests) |
+| `answer` | person | free; `decision` (`wait`, `skip`, `down`); optional `allow_reboot` (a bool) | Needs `re` to an open `help` message; a decision help needs a `decision` (`down` only for `services_held`). `allow_reboot: true` is accepted only re a help from a machine's agent, and allows that machine's reboot with guests (`cite` otherwise) |
 | `stop` | person | free | Halts the run |
 
 ## Schedule
@@ -104,11 +104,11 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | `stale_version` | An `agree` or `approved` for a version that is not current (or, for `approved`, not the one requested). The first such `agree` per agent and version is a race and not a round; repeating it is a round |
 | `not_approved` | `going_down` before the schedule is approved |
 | `checker_first` | `going_down` while an earlier slot's machine is neither `done` nor `skipped` |
-| `job_window` | `going_down` by a machine a scheduled job needs when its slot (the longer of its agreed minutes and its `patch_minutes`, else `job_guard_minutes`; a later estimate only if longer; plus 5 minutes) would reach a job's window, or the 5 minutes after it (jobs run over too). When no slot that long fits between the windows at all, only a window that is running holds it, and the approval request warns that a job will be missed. The refusal says from when no window is reached (after one window, the next may hold it too), and the slot's deadline counts from then. A `rollback` is never held: a broken machine is fixed first. Not a round |
+| `job_window` | `going_down` by a machine a scheduled job needs when its slot (its expected minutes: the longest of its agreed minutes, its `patch_minutes` and `job_guard_minutes`, a floor; a later estimate only if longer; plus 5 minutes) would reach a job's window, or the 5 minutes after it (jobs run over too). When no slot that long fits between the windows at all, only a window that is running holds it, and the approval request warns that a job will be missed. The refusal says from when no window is reached (after one window, the next may hold it too), and the slot's deadline counts from then. A `rollback` is never held: a broken machine is fixed first. Not a round |
 | `needs_lost` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on is lost. Not a round |
 | `slot_move` | A `propose` for another slot by a machine that holds one, without `data.move: true`. Not a round |
 | `fixed_slot` | With `last_slots` set by the person, a `propose` that puts a listed machine anywhere but its fixed slot, or another machine in one. Not a round |
-| `too_early` | `going_down` more than a minute before the slot's agreed start (`data.start`, "HH:MM" UTC). The start is the occurrence nearest the approval, 12 hours either way. Not a round |
+| `too_early` | `going_down` more than a minute before the slot's agreed start (`data.start`, "HH:MM" UTC), or, for a machine in `pin_starts` with no agreed start, before its pinned start (see Plans). The start is the occurrence nearest the approval, 12 hours either way. Not a round |
 | `one_machine_down` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on, or that depends on it, is down |
 | `owner_only` | `going_down`, `back` or `rollback` naming another machine |
 | `bad_phase` | `going_down` when not `pending`, `back` when not down, `rollback` when `pending` |
@@ -116,7 +116,7 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | `no_check_pending` | `check_result` with no open `check_request` for it, or for a machine that is not `awaiting_check` (an `overdue` request excepted) |
 | `stale_check` | `check_result` replying to a `check_request` that is already answered or closed. Not a round |
 | `no_evidence` | `check_result` without evidence (when `checker_must_pass` is on) |
-| `cite` | `object` or `evidence` without a rule or evidence, or without `re` (or a machine or version to reply to); `answer` without `re`, or without a `decision` where one is needed |
+| `cite` | `object` or `evidence` without a rule or evidence, or without `re` (or a machine or version to reply to); `answer` without `re`, or without a `decision` where one is needed, or with `allow_reboot: true` re a help that no machine's agent posted |
 | `round_limit` | An agent message in a thread escalated to Help and not yet answered; and `propose`, `object` or `evidence` from any party of such a thread, whatever it replies to |
 | `budget` | An agent message beyond its message budget for the run. The budget counts accepted messages and refused attempts |
 | `stopped` | Any agent message after `stop` |
@@ -165,26 +165,101 @@ help once.
 
 **Plans.** The schedule's rows carry `projected_start` and `projected_end`: from the approval (before it, from
 the current version's proposal), each slot after the previous one's end, its agreed start and any job window
-that holds it, lasting its expected minutes; done slots use their real times. The `approve_request` lists
-warnings for the person: slots with no minutes, agreed starts the previous slot cannot meet, slots held by a
-job. Nothing is refused at plan time. With `last_slots`, the person fixes which machines go last.
+that holds it, lasting its expected minutes; done slots use their real times. Nothing is refused at plan time.
+With `last_slots`, the person fixes which machines go last.
+
+*Expected minutes.* A slot is expected to take `max(agreed minutes, patch_minutes, job_guard_minutes)`;
+`job_guard_minutes` is a floor, so an agent's short guess never shortens the slot the job rule and the projection
+use. The owner's later estimate (a `note` with `minutes` after approval) lengthens it only; the projection uses
+it either way. The value is capped at 12 hours, so a hold always ends. `minutes_from` says which input set it
+(`guard`, `patch_minutes`, `agreed` or `estimate`).
+
+*Pinned starts.* A slot with no agreed start opens as soon as the slot before it passes its check, which can be
+well before the time the person approved. For machines in `rules.pin_starts` (the example config pins ms1,
+whose install the person does at the console) the channel pins such a slot at the approval to its projected
+start: `going_down` before it is refused `too_early`, the slot deadline counts from it, and the schedule row
+shows `pinned_start`. A pinned slot still waits for the slot before it.
+
+*Warnings.* The approval request warns about: slots whose minutes are only the agent's guess (no
+`patch_minutes`), with the length assumed for job windows; slots projected to end close to a job's window;
+agreed starts the previous slot cannot meet; slots held by a job, and jobs that will be missed; a survey whose
+relay-priv did not answer (its apply will fail), a dry run's relay-priv that is missing or differs from the
+expected sha256 (`RELAY_PRIV_SHA256`); and machines whose agent could not tell whether containers or VMs run
+(`guests_unknown` only warns).
+
+*The approval brief.* The `approve_request` body is built by the channel from the logged messages only (the
+code-filled survey facts, the person's `allow_reboot`, the projection and the config), never from what agents
+wrote. Its first line says which version all agents agreed on; then one line per slot: its projected window,
+its expected minutes and where they come from, how it opens (as soon as the schedule is approved, after the
+previous slot's check, at an agreed or pinned time), its updates and whether a reboot is expected (for a macOS
+survey with `system_pending`, "N system updates + M brew": the person's console step installs only the system
+updates, and only they decide the reboot), list errors, running guests, and every job window it overlaps (with the minutes, and whether the job needs that
+machine). Then the production machines with their slots and reboots, the machines whose reboot is blocked by
+guests with the steps that allow it, and the warnings. A machine without a survey shows `unknown`. The body is
+capped at 4,000 characters; the data is never cut. `data.machines` has one row per machine (`slot`,
+`production`, `projected`, `expected_minutes`, `minutes_from`, `opens`, `source`, `updates`, `system_pending`
+and `brew` (macOS; else null), `reboot_expected`,
+`guests`, `guests_unknown`, `priv_error`, `allow_reboot`, `reboot_blocked_by_guests`, `job_overlaps`),
+`data.production` lists the production machines and `data.reboot_blocked` the Linux machines with running guests
+that have updates to apply, an unknown update count or already need a reboot, and whose reboot the person has
+not allowed (the rule in Guests: `rules.guests_block_reboot`). The steps it gives depend on the machine's survey fact `dry_run` (no `touch` in a dry run). `reboot_blocked` is
+information: the agent's gate (see Guests) is the hard stop. Agents never see the brief, and are told not to
+claim overlaps, reboots or job-window avoidance in their own messages: the channel computes them.
 
 **Deadlines.** A message with `expects` must be answered (with `re` to it) by each listed sender with one
 of the listed types within `within_s` seconds; otherwise the channel sends `timeout` to all. The channel
 adds expectations of its own, matched by sender and type without `re`: `going_down` from the holder of a
 slot that opens (`slot_within_s`, counted from the agreed start when that is later), `back` or `rollback` after `going_down` and `back` after `rollback`
 (`back_within_s`), `check_result` after `check_request` (`check_within_s`), and `rollback` after a failed
-check (`back_within_s`). An `approve_request` expects `approved` within `approve_within_s`. An expectation
+check (`back_within_s`). A `[[machine]]` may set its own `back_within_s`, which replaces `[rules] back_within_s`
+for that machine's back deadlines (after `going_down`, `rollback`, a failed check, its Help and the person's
+answer); the example config gives ms1 5400 s, because its console install can download and prepare for longer
+than 45 minutes before it restarts. An `approve_request` expects `approved` within `approve_within_s`. An expectation
 that can no longer be met closes: a rollback cancels the pending check, and a new proposal cancels an
 approval request for the old version.
 
+A down machine that asks the person waits for them: its agent's `help` while it is down moves its back deadline
+to at least `back_within_s` (the machine's own, if it sets one) after the help, and the person's answer to that
+help moves it again to `back_within_s` after the answer. The deadline only moves later and is never removed, so a machine that dies
+after its help still goes overdue; a machine that is already overdue keeps its `overdue` help. On ms1's person
+step this means the overdue reaction comes only if the person stays silent for `back_within_s` after the help,
+or the machine does not come back within `back_within_s` of the answer. Any agent help while down extends the
+deadline, including the runtime's own help after invalid answers.
+
+**Hub restarts.** ms1 hosts the hub, so the hub is not running while ms1 restarts for its own update, and
+nobody can post meanwhile. The hub records a heartbeat for its run in the store (table `alive`, not a channel
+message): each tick writes the time at most every 30 s (`ALIVE_EVERY_S`), as do the resume and a clean stop. When
+`relay serve` starts on an existing run (`Hub.serve` calls `Channel.resume()` after it binds the port, before
+the first tick and before it takes any message), the channel measures how long the hub was not running:
+`gap_s = R - since`, where R is now and `since` is the later of the last heartbeat and the last message (a log
+from before heartbeats has none: then the last message). It logs a `resumed` message only if `gap_s` is at
+least 60 s (`RESUME_MIN_GAP_S`), the run has messages, is not stopped and has at least one open deadline. A
+quicker restart posts nothing and moves nothing, so repeated restarts never keep a lost machine from going
+overdue. Only the channel may post `resumed` (an agent's or the person's is refused, rule `sender`), and it goes
+to the person only, so agents never see it and no long poll wakes for it. Applying it moves every deadline open
+at R later by exactly `data.gap_s`: `deadline += gap_s`. Nothing else changes: an expectation's `anchor` stays,
+and a slot that waits for an agreed start, a pinned start, a job window or a service's held move keeps its
+distance to that wall-clock time plus the outage, never the whole wait again. The heartbeat is up to 30 s old,
+so the shift can include up to 30 s of running time. Applying works from the logged data, so a replay reaches the
+same state. Its data has `at`, `previous_last_ts` (the last message before R), `gap_s`, the open `deadlines`
+and `would_have_passed` (how many had passed by R). The state keeps `resumed` (the times), shown by `relay
+status`, the console ("hub resumed") and the report's log. The simulator does not post it.
+
 **Time.** The referee's state comes only from logged messages, so a replay at any time reaches the same
 state. Only `too_early` and `job_window` look at the clock, when a message arrives. The state summary gives `approved_at`
-and `starts_at` (each agreed start as a time) so agents know when their slot opens.
+and `starts_at` (each agreed or pinned start as a time) so agents know when their slot opens.
 
 **Actions.** An agent may run `apply_updates` and `reboot` only while its machine is `down` in its own
 approved slot, and `rollback` only after posting `rollback`. `relay.rules.may_act` is the check; agents
 call it before acting.
+
+*One apply per slot.* A second `apply_updates` in the same slot is refused: relay-priv would answer
+`transaction_open`. The check reads action records, not messages. The hub indexes every `apply_updates` record
+that opened a change (ok, changed, `transaction_open`, or a transaction state in `applying`, `applied`,
+`rolling_back`, `rollback_failed`) since the machine's last `going_down`; `GET /state` shows it as
+`tool.applied_in_slot`, which is not part of the replayed state. The agent also checks its own records, so a
+record that never reached the hub still counts. An apply that failed without changing anything may be retried,
+and after a rollback the machine posts `back` with its old packages (no second attempt that day).
 
 ## Services
 
@@ -282,6 +357,18 @@ message type used as the action (`{"action": "agree", ...}`) becomes a `post` of
 contradicts it; and an objection's or evidence message's `data.evidence` written as a sentence becomes
 `{"text": sentence}`.
 
+The check tool (`drivers.run_check`, the same in a dry run and for real: checks change nothing) runs each of the
+target's configured checks; a failing check is tried again up to `[rules] check_retries` times (default 2),
+`check_retry_s` seconds apart (default 30), before it counts as failed, so a service that starts a little after
+the machine's `back` does not force a rollback. The agent's driver (`RealDriver.check`) retries in rounds: it
+runs every check once, then, `check_retry_s` later, only the checks still failing, up to `check_retries` rounds.
+One check request takes at most half of `check_within_s` (`CHECK_TIME_SHARE`; 450 s by default): each attempt's
+timeout is cut to the time left, no pause starts that would leave less than a second for an attempt, a check
+with no time left is "not run", and the evidence's `time_limit` says the retries stopped. So the agent still
+has the other half to post its `check_result`. With more than one attempt a check's evidence names every attempt
+("HTTP 200 (attempt 2 of 2; earlier: failed: ConnectionRefusedError)"), and the machine counts as reachable if
+any attempt got an answer. The simulator's checks are not retried.
+
 A `check_result` carries the check tool's own result: the runtime sets `pass` and `evidence` from the agent's
 latest check of that machine made after the request, moves keys the model added to `data.reported`, and logs a
 `contradicted_check` record when the model's verdict or values differed. Without such a check the answer is
@@ -294,11 +381,70 @@ and the records of that answer are logged when the hub is back. A machine that n
 `your_slot_blocked_by_lost` and no open slot. `checks_asked` names, for each open check request, the machine
 asked to answer it: only that agent may run the check.
 
-In the simulation, a machine with `restart_with_apply` in the config (ms1, which hosts the hub and the model)
-installs and restarts in one step: its agent is told not to reboot it, and it posts `back` once the machine is
-up again. On real hardware ms1's update is the person's step: a macOS update needs a volume owner's password,
-and with FileVault on, a restart waits at the unlock screen. The real driver says so (`person_step`), and the
-agent is told to ask the person in a Help and to post `back` when ms1 is up.
+**Facts the runtime fills.** Where a message states facts a tool measured, the agent runtime writes them from
+its own records, not from the model's answer. The model's differing values under those keys move to
+`data.reported`, and a body never needs to restate them:
+
+- `survey`: the keys in the types table come from the agent's newest ok `list_updates` (`updates` is its
+  count, on macOS with Homebrew; `system_pending` is the softwareupdate labels only; `guests` is at most 20
+  names). A survey before any ok `list_updates` is not accepted ("run
+  list_updates first"). The model may add other keys; it is told not to write guests or `allow_reboot`.
+- `back`: `change` (`applied`, `would_apply`, `apply_failed`, `rolled_back`, `rollback_failed`,
+  `rollback_impossible` (macOS has no rollback), `person_step` or `none`; this is the back's own field, distinct
+  from relay-priv's transaction state in the status), `open_change` (true while relay-priv's change is still
+  open: a failed apply or a rollback that did not work),
+  `applied`, `would_apply`, `new`, `held`, `apply_error`, `restored`, `rebooted`, `restarted_by_install`,
+  `pending`, `system_pending` (macOS), `reboot_required`, `packages` (count and a sample), `dry_run`, and the
+  real times: `down_at` and `down_msg` (the `going_down` the span started with), `down_s` and `back_at` (the
+  agent's clock). Every other key the model wrote moves to `data.reported`. The body starts with a line made
+  from the records (`[relay records: ...]`, or `[dry run: nothing installed] [relay records: ...]`). When the
+  model's numbers contradict the records, or its body states a time range that does not match the real down
+  time, the runtime logs a `contradicted_back` record. The report and the console also show the hub's own down
+  and back times (`State.down_spans`) beside each `back`.
+- `check_result`: `pass` and `evidence` (above), and a body that starts with `[check tool: M passes|FAILS the
+  outside check] [measured: ...]`; whatever the checker adds follows as "Checker's note (not measured)".
+
+The prompt shows the agent the machines that depend on its own (`depends_on` read the other way), and says that
+depending says nothing about the order.
+
+**The person step on the real day.** On real hardware ms1's update is the person's step: a macOS update needs
+a volume owner's password, and with FileVault on, a restart waits at the unlock screen. In real mode
+(`--for-real`) the real driver's `apply_updates`, `reboot` and `rollback` on macOS run nothing and answer
+`person_step`, whatever `restart_with_apply` says. The agent posts `going_down`, asks the person in a Help to
+install at the console, and after their answer runs `list_updates` again and posts `back`. Its `back` gate
+needs a `list_updates` made in this slot (after the person's answer, once there is one), and then one of: nothing pending in the
+system updates (`system_pending`, softwareupdate's own labels; Homebrew is not the person's step), a restart
+since `going_down` (`restarted_since_going_down`, from the boot time), or the person's answer. The back data
+then reports what ms1 lists after the step. While ms1 restarts, the hub and the model are down and nothing
+tells the person (the console is the hub's); the other agents only print "retrying". The person brings ms1's
+parts back in a fixed order (below); the agent rebuilds its state from the hub's log when both are back. The
+driver lists again only on the person's answer or a new boot, not on a timer.
+
+**ms1 restart during its person step (runbook).** After the console install and ms1's restart, at ms1:
+
+1. Unlock ms1 (FileVault asks for the password at the unlock screen) and log in.
+2. Check that Tailscale is up (`tailscale status` lists ms1 and the other machines); the agents reach the hub
+   through it.
+3. Start oMLX with the model, as before the restart, and wait until the endpoint in `[model]` answers (for the
+   example config, `curl -s http://127.0.0.1:8000/v1/models` lists the model).
+4. Start the hub WITHOUT `--new-run`: `relay --config relay.toml serve`. It resumes the latest run (the same
+   database) and posts `resumed`: every open deadline moves later by the outage, so nobody is overdue because
+   of it (Hub restarts, above). `--new-run` would start an empty run and lose the day.
+5. Start ms1's agent in the SAME mode as before the restart: `relay --config relay.toml agent --machine ms1
+   --for-real --token-file agent.token` on the real day (leave out `--for-real` only if the run is a dry run).
+   The mode lock refuses a switch (exit 2, below), so a forgotten `--for-real` cannot turn the real install
+   into a dry "no apply" back.
+6. ms1's agent lists its updates again and posts `back`; then expect rack1's outside check of ms1 (`relay
+   status` shows ms1 `awaiting_check`, then `done`). If the check fails, ms1 cannot roll back (macOS): its
+   agent asks the person, and the report says "rollback not possible".
+
+`restart_with_apply` (ms1 in the example config) matters only where nobody runs the person step: in the
+simulation, ms1 installs and restarts in one step, its agent is told not to reboot it, and it posts `back`
+once the machine is up again; in a dry run without `--dry-person-step`, its dry apply reports `would_restart`
+and no reboot follows. In every mode it keeps the agent from calling `reboot` outside a rollback, and the
+approval brief counts a reboot for that machine. `relay agent --dry-person-step` (macOS, dry run only) rehearses
+the real-day path in a dry run: apply answers `person_step` with a dry-run note, the agent asks the person and
+posts `back` after the answer, and nothing is installed or restarted.
 
 ## relay-priv
 
@@ -307,12 +453,178 @@ run through sudo with exactly one argument (`list`, `stage`, `apply`, `rollback`
 `done`). Before it applies anything it stages a verified copy of every installed version the plan replaces,
 so a rollback needs no network. A change stays open until the agent closes it with `done` after its machine
 is checked and rebooted; only an open change can be rolled back. The agent closes its change when its machine
-is done for the day, and the channel refuses `back` while relay-priv still reports a reboot as required.
+is done for the day, and the agent's own `back` gate (not the channel: `rules` checks only the phase) refuses
+`back` while relay-priv still reports a reboot as required.
 [RELAY-PRIV.md](RELAY-PRIV.md) has the install steps, the sudoers rule and every rule it keeps.
 
 A machine whose check failed rolls back, and when its re-check passes it is done for the day on its old
 packages: the state's `rolled_back` names it, the agent's view says `you_rolled_back`, and the updates
-wait for the person. There is no second attempt on the same day.
+wait for the person. There is no second attempt on the same day. A check is retried before it fails (the check
+tool, above), so one slow start right after the reboot does not force the rollback.
+
+A rollback that did not work keeps the change open. When relay-priv's `rollback` answers anything but ok
+(`rollback_incomplete`, its transaction state then `rollback_failed`), or the machine cannot roll back at all
+(macOS: `person_step`), the agent treats the change as open until the person answers a help of this span: its
+`back` gate refuses `back` without that answer, the back data says `change: "rollback_failed"` (or
+`"rollback_impossible"`) with `open_change: true`, and when the machine is done, a `done` that answers
+`nothing_to_close` while relay-priv's transaction is `rollback_failed` does not count as closed: the agent posts
+a help instead. The report never shows such a machine as "Pass after rollback" or `old_packages` (Report,
+below).
+
+**Guests.** relay-priv applies updates whether or not containers or VMs run, but its `reboot` refuses
+(`guests_running`) while Incus instances, Podman containers or Docker containers run, unless the person created
+`/var/lib/relay-priv/allow-reboot` as root. Only a reboot that finds guests running uses the file up (relay-priv
+deletes it then), so a rollback's second reboot needs it again. A file that no such reboot used (no reboot was
+needed, the slot was skipped, or the guests were stopped after all) stays and would let the next reboot run with
+guests: the real texts end with "Remove it after the day if it was not used: sudo rm -f
+/var/lib/relay-priv/allow-reboot.", and the report names each machine in `State.allow_reboot` that is done or
+skipped (or the run is over) with no real reboot record whose `running_guests` is not empty: "as root on M,
+`sudo rm -f /var/lib/relay-priv/allow-reboot`" in its row, the summary line and a banner. Dry and sim runs and
+macOS machines get no such reminder. The agent cannot see that file (the state directory is root's, mode 0700). So the agent's own gate decides
+before anything changes.
+
+*What the gate sees.* A machine's status lists its guests: an unprivileged probe of Incus, Podman and Docker,
+reused for 60 s counted from the end of the probe. The slow listings (`incus list`, `docker ps`) share a 30 s
+budget; one with no time left is not run, and `guests_unknown` says so. The process counts that stand in when a
+listing fails or times out (`pgrep` for the lxc monitor, qemu-system, conmon and containerd-shim) are outside
+that budget: each always runs, with its own 5 s timeout, so a wedged daemon that used up the budget cannot hide
+its containers (the probe takes at most 30 s plus 5 s per count). In real mode the probe is always joined with
+the guests in relay-priv's own (root) `list` of this boot, because the probe can see less without saying so (an
+account whose `incus list` answers for its own project only). That root list stays when the person answers one
+of the machine's helps (the answer drops only the listing of pending updates); only a newer `relay-priv list`
+(the agent's `list_updates`) or a new boot replaces it.
+
+*The rule.* Guests block a Linux machine (apt, dnf) when the person has not allowed its reboot and it has updates
+to apply, its update count is unknown (the safe side), or a reboot is already required. A machine with guests,
+a known 0 updates and no reboot required is not blocked anywhere. One function, `rules.guests_block_reboot`, makes
+this call for the approval brief's `reboot_blocked` and for the agent's gate, and the brief says "update count
+unknown" for a machine blocked only because its count is unknown. The gate asks the rule twice, about the status
+facts (the guests running now, the status count, `reboot_required`, `list_error`) and about the survey facts the
+hub keeps (`State.survey_facts`, the facts the brief used), and blocks when EITHER answer blocks. So the gate is
+never laxer than the brief the person approved, and guests that only the survey saw still block after they are
+stopped. A blocked machine's `going_down` and `apply_updates` are refused, and the refusal tells the agent to
+post a help naming the guests.
+
+*Only an allowance lifts a guests block.* Stopping the guests does not lift it. Two things count as the
+person's allowance: `relay approve N --allow-reboot m1,m2` (the approval's `allow_reboot`), and, once a version
+is approved, `relay answer HELP_ID --allow-reboot` to a help from that machine's agent (`State.allow_reboot`; no
+answer text is needed, and the answer then says "reboot allowed"). After the
+approval `approve` is no longer possible, so texts shown then give only the `answer` form. An allowance
+recorded while the machine's survey was a dry run does not count for a real agent of that machine (with the
+mode lock below, this cannot happen inside one run).
+
+*What the person reads.* No text offers "stop them" as a way to lift the block. "After approval" means the
+state has an approved version; the agent knows a dry run from its driver, and the brief, `relay status` and the
+console from the machine's survey fact `dry_run`. One function, `rules.guests_text`, writes these texts for one
+machine; the brief, `relay status`, the agent (its gate refusal, which the agent posts as its help) and the
+driver call it, and the console's JavaScript holds a copy with the placeholders M, G, N and HELP_ID that a test
+compares with it. G names at most three guests and how many more.
+
+- Real, before approval (the brief, `relay status`, the console): "Reboot blocked by running guests on M (G).
+  Allow it at approval: relay approve N --allow-reboot M. Either stop the guests before its slot (then no file
+  is needed), or keep them running and, as root on M, run touch /var/lib/relay-priv/allow-reboot before its
+  slot. Remove it after the day if it was not used: sudo rm -f /var/lib/relay-priv/allow-reboot." When guests
+  block more than one machine, the brief and the console add "One approval allows them all:
+  relay approve N --allow-reboot M1,M2."
+- Real, after approval (the agent's refusal and help, `relay status`, the console, and the driver's reading of
+  relay-priv's own `guests_running`, whose "stop them" detail it keeps only as `priv_detail`): the same, with
+  "Allow it with: relay answer HELP_ID --allow-reboot (approve is no longer possible)." in place of the approve
+  sentence. `relay status` and the console fill in the id of the machine's open help.
+- Real, guests seen only at the survey (the agent's gate and help, the console): when relay-priv's list made
+  after the person's last answer (any list when there is none) shows no guest running and the probe counted
+  everything, the survey's guests still block (only an allowance lifts a survey block), but they are not called
+  running and no file is offered: "Reboot blocked by guests on M seen at the survey (G); the latest list shows
+  none running, so no allow-reboot file is needed." and then the allow sentence of that moment.
+- The agent's runtime fills a help whose body is about guests (allow-reboot, containers or VMs, guests) while
+  its gate blocks: `data.guests` (the guests its gate names: the running ones, then those only the survey saw)
+  and `data.guests_stopped` (true for the text above); a model's own differing values go to `data.reported`.
+  The console's text for that help names the help's `data.guests` (else the survey's) and uses the
+  seen-at-the-survey text when `data.guests_stopped` is true.
+- Dry run, at any time: "Reboot blocked by running guests on M (G); dry run: allow it with relay approve N
+  --allow-reboot M (before approval) or relay answer HELP_ID --allow-reboot (after approval). Do not stop any
+  guest and do not create the allow-reboot file in a dry run." The agent's dry refusal adds "For real,
+  relay-priv would refuse the reboot." A dry `reboot` that finds guests running notes, when the person allowed
+  the reboot, "dry run: the reboot with guests running (G) was allowed; for real, relay-priv also needs the
+  guests stopped or its allow-reboot file." and otherwise the dry text with that same ending (the agent passes
+  the allowance and the approved version to the driver's `reboot`). No dry reboot uses the file up, so it would stay into the real day and
+  disarm relay-priv's guest guard.
+
+For real, the allowance is the person's statement, not a checked file: they must still either stop the guests
+before the slot (then relay-priv needs no file) or create `allow-reboot` on the machine. Guests the probe could
+not see (`guests_unknown`: a refused or timed-out `incus list` or `docker ps`, counted from processes instead,
+or a listing with no time left) only warn. The probe can miss guests (for example with `/proc` mounted
+`hidepid`); then relay-priv refuses the reboot as before and the agent asks for help. libvirt guests are
+checked by neither. A change to relay-priv that would let the agent check this itself is described, as
+optional, in [RELAY-PRIV.md](RELAY-PRIV.md).
+
+**Starting an agent.** `relay agent` runs in dry run unless given `--for-real`. A dry run never calls relay-priv
+or sudo and changes nothing. With `--for-real` on Linux the agent first runs a preflight: `sudo -n relay-priv
+status` (read-only), up to three times 10 s apart. It refuses to start, with exit status 4, when relay-priv is
+not installed, sudo refuses, the installed file cannot be hashed, or its sha256 differs from `RELAY_PRIV_SHA256`
+in `relay/drivers.py`. That constant is sha256 of the same revision's `tools/relay-priv` (a test fails when they
+differ), so a deployed copy of `relay/` without `tools/` still compares; the sha256 is the one relay-priv
+`status` reports, else the agent hashes `/usr/local/sbin/relay-priv` itself.
+An interrupted change or a broken dpkg state only warns, so the agent can still start and roll back. A unit
+that runs the agent must not restart on exit 2, 3 or 4 (systemd: `RestartPreventExitStatus=2 3 4`): 2 is a bad
+config or arguments and also the mode lock (below), 3 a refused token, 4 a refused `--for-real`. `--preflight-only` runs the preflight and exits without contacting the hub (no
+token file needed): in a dry run it reads files only and says whether relay-priv is installed and whether it
+has the expected sha256; with `--for-real` it makes the same read-only sudo call. On macOS there is no relay-priv
+and the preflight makes no call. In a dry run, a relay-priv error at the survey is information for the
+approval; for real, `going_down` and `apply_updates` wait while relay-priv does not answer.
+
+*Host check.* A `[[machine]]` may set `hostname`. When it is set, the `--for-real` preflight (and
+`--preflight-only`) compares it with each of this host's names (short names, case-insensitive):
+`socket.gethostname()`, and on macOS also `scutil --get LocalHostName` and `scutil --get HostName` (read-only,
+5 s timeout each; one not set is skipped). A match with any of them passes; otherwise it refuses with exit 4 and
+names every name it compared and where it came from, so a unit copied to the wrong host cannot patch and reboot that host under
+another machine's name. A Mac's kernel host name comes from DHCP or reverse DNS (ms1: "Mac.lan", which changes
+with the network), so for ms1 set `hostname` to its LocalHostName (`scutil --get LocalHostName`, set by its owner
+in System Settings, Sharing), or give ms1 a fixed name with `sudo scutil --set HostName ms1` first. When it is
+not set, the preflight prints "hostname not configured for M: cannot check
+the agent runs on the right machine".
+
+*Mode lock.* A machine's agent may not change mode inside a run. At its start, after reading the hub's state,
+`relay agent` compares its mode (dry unless `--for-real`) with the `dry_run` of its machine's survey in this run
+(`State.survey_facts`); when they differ it prints "this run is a DRY|REAL run for M (its survey says so); start
+a new run with relay serve --new-run, or start the agent in the same mode" and exits 2. The agent also refuses
+a survey of its own whose `dry_run` differs from its earlier survey in the run. So an agent restarted without
+`--for-real` in the middle of a real span (ms1 after its restart) cannot turn the real install into a dry
+"no apply" back.
+
+## Report
+
+`relay report` (and the hub's `/report`) writes the run's page. Its counts come from the agents' action
+records, not from the model's words: a machine is `updated` when an `apply_updates` record applied packages or
+found nothing to apply and its check passed; `rehearsed` in a dry run (would apply, nothing to apply, or a dry
+person step); `old_packages` after a rollback that worked ("pass after rollback" is not updated); `rollback
+failed` when the machine's last real rollback did not work (relay-priv's `rollback_incomplete` or any other
+error: its change is still open, and the page's banner says CHANGE STILL OPEN) and `rollback not possible`
+when it could not roll back (macOS: the person's install stays), read from the agent's rollback records, else
+from the back's `change` (`rollback_failed`, `rollback_impossible`); neither is ever "Pass after rollback"; `not_applied` when it was
+skipped; `not_done` while its slot is not finished; `unverified` without an apply record, after a failed apply, or after a real person step that still
+lists system updates. When one machine has several apply records, a person step counts over a dry-run result,
+over applied, over nothing to apply, over failed. With no apply record at all, the newest back whose data the
+agent's runtime filled from its own records (`facts_from: "relay records"`) stands in: its `change`
+(`person_step`, `applied`, `would_apply`, `apply_failed`, or a rollback after an apply) and counts give the
+machine's apply state, and the page marks it "from the agent's records, in its back message" (an apply record
+lost while the hub could not be reached, or ms1's person step asked for without calling `apply_updates`). A
+real person step is `updated` only when 0 system updates (`system_pending`, softwareupdate labels without brew)
+are pending after it. A failed listing is no evidence: a macOS listing that fails carries the last good
+`system_pending` (or none), never 0, and a back made after a failed listing (`list_error`) leaves the person
+step `unverified`. The page shows each machine's down and back times by the
+hub's clock and the apply's seconds, which the person can turn into `patch_minutes`. A `close_change` record
+whose `relay-priv done` was refused (for a reason other than `nothing_to_close`) and never followed by an ok
+one is shown on the machine's row and in the banner: the change may still be open. Refusals that came from
+a race (the `stale_refusal` records agents log when they acted on an old snapshot) are counted apart from
+conflicts.
+
+The run's mode is `real`, `dry` or `sim` (`relay report --mode`; the simulator passes `sim`); without it (the
+hub's `/report`), it is inferred from the records: any dry-run apply, reboot, rollback or `back` makes it dry,
+and so does a survey with the code-filled `dry_run: true` from a machine with no real change, so a dry run has
+its banner from its surveys on. The page says
+"dry run" (every change was a dry run), "mixed" (some agents ran for real), "real" or "none" (no change
+yet). A dry or mixed run gets a red DRY RUN label and a banner saying nothing was installed, rebooted or rolled
+back (on which machines, when mixed), and its tile counts machines rehearsed instead of updated.
 
 ## Simulation
 
@@ -378,12 +690,12 @@ Every request carries `Authorization: Bearer <token>`.
 | --- | --- | --- |
 | `POST /messages` | agent, person | `{"accepted": bool, "message": {...}, "derived": [...]}`; HTTP 400 if malformed |
 | `GET /messages?after=ID&wait=S` | any | Messages after ID visible to the caller, waiting up to S seconds (max 30) for one |
-| `GET /state` | any | The derived state: phases, leases, version, approval, open slot |
+| `GET /state` | any | The derived state: phases, leases, version, approval, open slot, survey facts, `allow_reboot`, pinned starts; `down_spans` (each machine's down and back times by the hub's clock); and `tool.applied_in_slot`, built from action records, not from the log of messages |
 | `GET /facts/<machine>` | any | LabMon facts for the machine, cached |
 | `POST /model` | agent | A queued chat completion; agents in a change, and their checkers, go first. One call per agent at a time (429); a call that waits longer than `timeout_s` gets 503 |
 | `POST /actions` | agent | Records one of the agent's own actions (list, apply, reboot, rollback, check) and its result |
 | `GET /actions` | any | The caller's action records (the person and the console see all) |
-| `POST /approve` | person | `{"version": N}`; posts `approved` |
+| `POST /approve` | person | `{"version": N}`, optional `"allow_reboot": [machines]`; posts `approved` (HTTP 400 for a name that is not a machine) |
 | `GET /events` | console, person | Server-sent events, one per logged message (at most 8 streams) |
 | `GET /report` | console, person | The run's report page (static HTML, no scripts) |
 | `GET /console` | none | The live console; it reads the token from the URL fragment (`#token=`), which never reaches the server |

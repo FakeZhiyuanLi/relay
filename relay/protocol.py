@@ -27,7 +27,9 @@ AGENT_TYPES = (
     "move_back",
     "service_moved",
 )
-CHANNEL_TYPES = ("check_request", "refused", "timeout", "approve_request", "help")
+# resumed: the hub serves the run again after it was not running for a minute or more (data.gap_s); every open
+# deadline moves later by exactly gap_s.
+CHANNEL_TYPES = ("check_request", "refused", "timeout", "approve_request", "help", "resumed")
 PERSON_TYPES = ("approved", "answer", "stop")
 ALL_TYPES = tuple(dict.fromkeys(AGENT_TYPES + CHANNEL_TYPES + PERSON_TYPES))
 
@@ -146,7 +148,7 @@ def normalize(raw: Any, sender: str, participants: Iterable[str]) -> Dict[str, A
     if expects is not None:
         expects = _expects(expects, machines)
 
-    _check_data(mtype, data, len(machines))
+    _check_data(mtype, data, len(machines), machines)
 
     return {
         "from": sender,
@@ -183,7 +185,38 @@ def _expects(value: Any, machines: List[str]) -> Dict[str, Any]:
     return {"from": sorted(set(senders)), "types": sorted(set(types)), "within_s": within}
 
 
-def _check_data(mtype: str, data: Dict[str, Any], machine_count: int) -> None:
+SURVEY_GUESTS_MAX = 20  # the runtime keeps at most this many guest names (relay-priv's running_guests strings)
+SURVEY_TEXT_MAX = 300  # one guest name, unknown-guest reason or error text in a survey
+
+
+def _str_list(value: Any, limit: int) -> bool:
+    return (isinstance(value, list) and len(value) <= limit
+            and all(isinstance(x, str) and len(x) <= SURVEY_TEXT_MAX for x in value))
+
+
+def _check_survey(data: Dict[str, Any]) -> None:
+    """The shapes of the survey keys the agent runtime fills from its list_updates (rules.SURVEY_FACT_KEYS). The
+    runtime moves a model's own values under these keys to data.reported first, so a bad shape here is a bug."""
+    if "updates" in data and data["updates"] is not None and (not _int(data["updates"]) or data["updates"] < 0):
+        raise InvalidMessage("data.updates must be the number of pending updates (an integer, 0 or more)")
+    if "system_pending" in data and data["system_pending"] is not None and (
+            not _int(data["system_pending"]) or data["system_pending"] < 0):
+        raise InvalidMessage("data.system_pending must be the number of pending system updates (an integer, 0 or "
+                             "more) or null")
+    for k in ("reboot_required", "restart_expected", "dry_run"):
+        if k in data and data[k] is not None and not isinstance(data[k], bool):
+            raise InvalidMessage(f"data.{k} must be true or false")
+    for k in ("guests", "guests_unknown"):
+        if k in data and not _str_list(data[k], SURVEY_GUESTS_MAX):
+            raise InvalidMessage(f"data.{k} must be a list of at most {SURVEY_GUESTS_MAX} texts")
+    for k in ("manager", "list_error", "priv_error"):
+        if k in data and data[k] is not None and (not isinstance(data[k], str) or len(data[k]) > SURVEY_TEXT_MAX):
+            raise InvalidMessage(f"data.{k} must be text")
+    if "priv" in data and data["priv"] is not None and not isinstance(data["priv"], dict):
+        raise InvalidMessage("data.priv must be an object")
+
+
+def _check_data(mtype: str, data: Dict[str, Any], machine_count: int, machines: Iterable[str] = ()) -> None:
     if mtype == "propose":
         slot = data.get("slot")
         if not _int(slot) or not (1 <= slot <= machine_count):
@@ -197,6 +230,11 @@ def _check_data(mtype: str, data: Dict[str, Any], machine_count: int) -> None:
     elif mtype in ("agree", "approved"):
         if not _int(data.get("version")) or data["version"] < 1:
             raise InvalidMessage(f"{mtype} needs data.version, the schedule version")
+        if mtype == "approved" and "allow_reboot" in data:
+            allow, names = data["allow_reboot"], set(machines)
+            if (not isinstance(allow, list) or not all(isinstance(m, str) for m in allow)
+                    or len(set(allow)) != len(allow) or any(m not in names for m in allow)):
+                raise InvalidMessage("data.allow_reboot must be a list of distinct machine names")
     elif mtype == "check_result":
         if not isinstance(data.get("machine"), str):
             raise InvalidMessage("check_result needs data.machine")
@@ -215,6 +253,8 @@ def _check_data(mtype: str, data: Dict[str, Any], machine_count: int) -> None:
             raise InvalidMessage("data.rule must be text")
         if "version" in data and (not _int(data["version"]) or data["version"] < 1):
             raise InvalidMessage("data.version must be a schedule version")
+    elif mtype == "survey":
+        _check_survey(data)
     elif mtype == "note":
         minutes = data.get("minutes")
         if minutes is not None and (not _int(minutes) or not (1 <= minutes <= 1440)):
@@ -222,6 +262,8 @@ def _check_data(mtype: str, data: Dict[str, Any], machine_count: int) -> None:
     elif mtype == "answer":
         if data.get("decision") not in (None, "wait", "skip", "down"):
             raise InvalidMessage('data.decision must be "wait", "skip" or "down"')
+        if data.get("allow_reboot") is not None and not isinstance(data["allow_reboot"], bool):
+            raise InvalidMessage("data.allow_reboot must be true or false")
     elif mtype in ("move_service", "move_back", "service_moved"):
         if not isinstance(data.get("service"), str) or not data["service"]:
             raise InvalidMessage(f"{mtype} needs data.service, the service's name")

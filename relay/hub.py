@@ -294,6 +294,7 @@ class Hub:
         self._server: Optional[ThreadingHTTPServer] = None
         self._threads: List[threading.Thread] = []
         self._stop = threading.Event()
+        self.resumed: Optional[Dict[str, Any]] = None  # the channel's resumed message when serve() resumed a run
         self._streams = threading.BoundedSemaphore(MAX_EVENT_STREAMS)
 
     # Priority 0 goes to an agent in the middle of a change, or whose check others wait for.
@@ -306,6 +307,12 @@ class Hub:
             return 0
         return 1
 
+    def down_spans(self) -> Dict[str, List[List[Optional[float]]]]:
+        """Each machine's down spans by the hub's clock (State.down_spans): [going_down or rollback ts, back ts or
+        None]. The console shows them beside each back, as the hub's truth about when a machine was down."""
+        with self.channel.cond:
+            return {m: [list(sp) for sp in spans] for m, spans in self.channel.referee.state.down_spans.items()}
+
     def serve(self, host: str, port: int) -> Tuple[str, int]:
         hub = self
 
@@ -316,6 +323,14 @@ class Hub:
         _raise_nofile()
         self._server = _CappedServer((host, port), Handler)
         self._server.daemon_threads = True
+        # A run served again (the hub restarted): open deadlines move later by the time the hub was not running
+        # (from its heartbeat, Store.alive; nothing for a restart under a minute), before the first tick could fire
+        # them for it, and before any message is taken (the port is bound, so a hub that cannot start logs nothing).
+        try:
+            self.resumed = self.channel.resume()
+        except BaseException:
+            self._server.server_close()
+            raise
         t = threading.Thread(target=self._server.serve_forever, name="relay-http", daemon=True)
         t.start()
         ticker = threading.Thread(target=self._tick_loop, name="relay-tick", daemon=True)
@@ -325,6 +340,8 @@ class Hub:
         return str(addr[0]), int(addr[1])
 
     def _tick_loop(self) -> None:
+        # Each tick also records the hub's heartbeat (at most every channel.ALIVE_EVERY_S), so a resume after a
+        # restart moves deadlines by the real outage only.
         while not self._stop.wait(1.0):
             try:
                 self.channel.tick()
@@ -479,6 +496,7 @@ class _Handler(BaseHTTPRequestHandler):
         elif url.path == "/state":
             st = self.hub.channel.state()
             st["model_waiting"] = self.hub.models.waiting()
+            st["down_spans"] = self.hub.down_spans()
             self._send(200, st)
         elif url.path.startswith("/facts/"):
             machine = url.path[len("/facts/") :]
@@ -494,8 +512,10 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             from .report import render
 
+            # mode=None: the report infers dry or real from the agents' own records (the hub cannot know).
             page = render(self.hub.cfg, self.hub.channel.store, self.hub.channel.run,
-                          reasoning=self.hub.cfg.console.reasoning, model_name=self.hub.cfg.model.name).encode("utf-8")
+                          reasoning=self.hub.cfg.console.reasoning, model_name=self.hub.cfg.model.name,
+                          mode=None).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))
@@ -552,6 +572,10 @@ class _Handler(BaseHTTPRequestHandler):
             msg = {"type": "approved", "to": ["all"], "data": {"version": version}}
             if isinstance(payload, dict) and payload.get("body"):
                 msg["body"] = payload["body"]
+            if isinstance(payload, dict) and payload.get("allow_reboot") is not None:
+                # The machines the person allows to reboot with containers or VMs running. Passed as given: the
+                # protocol refuses anything but a list of distinct machine names (HTTP 400).
+                msg["data"]["allow_reboot"] = payload["allow_reboot"]
             try:
                 result = self.hub.channel.post(msg, PERSON)
             except InvalidMessage as e:

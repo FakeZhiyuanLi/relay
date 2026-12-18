@@ -31,6 +31,139 @@ NEGOTIATION = ("propose", "object", "evidence", "note")
 START_GRACE_S = 60.0  # going_down up to a minute before the agreed start is on time
 MAX_HOLD_MINUTES = 720  # a slot length used for job windows is capped, so a hold always ends
 JOB_MARGIN_S = 300  # a slot must end this long before a job window (slots run over), and start this long after
+# A hub that was not running for less than this (a quick restart) posts no `resumed` and moves no deadline.
+RESUME_MIN_GAP_S = 60
+# Survey data keys the agent runtime fills from its machine's latest list_updates (its code, not its model; the
+# model's differing values go to data.reported). The channel keeps them per machine as State.survey_facts.
+# system_pending (macOS only): the softwareupdate labels among `updates`, the person's console step (the rest is
+# brew, which that step never installs); None when the listing failed.
+SURVEY_FACT_KEYS = ("updates", "reboot_required", "restart_expected", "manager", "guests", "guests_unknown",
+                    "list_error", "priv_error", "priv", "dry_run", "system_pending")
+# relay-priv transaction states that still own the machine (relay-priv UNRESOLVED): an apply record that left one
+# opened a change, so a second apply in the same slot is refused.
+OPEN_STATES = ("applying", "applied", "rolling_back", "rollback_failed")
+
+
+# Managers whose changes go through relay-priv, which refuses the reboot while containers or VMs run.
+GUEST_MANAGERS = ("apt", "dnf")
+ALLOW_FILE = "/var/lib/relay-priv/allow-reboot"
+
+
+# T1, the guests texts (one wording for the brief, relay status, the console and the agent): only the person's
+# allowance lifts a guests block (K1), so no text offers "stop them" as a way round it. In a real run, stopping
+# the guests only means relay-priv's allow-reboot file is not needed; a dry run stops nothing and creates no file.
+def dry_allow_text(version: Any = "N", machines: Any = "M", help_id: Any = "HELP_ID") -> str:
+    """R-dry-allow: what a dry run tells the person about a reboot that guests block, at any moment."""
+    return (f"dry run: allow it with relay approve {version} --allow-reboot {machines} (before approval) or "
+            f"relay answer {help_id} --allow-reboot (after approval). Do not stop any guest and do not create the "
+            "allow-reboot file in a dry run.")
+
+
+def guest_names(guests: Any) -> str:
+    """How every guests text names a machine's guests: a string as given, else up to three of the list and how many
+    more (console.py's guestNames() does the same)."""
+    if isinstance(guests, str):
+        return guests
+    g = [str(x) for x in guests] if isinstance(guests, (list, tuple)) else []
+    return _guest_names(g) if g else "guests unknown"
+
+
+# relay-priv deletes the allow-reboot file only in a reboot that finds guests running (tools/relay-priv cmd_reboot):
+# a file that no such reboot used (no reboot needed, the slot skipped, the guests stopped after all) stays and lets
+# the next reboot run with guests. Every real text that names the touch also names its removal.
+REMOVE_ALLOW_FILE = f"sudo rm -f {ALLOW_FILE}"
+
+
+def allow_file_text(where: Any = "M") -> str:
+    """The T1 sentences of a real run: stopping the guests only spares relay-priv's root file, and a file that no
+    reboot with guests running used up is removed after the day."""
+    return (f"Either stop the guests before its slot (then no file is needed), or keep them running and, as root on "
+            f"{where}, run touch {ALLOW_FILE} before its slot. Remove it after the day if it was not used: "
+            f"{REMOVE_ALLOW_FILE}.")
+
+
+def _allow_how(machine: Any, version: Any, approved: bool, help_id: Any) -> str:
+    """How the person allows the reboot: before approval with approve, after it (approve is refused then) with the
+    answer to the agent's help."""
+    if approved:
+        return f"Allow it with: relay answer {help_id} --allow-reboot (approve is no longer possible)."
+    return f"Allow it at approval: relay approve {version} --allow-reboot {machine}."
+
+
+def real_allow_text(machine: Any = "M", guests: Any = "G", version: Any = "N", approved: bool = False,
+                    help_id: Any = "HELP_ID") -> str:
+    """A real run's text for a reboot that guests block on `machine`: before approval the person allows it with
+    approve, after it (approve is refused then) with the answer to the agent's help. `guests`: the guest names (a
+    list, or one string)."""
+    how = _allow_how(machine, version, approved, help_id)
+    return f"Reboot blocked by running guests on {machine} ({guest_names(guests)}). {how} {allow_file_text(machine)}"
+
+
+def stopped_allow_text(machine: Any = "M", guests: Any = "G", version: Any = "N", approved: bool = False,
+                       help_id: Any = "HELP_ID") -> str:
+    """A real run's text when relay-priv's list made after the person's answer shows no guest running, but guests the
+    survey saw still block (K1: only the allowance lifts a survey block). `guests` are the survey's: they are named as
+    seen at the survey, never as running, and no file is offered (relay-priv needs none while none run)."""
+    how = _allow_how(machine, version, approved, help_id)
+    return (f"Reboot blocked by guests on {machine} seen at the survey ({guest_names(guests)}); the latest list shows "
+            f"none running, so no allow-reboot file is needed. {how}")
+
+
+def guests_text(machine: Any = "M", guests: Any = "G", version: Any = "N", dry: bool = False, approved: bool = False,
+                help_id: Any = "HELP_ID", stopped: bool = False) -> str:
+    """T1, the one source of the guests texts: what the person is told about a guests-blocked reboot on `machine`, by
+    mode (dry), moment (approved) and, for real, whether a list made after the person's answer shows the guests
+    stopped (stopped: `guests` are then the survey's). The approval brief, relay status, the console (its JS copies
+    these texts, see tests) and the agent's gate refusal and help all say exactly this."""
+    if dry:
+        return (f"Reboot blocked by running guests on {machine} ({guest_names(guests)}); "
+                + dry_allow_text(version, machine, help_id))
+    if stopped:
+        return stopped_allow_text(machine, guests, version, approved, help_id)
+    return real_allow_text(machine, guests, version, approved, help_id)
+
+
+def one_approval_text(version: Any = "N", machines: Any = "M") -> str:
+    """Before approval, when guests block more than one machine (the brief and the console)."""
+    names = machines if isinstance(machines, str) else ",".join(machines)
+    return f"One approval allows them all: relay approve {version} --allow-reboot {names}."
+
+
+DRY_ALLOW_TEXT = dry_allow_text()
+
+
+def guests_block_reboot(facts: Dict[str, Any], allowed: bool) -> bool:
+    """R-guests, the one rule for the agent gate (Agent._guests_block) and the approval brief: a machine's running
+    guests block it only on apt/dnf, when the person has not allowed its reboot and a reboot is already required,
+    it has updates to apply (count > 0) or its update count is unknown (the safe side: it may have some). A Linux
+    machine with guests, a known 0 updates and no reboot required is not blocked: relay-priv applies nothing and
+    asks for no reboot. `facts`: survey facts (updates) or a status (pending or count); the first count found
+    decides, unless the facts say list_error (the listing failed: its count is not the machine's truth, so the
+    count is unknown)."""
+    if allowed or not facts.get("guests") or facts.get("manager") not in GUEST_MANAGERS:
+        return False
+    if facts.get("reboot_required") is True or facts.get("list_error"):
+        return True
+    for k in ("updates", "pending", "count"):
+        n = facts.get(k)
+        if isinstance(n, int) and not isinstance(n, bool):
+            return n > 0
+    return True  # no count: unknown blocks
+
+
+def apply_opened_change(rec: Dict[str, Any]) -> bool:
+    """Whether an apply_updates action record may have changed its machine: it succeeded (a dry run counts: it
+    rehearses the change), it failed after changing something, relay-priv answered transaction_open, or it reports
+    an unresolved transaction. relay-priv's txn is the transaction id (a str) on success and a summary (a dict
+    with a state) on a failure; both are accepted. An apply that failed without changing anything may be retried."""
+    if rec.get("ok"):
+        return True
+    res = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+    if res.get("ok") is True or res.get("changed") is True or res.get("error") == "transaction_open":
+        return True
+    txn = res.get("txn")
+    states = [res.get("state")] + ([txn.get("state")] if isinstance(txn, dict) else [])
+    return any(isinstance(x, str) and x in OPEN_STATES for x in states)
 
 # Helps whose answer must carry a decision the channel acts on.
 DECISION_HELPS = ("overdue", "timeout", "no_checker") + tuple(SERVICE_HELPS)
@@ -40,6 +173,37 @@ MAX_REASKS = 3  # overdue checks the channel asks for after a skip while down be
 
 def _hhmm(t: float) -> str:
     return time.strftime("%H:%M", time.gmtime(t))
+
+
+def _system_pending(facts: Dict[str, Any]) -> Optional[int]:
+    """A macOS survey's system_pending (its softwareupdate labels), or None: not macOS, or not known."""
+    v = facts.get("system_pending")
+    if facts.get("manager") != "macos" or not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        return None
+    return v
+
+
+def _minutes(seconds: int) -> str:
+    """'7 min', or '1 h 05 min' from an hour."""
+    mins = max(0, int(seconds)) // 60
+    return f"{mins} min" if mins < 60 else f"{mins // 60} h {mins % 60:02d} min"
+
+
+def _short(text: str, limit: int = 120) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _guest_names(guests: List[str], first: int = 3) -> str:
+    """Up to `first` of a machine's guests, and how many more there are."""
+    out = ", ".join(_short(g, 60) for g in guests[:first])
+    return out + (f", +{len(guests) - first} more" if len(guests) > first else "")
+
+
+# How the approval brief names minutes_source() in its lines.
+_MINUTES_FROM = {"guard": "job guard", "patch_minutes": "patch_minutes", "agreed": "agreed",
+                 "estimate": "owner's estimate"}
+BRIEF_MAX = 4000  # the approve_request body; the full brief is always in its data
 
 
 def resolve_start(hhmm: str, approved_ts: float) -> float:
@@ -139,6 +303,9 @@ class Expectation:
     loose: bool
     machine: Optional[str] = None
     closed: bool = False
+    # When the deadline started counting: the message that set it, or a later message that moved it (a Help, the
+    # person's answer). Informational: a `resumed` moves the deadline by the hub's outage and leaves the anchor.
+    anchor: float = 0.0
 
 
 @dataclass
@@ -201,7 +368,17 @@ class State:
         self.done_ts: Dict[str, float] = {}  # machine -> the time its check passed
         self.down_spans: Dict[str, List[List[Optional[float]]]] = {m: [] for m in names}  # [start, end or None]
         self.estimates: Dict[str, int] = {}  # machine -> minutes its owner gave after approval (note)
+        # machine -> its projected start at the approval, for machines in rules.pin_starts with no agreed start
+        self.pinned_starts: Dict[str, float] = {}
+        # machine -> the code-filled facts of its latest survey (SURVEY_FACT_KEYS that it carried)
+        self.survey_facts: Dict[str, Dict[str, Any]] = {}
+        # machines the person allowed to reboot with containers or VMs running: the approved data.allow_reboot,
+        # plus `relay answer --allow-reboot` to a help from that machine
+        self.allow_reboot: List[str] = []
         self.jobs_reported: List[str] = []  # "job|window start" already reported as missed
+        # The newest approve_request's data.reboot_blocked (None before one carried it): `relay status` shows it.
+        self.reboot_blocked: Optional[List[str]] = None
+        self.resumed: List[float] = []  # hub times of the channel's `resumed` messages (the hub served the run again)
         init_service_state(self, cfg)
         self.stopped = False
         self.first_ts = 0.0
@@ -250,12 +427,24 @@ class Referee(ServiceRules):
         return sorted(m for m, p in self.state.phase.items() if p == DOWN)
 
     def expected_minutes(self, machine: str) -> int:
-        """Minutes a machine's slot is expected to take: the owner's later estimate, else the longer of the
-        agreed minutes and the machine's patch_minutes, else the configured guard."""
+        """Minutes a machine's slot is expected to take: the longest of the agreed minutes, its patch_minutes,
+        the guard (job_guard_minutes, a floor: an agent's guess never shortens it) and its owner's later estimate."""
         s = self.state
         agreed = (s.claims.get(machine) or {}).get("minutes") or 0
-        base = max(agreed, self.cfg.machine(machine).patch_minutes) or self.cfg.rules.job_guard_minutes
+        base = max(agreed, self.cfg.machine(machine).patch_minutes, self.cfg.rules.job_guard_minutes)
         return min(max(base, s.estimates.get(machine, 0)), MAX_HOLD_MINUTES)  # an estimate may only lengthen it
+
+    def minutes_source(self, machine: str) -> str:
+        """Which input sets expected_minutes: estimate, agreed (an agent's number), patch_minutes or guard."""
+        s = self.state
+        agreed = (s.claims.get(machine) or {}).get("minutes") or 0
+        patch = self.cfg.machine(machine).patch_minutes
+        guard = self.cfg.rules.job_guard_minutes
+        if s.estimates.get(machine, 0) > max(agreed, patch, guard):
+            return "estimate"
+        if agreed > max(patch, guard):
+            return "agreed"
+        return "patch_minutes" if patch >= guard else "guard"
 
     def projected_minutes(self, machine: str) -> int:
         """For the projection only: the owner's later estimate wins, longer or shorter."""
@@ -283,6 +472,8 @@ class Referee(ServiceRules):
                 agreed = (s.claims.get(m) or {}).get("start")
                 if agreed:
                     start = max(start, resolve_start(agreed, base))
+                elif m in s.pinned_starts:
+                    start = max(start, s.pinned_starts[m])
                 hold = job_hold(self.cfg, m, self.expected_minutes(m), start)
                 if hold is not None:
                     start = hold[2]
@@ -297,9 +488,11 @@ class Referee(ServiceRules):
         for slot, m in sorted(self.state.leases.items()):
             c = self.state.claims[m]
             p0, p1 = proj.get(m, (None, None))
+            pin = self.state.pinned_starts.get(m)
             out.append({"slot": slot, "machine": m, "start": c.get("start"), "minutes": c.get("minutes"),
                         "projected_start": _hhmm(p0) if p0 is not None else None,
-                        "projected_end": _hhmm(p1) if p1 is not None else None})
+                        "projected_end": _hhmm(p1) if p1 is not None else None,
+                        "pinned_start": _hhmm(pin) if pin is not None else None})
         return out
 
     def warnings(self) -> List[str]:
@@ -312,8 +505,12 @@ class Referee(ServiceRules):
         for slot, m in sorted(s.leases.items()):
             c = s.claims[m]
             p0, _ = proj.get(m, (None, None))
-            if c.get("minutes") is None:
+            patch = self.cfg.machine(m).patch_minutes
+            if c.get("minutes") is None and not patch:
                 out.append(f"slot {slot} ({m}) gives no minutes; {self.expected_minutes(m)} assumed")
+            elif not patch:
+                out.append(f"slot {slot} ({m}): {c['minutes']} minutes is the agent's guess (no patch_minutes); "
+                           f"{self.expected_minutes(m)} assumed for job windows")
             if c.get("start") and prev is not None:
                 agreed = resolve_start(c["start"], base)
                 prev_end = proj.get(prev[1], (None, None))[1]
@@ -329,8 +526,175 @@ class Referee(ServiceRules):
                 elif self.cfg.jobs and not slot_fits(self.cfg, m, self.expected_minutes(m), before):
                     out.append(f"slot {slot} ({m}): no {self.expected_minutes(m)}-minute slot fits between its job "
                                "windows, so a job will be missed")
+                near = self.near_job(m, proj.get(m, (None, None)))
+                if near is not None:
+                    out.append(f"slot {slot} ({m}) is projected to end {_hhmm(near[2])} UTC, {near[3]} min before "
+                               f"{near[0]} at {_hhmm(near[1])} UTC (with {JOB_MARGIN_S // 60} min to spare): an overrun "
+                               f"of {near[3]} min would reach it")
             prev = (slot, m)
+        out.extend(self._survey_warnings())
         return out
+
+    def _survey_warnings(self) -> List[str]:
+        """What the machines' code-filled survey facts say the person must fix or know: relay-priv that did not
+        answer (or, in a dry run, is missing or differs from the expected RELAY_PRIV_SHA256), and guests the probe could not see.
+        Running guests and the allow-reboot step are in the approval brief, not here."""
+        s = self.state
+        order = [m for _, m in sorted(s.leases.items())] + [m for m in self.names if m not in s.leases.values()]
+        out = []
+        for m in order:
+            f = s.survey_facts.get(m) or {}
+            if f.get("priv_error"):
+                out.append(f"{m}: relay-priv did not answer at its survey ({_short(f['priv_error'])}); its apply will "
+                           "fail until the person fixes it")
+            priv = f.get("priv") if isinstance(f.get("priv"), dict) else {}
+            if priv.get("installed") is False:
+                out.append(f"{m}: relay-priv is not installed (a dry run does not need it; the real day does)")
+            elif priv.get("matches_checkout") is False:
+                sha = priv.get("sha256")
+                out.append(f"{m}: the installed relay-priv{f' (sha256 {sha[:8]})' if isinstance(sha, str) else ''} "
+                           "differs from the one relay expects (RELAY_PRIV_SHA256): a --for-real start would be "
+                           "refused")
+            unknown = f.get("guests_unknown")
+            if isinstance(unknown, list) and unknown:
+                out.append(f"{m}: could not tell whether containers or VMs run ({_short(str(unknown[0]))})")
+        return out
+
+    def job_overlaps(self, machine: str, span: Tuple[Optional[float], Optional[float]]) -> List[Dict[str, Any]]:
+        """Every job window the projected slot overlaps, computed by the channel (not claimed by an agent), and
+        whether the job needs the machine. A window the slot only comes near is not an overlap (see near_job)."""
+        p0, p1 = span
+        out: List[Dict[str, Any]] = []
+        if p0 is None or p1 is None:
+            return out
+        for job in self.cfg.jobs:
+            for w0, w1 in job_windows(job, p0):  # a slot is at most MAX_HOLD_MINUTES: these three days cover it
+                lo, hi = max(p0, w0), min(p1, w1)
+                if hi > lo:
+                    out.append({"job": job.name, "window": f"{_hhmm(w0)}-{_hhmm(w1)}",
+                                "overlap_minutes": int(-(-(hi - lo) // 60)), "needs_machine": machine in job.machines})
+        return out
+
+    def reboot_expected(self, machine: str) -> Optional[bool]:
+        """Whether the machine's slot will restart it, from its survey facts and config. None: unknown (no survey,
+        or it gave no count). relay-priv asks for a reboot after every Linux apply; macOS lists its restart."""
+        f = self.state.survey_facts.get(machine) or {}
+        if f.get("reboot_required") is True:
+            return True  # a reboot is already pending
+        n = f.get("updates")
+        if _system_pending(f) is not None:
+            n = _system_pending(f)  # macOS: only the system updates restart it; brew never does
+        if not isinstance(n, int) or isinstance(n, bool):
+            return None
+        if n == 0:
+            return False
+        if f.get("manager") in ("apt", "dnf") or f.get("restart_expected") is True \
+                or self.cfg.machine(machine).restart_with_apply:
+            return True
+        return False if f.get("manager") == "macos" else None
+
+    def approval_brief(self) -> Tuple[List[str], Dict[str, Any]]:
+        """The approve_request's per-slot lines and data, all computed by the channel from logged messages (the
+        survey facts the agents' code filled, the person's allow_reboot, the projection and the config): when each
+        slot opens and runs, its length and where that comes from, its updates and reboot, production machines,
+        guests that make relay-priv refuse the reboot, and every job window it overlaps. A machine without a survey
+        shows unknown."""
+        s = self.state
+        proj = self.projection()
+        lines: List[str] = []
+        rows: Dict[str, Dict[str, Any]] = {}
+        prev: Optional[str] = None
+        for slot, m in sorted(s.leases.items()):
+            c = s.claims[m]
+            p0, p1 = proj.get(m, (None, None))
+            f = s.survey_facts.get(m) or {}
+            after = f"after {prev} passes its check" if prev else ""
+            if c.get("start"):
+                opens = f"at {c['start']} UTC (agreed)" + (f", {after}" if after else "")
+            elif m in self.cfg.rules.pin_starts:
+                opens = ((after + ", not before" if after else "at approval, not before")
+                         + " its projected start at approval (pinned)")
+            else:
+                opens = (f"as soon as {prev} passes its check: it may start before its projected time" if prev
+                         else "as soon as the schedule is approved")
+            updates = f.get("updates") if isinstance(f.get("updates"), int) and not isinstance(f.get("updates"), bool) else None
+            system = _system_pending(f)
+            brew = (updates - system) if system is not None and updates is not None and updates >= system else None
+            guests = list(f["guests"]) if isinstance(f.get("guests"), list) else None
+            reboot = self.reboot_expected(m)
+            allowed = m in s.allow_reboot
+            row = {
+                "slot": slot, "production": self.cfg.machine(m).production,
+                "projected": f"{_hhmm(p0)}-{_hhmm(p1)}" if p0 is not None and p1 is not None else None,
+                "expected_minutes": self.expected_minutes(m), "minutes_from": self.minutes_source(m), "opens": opens,
+                "source": "survey" if f else "unknown", "updates": updates, "system_pending": system, "brew": brew,
+                "reboot_expected": reboot,
+                "guests": guests, "guests_unknown": list(f.get("guests_unknown") or []),
+                "priv_error": f.get("priv_error") or None, "allow_reboot": allowed,
+                "reboot_blocked_by_guests": guests_block_reboot(f, allowed),
+                "job_overlaps": self.job_overlaps(m, (p0, p1)),
+            }
+            rows[m] = row
+            text = (f"Slot {slot} {m}{' (production)' if row['production'] else ''}: "
+                    f"{row['projected'] + ' UTC' if row['projected'] else 'no projection'}, {row['expected_minutes']} min "
+                    f"({_MINUTES_FROM.get(row['minutes_from'], row['minutes_from'])}); opens {opens}.")
+            if not f:
+                text += " No survey: updates, reboot and guests unknown."
+            else:
+                if system is not None:  # macOS: the person installs the system updates; brew is not that step
+                    counted = f" {system} system updates + {brew if brew is not None else 'unknown'} brew, "
+                else:
+                    counted = f" {updates if updates is not None else 'Unknown'} updates, "
+                text += counted + {True: "reboot expected", False: "no reboot expected", None: "reboot unknown"}[reboot]
+                if f.get("list_error"):
+                    text += f" (its list failed: {_short(str(f['list_error']), 80)})"
+                if guests:
+                    text += f"; guests: {_guest_names(guests)}" + ("; reboot allowed by the person" if allowed else "")
+                    if not allowed and f.get("manager") in GUEST_MANAGERS:
+                        if not row["reboot_blocked_by_guests"]:
+                            text += " (nothing to apply and no reboot pending: they do not block it)"
+                        elif (updates is None or f.get("list_error")) and f.get("reboot_required") is not True:
+                            text += " (update count unknown: they block it until the person allows the reboot)"
+                text += "."
+            for o in row["job_overlaps"]:
+                text += (f" Overlaps {o['job']} {o['window']} UTC by {o['overlap_minutes']} min"
+                         f"{'' if o['needs_machine'] else f' (the job does not need {m})'}.")
+            lines.append(text)
+            prev = m
+        prod = [m for m, r in rows.items() if r["production"]]
+        if prod:
+            lines.append("Production: " + "; ".join(
+                f"{m} slot {rows[m]['slot']} {rows[m]['projected'] or '?'} UTC, "
+                + {True: "reboot expected", False: "no reboot expected", None: "reboot unknown"}[rows[m]["reboot_expected"]]
+                for m in prod) + ".")
+        blocked = [m for m, r in rows.items() if r["reboot_blocked_by_guests"]]
+        if blocked:
+            # R-dry-allow: a dry run is never told to create relay-priv's allow-reboot file (nothing would consume
+            # it, and it would disarm relay-priv's guest guard on the real day); relay's allowance is enough there.
+            # T1: only the allowance lifts the block (K1); the brief is the before-approval text.
+            parts = [guests_text(m, rows[m]["guests"], s.version,
+                                 dry=(s.survey_facts.get(m) or {}).get("dry_run") is True) for m in blocked]
+            if len(blocked) > 1:
+                parts.append(one_approval_text(s.version, blocked))
+            lines.append(" ".join(parts))
+        return lines, {"machines": rows, "production": prod, "reboot_blocked": blocked}
+
+    def near_job(self, machine: str, span: Tuple[Optional[float], Optional[float]]
+                 ) -> Optional[Tuple[str, float, float, int]]:
+        """A job window `machine` must stay up for that its projected slot ends close to: less than the slot's own
+        expected length before the window (plus margin). (job, window start, projected end, minutes of slack)."""
+        p0, p1 = span
+        if p0 is None or p1 is None:
+            return None
+        mins = self.expected_minutes(machine)
+        for job in self.cfg.jobs:
+            if machine not in job.machines:
+                continue
+            for w0, _ in job_windows(job, p1):
+                slack = w0 - (p1 + JOB_MARGIN_S)
+                if 0 <= slack < mins * 60:
+                    return job.name, w0, p1, int(slack // 60)
+        return None
 
     def lost(self) -> List[str]:
         """Machines the person skipped while they were down and their checker could not reach."""
@@ -394,8 +758,10 @@ class Referee(ServiceRules):
         """The agreed start ("HH:MM" UTC) of a machine's slot as a time (see resolve_start)."""
         s = self.state
         c = s.claims.get(machine) or {}
-        if not c.get("start") or s.approved_ts is None:
+        if s.approved_ts is None:
             return None
+        if not c.get("start"):
+            return s.pinned_starts.get(machine)
         return resolve_start(c["start"], s.approved_ts)
 
     def resolve_re(self, msg: Dict[str, Any]) -> Optional[int]:
@@ -508,6 +874,9 @@ class Referee(ServiceRules):
                 return Refusal("cite", f"help {msg['re']} no longer applies: {s.moot_helps[msg['re']]}", msg["re"])
             return Refusal("cite", f"help {msg['re']} is already answered", msg["re"])
         info = s.helps.get(msg["re"]) or {}
+        if msg["data"].get("allow_reboot") is True and info.get("reason") != "agent":
+            return Refusal("cite", "data.allow_reboot answers a help from a machine's agent: it allows that machine's "
+                           "reboot while containers or VMs run", msg["re"])
         allowed = SERVICE_HELPS.get(info.get("reason"), ("wait", "skip"))
         if info.get("reason") in DECISION_HELPS and msg["data"].get("decision") not in allowed:
             return Refusal("cite", "this help needs a decision: data.decision " + " or ".join(f'"{d}"' for d in allowed),
@@ -623,9 +992,12 @@ class Referee(ServiceRules):
         start = self.start_at(m)
         now = getattr(self, "_now", None)
         if start is not None and now is not None and now < start - START_GRACE_S:
+            agreed = s.claims[m].get("start")
             return Refusal(
                 "too_early",
-                f"slot {my_slot} starts at {s.claims[m]['start']} UTC as agreed; it is {_hhmm(now)} UTC",
+                (f"slot {my_slot} starts at {agreed} UTC as agreed" if agreed else
+                 f"slot {my_slot} was approved to start at {_hhmm(start)} UTC (its projection, pinned for {m})")
+                + f"; it is {_hhmm(now)} UTC",
                 msg["re"],
             )
         if now is not None:
@@ -765,11 +1137,22 @@ class Referee(ServiceRules):
             self._close(lambda e: "approved" in e.types)
         elif mtype == "agree":
             s.agreed[sender] = data["version"]
+        elif mtype == "survey" and sender in self.names:
+            s.survey_facts[sender] = {k: copy.deepcopy(data[k]) for k in SURVEY_FACT_KEYS if k in data}
         elif mtype == "approve_request":
             s.approve_requested = data["version"]
+            if isinstance(data.get("reboot_blocked"), list):
+                s.reboot_blocked = [str(m) for m in data["reboot_blocked"]]
         elif mtype == "approved":
             s.approved = data["version"]
             s.approved_ts = msg["ts"]
+            for m in data.get("allow_reboot") or []:
+                if m in self.names and m not in s.allow_reboot:
+                    s.allow_reboot.append(m)
+            proj = self.projection()
+            for m in self.cfg.rules.pin_starts:
+                if m in s.claims and not s.claims[m].get("start") and proj.get(m, (None, None))[0] is not None:
+                    s.pinned_starts[m] = proj[m][0]
             self._expect_open_slot(msg)
         elif mtype == "going_down":
             s.phase[sender] = DOWN
@@ -779,7 +1162,7 @@ class Referee(ServiceRules):
             s.overdue_checks.pop(sender, None)
             s.down_spans[sender].append([msg["ts"], None])
             self._close_helps(sender, ("slot",), f"{sender} started its slot")
-            self._expect(msg, "down", {sender}, ("back", "rollback"), self.cfg.rules.back_within_s, sender)
+            self._expect(msg, "down", {sender}, ("back", "rollback"), self.cfg.back_within_s(sender), sender)
         elif mtype == "back":
             if s.phase[sender] == SKIPPED and sender not in s.after_skip:
                 s.after_skip.append(sender)
@@ -840,7 +1223,7 @@ class Referee(ServiceRules):
                 s.phase[target] = FAILED
                 s.failed_checks[target] += 1
                 self._close_helps(target, ("check",), f"{target}'s check was posted")
-                self._expect(msg, "failed", {target}, ("rollback",), self.cfg.rules.back_within_s, target)
+                self._expect(msg, "failed", {target}, ("rollback",), self.cfg.back_within_s(target), target)
         elif mtype == "rollback":
             s.phase[sender] = DOWN
             s.down_reason[sender] = "rollback"
@@ -858,10 +1241,19 @@ class Referee(ServiceRules):
             self._close(lambda e: e.machine == sender and "check_result" in e.types)
             self._close(lambda e: e.key[1] == "slot")
             self._close(lambda e: e.machine == sender and e.key[1] in ("down", "rollback"))  # one back deadline at a time
-            self._expect(msg, "rollback", {sender}, ("back",), self.cfg.rules.back_within_s, sender)
+            self._expect(msg, "rollback", {sender}, ("back",), self.cfg.back_within_s(sender), sender)
         elif mtype == "help":
             info = self._help_subject(msg, root)
+            hd = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+            if info.get("reason") == "agent" and isinstance(hd.get("guests"), list) and hd["guests"]:
+                # The guests the agent's gate named (code-filled), so relay status names the same ones as the help.
+                info["guests"] = [str(g)[:60] for g in hd["guests"][:20]]
+                info["guests_stopped"] = hd.get("guests_stopped") is True
             s.helps[mid] = info
+            if sender in self.names and s.phase[sender] == DOWN:
+                # A down machine that asks the person (on macOS the install is the person's step) waits for them:
+                # its back deadline is at least back_within_s from the Help, and again from the answer.
+                self._move_back_deadline(sender, msg["ts"])
             if info["reason"] == "job_missed":
                 s.jobs_reported.append(info["subject"])
             s.open_helps[(info["reason"], info["subject"])] = mid
@@ -871,8 +1263,14 @@ class Referee(ServiceRules):
                     ht.help_id = mid
         elif mtype == "answer":
             info = s.helps.get(msg["re"])
+            if (info is not None and info["reason"] == "agent" and msg["data"].get("allow_reboot") is True
+                    and info["subject"] not in s.allow_reboot):
+                # The person allows the reboot of the machine whose agent asked, with its containers or VMs running.
+                s.allow_reboot.append(info["subject"])
             if info is not None and s.open_helps.get((info["reason"], info["subject"])) == msg["re"]:
                 del s.open_helps[(info["reason"], info["subject"])]
+                if info["reason"] == "agent" and s.phase.get(info["subject"]) == DOWN:
+                    self._move_back_deadline(info["subject"], msg["ts"])
                 ht = s.threads.get(info.get("thread", -1))
                 if ht is not None and ht.help_id == msg["re"]:
                     ht.help_id = None
@@ -934,6 +1332,18 @@ class Referee(ServiceRules):
             mins = data.get("minutes")
             if s.approved is not None and isinstance(mins, int) and s.phase.get(sender) in (PENDING, DOWN):
                 s.estimates[sender] = mins
+        elif mtype == "resumed" and sender == CHANNEL:
+            # The hub serves the run again after it was not running for data.gap_s seconds (ms1, which hosts it,
+            # installed and restarted, say): nobody could post meanwhile, so every deadline open now moves later by
+            # exactly that outage. Nothing goes overdue for it, and nothing else moves: an agreed start or a job
+            # window is wall-clock time, so a slot deadline set from one keeps its distance to it. From the logged
+            # data, so a replay moves the same deadlines.
+            s.resumed.append(msg["ts"])
+            gap = data.get("gap_s")
+            if isinstance(gap, (int, float)) and not isinstance(gap, bool) and gap > 0:
+                for e in s.expectations.values():
+                    if not e.closed:
+                        e.deadline += float(gap)
         elif mtype == "stop":
             s.stopped = True
             self._close(lambda e: True)
@@ -1087,6 +1497,17 @@ class Referee(ServiceRules):
             deadline = moved
         return deadline
 
+    def _move_back_deadline(self, machine: str, base: float) -> None:
+        """The open back deadline of a down machine (after going_down or rollback) ends no earlier than
+        back_within_s after `base`. A machine already overdue keeps its overdue Help."""
+        if machine in self.state.overdue:
+            return
+        until = base + self.cfg.back_within_s(machine)
+        for e in self.state.expectations.values():
+            if not e.closed and e.machine == machine and e.key[1] in ("down", "rollback") and e.deadline < until:
+                e.deadline = until
+                e.anchor = base
+
     def _expect(
         self,
         msg: Dict[str, Any],
@@ -1100,7 +1521,8 @@ class Referee(ServiceRules):
         if self.state.stopped:
             return
         key = (msg["id"], kind)
-        self.state.expectations[key] = Expectation(key, set(waiting), types, msg["ts"] + within_s, loose, machine)
+        self.state.expectations[key] = Expectation(key, set(waiting), types, msg["ts"] + within_s, loose, machine,
+                                                   anchor=msg["ts"])
 
     def _close(self, pred: Any) -> None:
         for e in self.state.expectations.values():
@@ -1194,13 +1616,17 @@ class Referee(ServiceRules):
         if mtype == "agree" and s.approved is None and s.approve_requested != s.version:
             if len(s.leases) == len(self.names) and all(s.agreed.get(m) == s.version for m in self.names):
                 warnings = self.warnings()
+                lines, brief = self.approval_brief()
+                body = "\n".join([f"All {len(self.names)} agents agreed on schedule version {s.version}."] + lines
+                                  + ([f"Note: {'; '.join(warnings)}."] if warnings else []))
+                if len(body) > BRIEF_MAX:
+                    body = body[:BRIEF_MAX - 60] + "... (the rest is in data.machines and data.warnings)"
                 out.append(
                     draft(
                         "approve_request",
                         [PERSON],
-                        body=f"All {len(self.names)} agents agreed on schedule version {s.version}."
-                        + (f" Note: {'; '.join(warnings)}." if warnings else ""),
-                        data={"version": s.version, "schedule": self.schedule(), "warnings": warnings},
+                        body=body,
+                        data={"version": s.version, "schedule": self.schedule(), "warnings": warnings, **brief},
                         expects={"from": [PERSON], "types": ["approved"], "within_s": self.cfg.rules.approve_within_s},
                     )
                 )
@@ -1329,6 +1755,36 @@ class Referee(ServiceRules):
                                                f"{r['machine']} waits for its check. Check it from outside and post check_result with evidence."))
         return out
 
+    def resumed_draft(self, now: float, since: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """The channel's `resumed` message for a hub that serves this run again after it was not running from
+        `since` (its last heartbeat or message; default: its last message) to `now`. None: nothing to resume (no
+        messages, the run was stopped, no deadline is open) or the outage was shorter than RESUME_MIN_GAP_S (a
+        quick restart moves nothing, so repeated restarts never keep a machine from going overdue). It goes to the
+        person only, so no agent is woken or asked again for it; applying it moves every open deadline later by
+        data.gap_s, the outage."""
+        s = self.state
+        open_ = sorted((e for e in s.expectations.values() if not e.closed), key=lambda e: (e.deadline, e.key))
+        if not s.last_id or s.stopped or not open_:
+            return None
+        prev = s.last_ts
+        since = prev if since is None else since
+        gap_s = int(max(0.0, now - since))
+        if gap_s < RESUME_MIN_GAP_S:
+            return None
+        late = [e for e in open_ if e.deadline <= now]
+        moved = ", ".join(f"{e.key[1]}{f' ({e.machine})' if e.machine else ''}" for e in open_[:6])
+        body = (f"The hub resumed this run at {_hhmm(now)} UTC; it was last running at {_hhmm(since)} UTC, so it was "
+                f"not running for {_minutes(gap_s)} (its last message was at {_hhmm(prev)} UTC). Each open deadline "
+                f"moves {_minutes(gap_s)} later, so time the hub was not running makes nobody overdue: "
+                f"{moved}{', ...' if len(open_) > 6 else ''}.")
+        if late:
+            body += f" {len(late)} of them would have passed while the hub was not running."
+        return draft("resumed", [PERSON], body=body,
+                     data={"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "previous_last_ts": prev,
+                           "gap_s": gap_s,
+                           "deadlines": [{"for": e.key[0], "kind": e.key[1], "machine": e.machine} for e in open_[:20]],
+                           "would_have_passed": len(late)})
+
     def due(self, now: float) -> List[Dict[str, Any]]:
         """Timeouts for expectations whose deadline has passed, and jobs a down machine made miss."""
         if self.state.stopped:
@@ -1400,7 +1856,10 @@ class Referee(ServiceRules):
             "lost": self.lost(),
             "skipped_down": dict(s.skipped_down),
             "after_skip": list(s.after_skip),
-            "helps": [{"id": h, **{k: v for k, v in s.helps.get(h, {}).items() if k in ("reason", "machine", "kind")}}
+            # An agent's help names its machine too (the subject), so relay status and the console can fill in the
+            # help id of a guests allowance (T1).
+            "helps": [{"id": h, **{k: v for k, v in s.helps.get(h, {}).items() if k in ("reason", "machine", "kind", "guests", "guests_stopped")},
+                       **({"machine": s.helps[h]["subject"]} if (s.helps.get(h) or {}).get("reason") == "agent" else {})}
                       for h in sorted(s.open_helps.values())],
             "overdue": dict(s.overdue),
             "overdue_checks": copy.deepcopy(s.overdue_checks),
@@ -1429,6 +1888,16 @@ class Referee(ServiceRules):
             "last_id": s.last_id,
             "approved_at": s.approved_ts,
             "starts_at": {m: t for m in self.names if (t := self.start_at(m)) is not None},
+            "pinned_starts": dict(s.pinned_starts),
+            # Tool facts the agents' code put in their surveys, and the machines allowed to reboot with guests.
+            "survey_facts": copy.deepcopy(s.survey_facts),
+            "allow_reboot": list(s.allow_reboot),
+            "reboot_blocked": list(s.reboot_blocked) if s.reboot_blocked is not None else None,
+            "resumed": list(s.resumed),
+            # The hub's time and message id of each machine's latest going_down or rollback: an agent's records with
+            # seen >= down_msg[m] belong to that span.
+            "down_since": dict(s.down_ts),
+            "down_msg": dict(s.down_id),
             "expected_minutes": {m: self.expected_minutes(m) for m in self.names},
         }
 
@@ -1499,9 +1968,14 @@ def may_act_summary(
     if action in ("post", "facts", "list_updates", "wait"):
         return True, ""
     if action == "apply_updates":
-        if phase == DOWN and reason == "going_down":
-            return True, ""
-        return False, "apply_updates is allowed only in your own approved slot, after going_down"
+        if not (phase == DOWN and reason == "going_down"):
+            return False, "apply_updates is allowed only in your own approved slot, after going_down"
+        done = ((summary.get("tool") or {}).get("applied_in_slot") or {}).get(machine)
+        if done:
+            return False, (f"you already applied in this slot (action {done['action']} at {done['at'][11:16]} UTC, "
+                           f"{'ok' if done.get('ok') else 'failed after changing the machine'}): do not apply again. "
+                           "Reboot if your_machine_now.reboot_required, then post back; if it failed partway, post rollback")
+        return True, ""
     if action == "reboot":
         if cfg.machine(machine).restart_with_apply and not (phase == DOWN and reason == "rollback"):
             # Its update step restarts it; a second restart would be a second outage of the hub.

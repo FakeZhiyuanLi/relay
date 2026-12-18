@@ -801,3 +801,99 @@ The real day has 5 machines and one person, so these are ordered by what could g
   depend on. The unit tests cover them; no model run has.
 - **Keep the literal example and the repairs**, and keep the person's answers specific and short: they
   become instructions.
+
+## Dry run on the real machines (Stage A)
+
+Stage A ran relay end to end on the three non-production machines, ms1, rack2 and rack-laptop, in dry run:
+the hub and the real model on ms1, one agent on each machine under a supervised user unit, and the person at
+the CLI. A dry run never calls relay-priv or sudo; before-and-after snapshots of every machine (package
+history, relay-priv state, containers, boot times) showed no change. Stage B, the same on all five machines
+with the real-day config, waits for the fixes below.
+
+### Pass 1: the plumbing, with the scripted model
+
+The first attempt was stopped. On a real hub, with real clocks and network waits, two agent bugs showed that
+the simulation had never reached:
+
+- A check result was stamped with the agent's inbox position instead of the state it answered, so the channel
+  could take it for a reply to an older request.
+- An unanswered Help was posted again on every turn: 760 times in 90 seconds.
+
+Both were fixed (`bd77ba1`), with tests, and the second attempt ran clean. Also found: without root, dnf5's
+`needs-restarting` fails on cache errors and its exit code looked like "reboot needed"; it is now read as
+unknown. On the real day the Linux machines list through relay-priv as root.
+
+### Pass 2: the real model through the hub
+
+Three agents, the real model through the hub's model queue, the person approving once. Every success
+criterion that could be checked held: the surveys carried real counts (about 490 packages on each Fedora
+machine; on ms1 a macOS update that needs a restart, plus a few Homebrew formulae); the schedule was agreed in
+about a minute and approved once; ms1 went last, one machine was down at a time and the job window was avoided;
+every outside check passed. 62 model calls, all valid; the longest queue wait was 7 s; no retries, no Helps,
+no rejected posts. ms1 kept enough free memory for the hub, the model and its own agent.
+
+A review of the record (three reviewers and three adversarial verifiers; 38 findings, all confirmed) found
+that the clean result hid paths the real day takes and the dry run did not:
+
+- **ms1 would report itself patched without checking.** After the person's install and restart, the real
+  macOS driver started with an empty cache and reported nothing pending. A skipped or failed install would
+  still have counted as done.
+- **Reboots blocked by containers.** relay-priv applies updates while containers run, then refuses the reboot
+  unless the person created its allow-reboot file. Two machines run containers, so on the real day their
+  updates would have been applied, the reboot refused, and the day would have waited for an overdue Help.
+  Nothing showed guests before the approval.
+- **The report overstated the day.** "Pass after rollback" and "pass after skip" counted as updated, package
+  counts came from the model's survey, and a dry run read "3 of 3 machines updated" with no dry-run label.
+- **Job protection rested on the model's guess.** No machine had `patch_minutes`, so the job rule used the
+  minutes the agents proposed; a large Fedora update with a kernel reboot can take longer.
+- **A slot with no agreed start opened early.** ms1 could start up to half an hour before the time the person
+  approved, and its `back` deadline counted from `going_down`, even though its install waits for the person.
+- **A broken relay-priv would show up only in the machine's own slot.** A failed privileged listing fell back
+  silently to the unprivileged one.
+- **`apply_updates` twice in one slot** (one agent did it). The dry driver accepted it; real relay-priv answers
+  `transaction_open`, which no agent had seen.
+- **Messages restated plans as facts.** `back` bodies gave the planned window, not the real one; check results
+  repeated the owner's claims ("pending 0, no reboot") when the check was one TCP connect; `back` data said
+  "updates applied" in a dry run, invented a version, and contradicted the survey on the reboot.
+- **ms1 said nothing depends on it.** Its prompt showed only its own `depends_on`.
+- **The dry driver faked the state after apply** (nothing pending, no reboot), so the reboot and `back` gates
+  never ran.
+- Minor: the report blamed the wrong agent for a lease race and counted the race as a conflict.
+
+### What this milestone fixed
+
+Each item has tests; the 11 scripted scenarios keep their outcomes (the three service scenarios take longer,
+because the job guard is now a floor).
+
+- **ms1's person step:** the driver lists again after the person's answer or a new boot, and reports
+  `system_pending` (softwareupdate's own labels, without Homebrew). `back` needs a list made after the answer,
+  and reports what it found. `relay agent --dry-person-step` rehearses this path in a dry run.
+- **Guests:** the agent probes Incus, Podman and Docker without root; the survey and the approval brief show
+  them; `going_down` and `apply_updates` wait until the person allows the reboot (`relay approve N
+  --allow-reboot m1,m2`, or `relay answer HELP --allow-reboot`, its text optional). Unknown guests only warn.
+- **Report:** counts come from the apply records (updated, rehearsed, old packages, not applied, unverified),
+  with a mode (real, dry, sim) and a DRY RUN banner; the hub's down and back times and the apply's seconds are
+  shown for measuring `patch_minutes`; races are counted apart from conflicts.
+- **Plans:** expected minutes are `max(agreed, patch_minutes, job_guard_minutes)`; the approval warns about
+  guessed minutes and slots that end near a job; `pin_starts` holds a slot without an agreed start to its
+  approved projection; a Help while down and its answer restart the `back` deadline; the approval request
+  carries a brief computed by the channel (per slot: how it opens, minutes and their source, updates, reboot,
+  guests, job overlaps; the production machines; reboots blocked by guests).
+- **relay-priv:** the survey reports `priv_error`; a `--for-real` agent runs a read-only `relay-priv status`
+  first and exits 4 when it fails; `--preflight-only` runs only that check (in a dry run it reads files only).
+- **One apply per slot,** from the hub's index of apply records and the agent's own.
+- **Records over words:** survey, `back` and `check_result` facts are filled from the tool records; the
+  model's differing values go to `data.reported`, and contradictions are logged (`contradicted_back`). The
+  agent is told not to restate times, counts or overlaps.
+- **Dependents** appear in each agent's prompt.
+- **The dry driver** behaves like relay-priv: a reboot after apply on Linux, `transaction_open` on a second
+  apply, `no_reboot_needed` and `nothing_to_roll_back` where relay-priv would say so, and its state survives an
+  agent restart.
+
+### Still not rehearsed
+
+A real reboot and an agent surviving it; the job-window rules with the real model (refusal, hold, missed);
+failure paths (a failed check, rollback, overdue, a lost machine, a Help and `relay answer`); the person's step
+on ms1 with the hub stopping and resuming; the production machines; five agents on the model queue; a late
+approval. Stage B covers all of these but the real reboot, which needs a for-real run (see
+[PLAN.md](PLAN.md)).

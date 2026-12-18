@@ -4,8 +4,10 @@
 the message breaks a rule, logs either the message or a `refused` reply, applies what it logged, and logs
 the channel's own reactions (check requests, approval requests, help). A message and its reactions are
 written in one transaction: if any write fails, none is kept and the referee is rebuilt from the log.
-`Channel.tick` turns missed deadlines into `timeout` messages. Waiters (long polls, the event stream) are
-woken on every append.
+`Channel.tick` turns missed deadlines into `timeout` messages and records the hub's heartbeat (at most every
+ALIVE_EVERY_S, in the store, not in the log); `Channel.resume`, when a hub serves a run again after it was not running
+for RESUME_MIN_GAP_S or more, moves each open deadline later by exactly that time, so the time the hub was not running
+never makes anybody overdue. Waiters (long polls, the event stream) are woken on every append.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .config import Config
 from .protocol import InvalidMessage, normalize, utc_iso, visible_to
-from .rules import Referee
+from .rules import Referee, apply_opened_change
 from .store import Store
 
 Clock = Callable[[], float]
@@ -25,6 +27,9 @@ Clock = Callable[[], float]
 # Refusals that are answered but not logged, so a looping agent cannot grow the log without limit.
 # They are recorded in the rejects table instead.
 UNLOGGED_RULES = ("budget", "stopped")
+# The hub's heartbeat (Store.alive) is written at most this often by the tick loop: a resume measures the time the
+# hub was not running from it, so it may count up to this much of running time too.
+ALIVE_EVERY_S = 30.0
 
 
 class ChannelClosed(RuntimeError):
@@ -50,6 +55,7 @@ class Channel:
         self.clock = clock
         self.cond = threading.Condition()
         self.closed = False
+        self._alive_written: Optional[float] = None  # the heartbeat this channel last wrote (Store.alive)
         stored = store.ensure_run(run, utc_iso(clock()), config_text)
         if stored and config_text and stored != config_text:
             from .config import loads
@@ -58,7 +64,30 @@ class Channel:
                 raise ConfigMismatch(
                     f"run {run} was started with other machines or rules; start a new run or restore its config"
                 )
+        # Tool facts from the agents' action records (their code, not their models): every apply_updates that may
+        # have opened a change on its machine, per agent. Kept beside the referee, never in its replayed state.
+        self._applies: Dict[str, List[Dict[str, Any]]] = {}
+        for rec in store.actions(run):
+            self._index_action(rec["agent"], rec.get("ts", 0.0), rec)
         self.referee = self._replay()
+
+    def _index_action(self, who: str, ts: float, rec: Dict[str, Any]) -> None:
+        if rec.get("action") == "apply_updates" and apply_opened_change(rec):
+            self._applies.setdefault(who, []).append(
+                {"action": rec.get("id"), "ts": ts, "at": utc_iso(ts), "ok": bool(rec.get("ok"))})
+
+    def applied_in_slot(self) -> Dict[str, Dict[str, Any]]:
+        """Machines down for their slot (going_down) whose agent already ran an apply_updates that may have changed
+        them since that going_down: {machine: {action, ts, at, ok}}, the first such apply record."""
+        st = self.referee.state
+        out = {}
+        for m, recs in self._applies.items():
+            if st.phase.get(m) == "down" and st.down_reason.get(m) == "going_down":
+                since = st.down_ts.get(m, 0.0)
+                mine = [r for r in recs if r["ts"] >= since]
+                if mine:
+                    out[m] = mine[0]
+        return out
 
     def _replay(self) -> Referee:
         ref = Referee(self.cfg)
@@ -133,8 +162,16 @@ class Channel:
             self.cond.notify_all()
             return {"accepted": accepted, "message": logged[0], "derived": logged[1:]}
 
+    def heartbeat(self, force: bool = False) -> None:
+        """Record in the store that the hub serving this run is running now (at most every ALIVE_EVERY_S unless
+        `force`). Not a channel message: a later resume measures the time the hub was not running from it."""
+        now = self.clock()
+        if force or self._alive_written is None or not (0 <= now - self._alive_written < ALIVE_EVERY_S):
+            self.store.set_alive(self.run, now)
+            self._alive_written = now
+
     def tick(self) -> List[Dict[str, Any]]:
-        """Post timeouts for missed deadlines. Call about once a second."""
+        """Post timeouts for missed deadlines, and record the hub's heartbeat. Call about once a second."""
         with self.cond:
             if self.closed:
                 return []
@@ -143,7 +180,34 @@ class Channel:
                 out.extend(self._log_with_reactions(d))
             if out:
                 self.cond.notify_all()
+            self.heartbeat()  # after the timeouts, so a failed write never holds one back (the tick loop shows it)
             return out
+
+    def not_running_since(self) -> float:
+        """When the hub serving this run was last known to run: its latest heartbeat (Store.alive) or its latest
+        message, whichever is later (it logged that message, so it was running then). A log from before heartbeats
+        has none: then its latest message."""
+        alive = self.store.alive_at(self.run)
+        last = self.referee.state.last_ts
+        return last if alive is None else max(alive, last)
+
+    def resume(self) -> Optional[Dict[str, Any]]:
+        """Log the channel's `resumed` message when a hub starts serving a run that has open deadlines and was not
+        running for RESUME_MIN_GAP_S or more (ms1, which hosts it, restarted for its update, say): nobody could post
+        meanwhile, so each open deadline moves later by exactly that time (gap_s, from the heartbeat) instead of
+        firing at the first tick. A shorter restart posts nothing and moves nothing. Call it before the first tick
+        and before taking messages; it records a heartbeat. Returns the logged message, or None."""
+        with self.cond:
+            if self.closed:
+                return None
+            now = self.clock()
+            d = self.referee.resumed_draft(now, since=self.not_running_since())
+            res = None
+            if d is not None:
+                res = self._log_with_reactions(d)[0]
+                self.cond.notify_all()
+            self.heartbeat(force=True)
+            return res
 
     def read(self, who: str, after: int = 0, wait: float = 0.0, limit: int = 500) -> List[Dict[str, Any]]:
         """Messages after `after` that `who` may see, waiting up to `wait` seconds for one."""
@@ -169,8 +233,14 @@ class Channel:
                 self.cond.wait(remaining)
 
     def close(self) -> None:
-        """Stop taking messages, wake every waiter. Waits for a post in progress to finish."""
+        """Stop taking messages, wake every waiter. Waits for a post in progress to finish. Records a last heartbeat,
+        so a later resume measures from the stop."""
         with self.cond:
+            if not self.closed:
+                try:
+                    self.heartbeat(force=True)
+                except Exception:  # a closed store: the last tick's heartbeat stands
+                    pass
             self.closed = True
             self.cond.notify_all()
 
@@ -178,6 +248,8 @@ class Channel:
         with self.cond:
             out = self.referee.summary()
             out["run"] = self.run
+            # Not from the log: facts from the agents' action records (a replay of the messages has none).
+            out["tool"] = {"applied_in_slot": self.applied_in_slot()}
             return out
 
     # ---- action records (an agent's own actions on its machine; not channel messages)
@@ -191,7 +263,9 @@ class Channel:
         if len(text) > 8192:
             raise InvalidMessage("an action record is larger than 8 KB")
         ts = self.clock()
-        rid = self.store.append_action(self.run, who, utc_iso(ts), ts, record)
+        with self.cond:
+            rid = self.store.append_action(self.run, who, utc_iso(ts), ts, record)
+            self._index_action(who, ts, {**record, "id": rid})
         return {"id": rid}
 
     def actions(self, who: str) -> List[Dict[str, Any]]:

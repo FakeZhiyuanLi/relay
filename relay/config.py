@@ -42,6 +42,13 @@ class Machine:
     restart_with_apply: bool = False
     # Environments it can run at once (movable services count by size). 0: it hosts no movable services.
     capacity: int = 0
+    # Seconds it has to post back (or roll back) after going_down, a Help while down or the person's answer;
+    # None: rules.back_within_s. For a machine whose update can run longer than that before it restarts (ms1's
+    # console install).
+    back_within_s: Optional[int] = None
+    # T5: the host name the agent runs on (socket.gethostname(), short and case-insensitive). The --for-real
+    # preflight (and --preflight-only) refuses with exit 4 on another host; None: not checked, with a warning.
+    hostname: Optional[str] = None
 
 
 @dataclass
@@ -56,10 +63,18 @@ class Rules:
     slot_within_s: int = 1800
     # A machine that missed its `back` deadline: how long one more wait lasts when the person says "wait".
     overdue_wait_s: int = 900
-    # Minutes assumed for a slot with no agreed minutes and no patch_minutes, when checking job windows.
+    # The shortest slot length assumed near a job window (and in projections): agreed minutes and patch_minutes
+    # can only lengthen it.
     job_guard_minutes: int = 30
     # Machines whose slots the person fixed: they take the last slots, in this order (empty: agents choose).
     last_slots: List[str] = field(default_factory=list)
+    # Machines whose slot, when it has no agreed start, opens no earlier than its projected start at the approval
+    # (the time the person approved). Other slots without a start open as soon as the previous slot passes.
+    pin_starts: List[str] = field(default_factory=list)
+    # T6: a failing outside check is tried again up to check_retries times, check_retry_s apart, before its
+    # result is pass false (a service may still be starting right after the boot).
+    check_retries: int = 2
+    check_retry_s: int = 30
 
 
 @dataclass
@@ -154,6 +169,17 @@ class Config:
         out.discard(name)
         return sorted(out)
 
+    def back_within_s(self, name: Optional[str]) -> int:
+        """The back deadline length for machine `name`: its own [[machine]] back_within_s, else rules.back_within_s."""
+        for m in self.machines:
+            if m.name == name and m.back_within_s is not None:
+                return m.back_within_s
+        return self.rules.back_within_s
+
+    def dependents(self, name: str) -> List[str]:
+        """Machines that depend on `name` (its depends_on, the other way round)."""
+        return sorted(m.name for m in self.machines if name in m.depends_on and m.name != name)
+
 
 def _take(section: Dict[str, Any], cls: Any, where: str) -> Any:
     known = set(cls.__dataclass_fields__)
@@ -223,6 +249,12 @@ def validate(cfg: Config) -> None:
             raise ConfigError(f"{m.name}: restart_with_apply must be true or false")
         if not isinstance(m.capacity, int) or isinstance(m.capacity, bool) or not (0 <= m.capacity <= 100):
             raise ConfigError(f"{m.name}: capacity must be 0 to 100")
+        if m.back_within_s is not None and (not isinstance(m.back_within_s, int) or isinstance(m.back_within_s, bool)
+                                            or not (5 <= m.back_within_s <= 86400)):
+            raise ConfigError(f"{m.name}: back_within_s must be 5 to 86400 seconds")
+        if m.hostname is not None and (not isinstance(m.hostname, str) or not m.hostname.strip()
+                                       or any(c.isspace() for c in m.hostname)):
+            raise ConfigError(f"{m.name}: hostname must be a host name (no spaces), or left out")
     snames = [s.name for s in cfg.services]
     if len(set(snames)) != len(snames):
         raise ConfigError("service names must be unique")
@@ -246,10 +278,16 @@ def validate(cfg: Config) -> None:
     for k in ("overdue_wait_s",):
         if getattr(r, k) < 5:
             raise ConfigError(f"[rules] {k} must be at least 5 seconds")
+    for k, lo, hi in (("check_retries", 0, 5), ("check_retry_s", 5, 300)):
+        v = getattr(r, k)
+        if not isinstance(v, int) or isinstance(v, bool) or not (lo <= v <= hi):
+            raise ConfigError(f"[rules] {k} must be {lo} to {hi}")
     if not (1 <= r.job_guard_minutes <= 1440):
         raise ConfigError("[rules] job_guard_minutes must be 1 to 1440")
     if len(set(r.last_slots)) != len(r.last_slots) or any(x not in names for x in r.last_slots):
         raise ConfigError("[rules] last_slots must name distinct machines")
+    if len(set(r.pin_starts)) != len(r.pin_starts) or any(x not in names for x in r.pin_starts):
+        raise ConfigError("[rules] pin_starts must name distinct machines")
     seen = set()
     for j in cfg.jobs:
         if not j.name or j.name in seen:

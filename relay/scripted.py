@@ -78,7 +78,13 @@ class ScriptedModel:
         if phase == "down":
             if reason == "rollback" and status["changed"]:
                 return _answer("rollback", {}, "Undo my updates.")
-            if reason == "going_down" and status["pending"] > 0:
+            applies = [r for r in records if r.get("action") == "apply_updates"]
+            if reason == "going_down" and applies and (applies[-1].get("result") or {}).get("person_step"):
+                return self._person_step(ctx)
+            # Once per slot: a dry run's pending stays at the listed count after its apply (relay-priv would
+            # answer a second apply transaction_open).
+            if reason == "going_down" and status["pending"] > 0 and not status.get("changed") \
+                    and not any(r.get("action") == "apply_updates" for r in records):
                 return _answer("apply_updates", {}, "Apply my updates in my slot.")
             if status["reboot_required"]:
                 return _answer("reboot", {}, "A reboot is required.")
@@ -134,6 +140,28 @@ class ScriptedModel:
             return _post("going_down", body=f"{me} starts its slot.", why="My slot is open.")
 
         return _answer("wait", {"seconds": 60}, "Nothing to do yet.")
+
+    # ------------------------------------------------------------- the person's step (macOS)
+
+    def _person_step(self, ctx: Dict[str, Any]) -> str:
+        """apply_updates answered person_step: ask the person once in this span, then, after their answer, list
+        again (back reports what the machine lists after their step) and post back. Until they answer, wait."""
+        me, st, inbox = ctx["machine"], ctx["state"], ctx["recent"]
+        down = (st.get("down_msg") or {}).get(me) or 0
+        helps = [m["id"] for m in inbox if m["type"] == "help" and m["from"] == me and m["id"] >= down]
+        if not helps:
+            dry = " This is a dry run: install nothing and do not restart; just answer." if ctx["status"].get("dry_run") else ""
+            return _post("help", ["person"], body=f"{me}: the macOS update is your step. Install it at the console "
+                         f"(System Settings, Software Update), restart if it asks, then answer this help.{dry}",
+                         why="The update on this machine is the person's step.")
+        answers = [m["id"] for m in inbox if m["type"] == "answer" and m["from"] == "person" and m.get("re") in helps]
+        if not answers:
+            return _answer("wait", {"seconds": 300}, "Waiting for the person's install.")
+        listed = [r for r in ctx["records"] if r.get("action") == "list_updates" and r.get("ok", True)
+                  and isinstance(r.get("seen"), int) and r["seen"] >= answers[-1]]
+        if not listed:
+            return _answer("list_updates", {}, "List what my machine needs after the person's step.")
+        return _post("back", body=f"{me} is back up after the person's step.", why="The person answered; I listed again.")
 
     # ------------------------------------------------------------- services
 

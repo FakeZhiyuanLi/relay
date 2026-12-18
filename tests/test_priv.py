@@ -924,9 +924,35 @@ class Driver(unittest.TestCase):
         self.answers = []
         self.real_run = drivers._run
         drivers._run = self.fake_run
+        # The boot time (sysctl on macOS) and the guest probe (pgrep) would take answers from the queue.
+        from unittest import mock
+        for p in (mock.patch.object(drivers, "boot_time", lambda: 1000.0),
+                  mock.patch.object(drivers, "probe_guests", lambda manager: {"guests": [], "guests_unknown": []})):
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self):
         self.drivers._run = self.real_run
+
+    def installed(self, path=None):
+        """PRIV_PATH -> an existing file (or the given path) for this test."""
+        from unittest import mock
+        if path is None:
+            fd, path = tempfile.mkstemp()
+            os.close(fd)
+            self.addCleanup(os.unlink, path)
+        p = mock.patch.object(self.drivers, "PRIV_PATH", path)
+        p.start()
+        self.addCleanup(p.stop)
+        return path
+
+    def no_sleep(self):
+        from unittest import mock
+        slept = []
+        p = mock.patch.object(self.drivers.time, "sleep", slept.append)
+        p.start()
+        self.addCleanup(p.stop)
+        return slept
 
     def fake_run(self, argv, timeout=120.0):
         import subprocess
@@ -974,6 +1000,143 @@ class Driver(unittest.TestCase):
         self.answers = [(1, json.dumps({"ok": False, "error": "untrusted_path"}), "")]
         st = self.driver().status()
         self.assertEqual((st["pending"], st["reboot_required"], st["changed"], st["error"]), (0, False, False, "untrusted_path"))
+        self.assertEqual(st["priv_error"], "untrusted_path")
+
+    def test_a_failed_privileged_list_says_so(self):
+        self.installed()
+        self.answers = [(1, "", "sudo: a password is required\n"), (0, "Inst sudo [1.0] (1.1 Ubuntu [amd64])\n", "")]
+        d = self.driver()
+        self.assertTrue(d.privileged)
+        out = d.list_updates()
+        self.assertIn("not allowed through sudo", out["priv_error"])
+        self.assertEqual((out["count"], out["priv_ok"]), (1, False))
+        self.assertEqual(self.calls[0][:2], ["sudo", "-n"])
+        self.assertEqual(self.calls[1][0], "apt-get")
+
+    def test_a_working_privileged_list_says_so(self):
+        self.installed()
+        self.answers = [(0, json.dumps({"ok": True, "count": 2, "packages": [], "manager": "apt",
+                                        "running_guests": ["incus:web"]}), "")]
+        out = self.driver().list_updates()
+        self.assertEqual((out["priv_ok"], out["guests"], out["running_guests"]), (True, ["incus:web"], ["incus:web"]))
+        self.assertNotIn("priv_error", out)
+
+    def test_a_missing_relay_priv_is_reported(self):
+        self.installed(os.path.join(tempfile.gettempdir(), "relay-priv-that-does-not-exist"))
+        self.answers = [(0, "Inst sudo [1.0] (1.1 Ubuntu [amd64])\n", "")]
+        out = self.driver().list_updates()
+        self.assertIn("not installed", out["priv_error"])
+        self.assertEqual(out["count"], 1)
+        self.assertFalse(any(argv[0] == "sudo" for argv in self.calls))
+        pf = self.driver().preflight()
+        self.assertEqual(pf["ok"], False)
+        self.assertIn("not installed", pf["error"])
+        self.assertFalse(any(argv[0] == "sudo" for argv in self.calls))
+
+    def test_preflight_refuses_a_sudo_refusal(self):
+        self.installed()
+        slept = self.no_sleep()
+        self.answers = [(1, "", "sudo: a password is required\n")] * 3
+        pf = self.driver().preflight()
+        self.assertEqual(pf["ok"], False)
+        self.assertIn("not allowed through sudo", pf["error"])
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(slept, [self.drivers.PREFLIGHT_PAUSE_S] * 2)
+
+    def test_preflight_tries_again_after_a_busy_answer(self):
+        self.installed()
+        self.no_sleep()
+        sha = self.drivers.checkout_sha256()
+        self.answers = [(1, json.dumps({"ok": False, "error": "busy"}), ""),
+                        (0, json.dumps({"ok": True, "sha256": sha, "txn": {"state": "none"}}), "")]
+        pf = self.driver().preflight()
+        self.assertEqual((pf["ok"], pf["txn"], len(self.calls)), (True, "none", 2))
+
+    def test_preflight_refuses_another_sha256(self):
+        self.installed()
+        self.answers = [(0, json.dumps({"ok": True, "sha256": "00" * 32, "txn": {"state": "none"}}), "")]
+        pf = self.driver().preflight()
+        with open(PRIV, "rb") as f:
+            expected = hashlib.sha256(f.read()).hexdigest()
+        self.assertEqual((pf["ok"], pf["expected_sha256"], pf["sha256"]), (False, expected, "00" * 32))
+        self.assertIn("differs from the one this code expects", pf["error"])
+
+    def test_the_expected_sha256_is_this_revisions_relay_priv(self):
+        # R-sha: the constant the preflight compares with must be sha256(tools/relay-priv) of the same revision.
+        with open(PRIV, "rb") as f:
+            self.assertEqual(self.drivers.RELAY_PRIV_SHA256, hashlib.sha256(f.read()).hexdigest())
+
+    def test_preflight_compares_with_the_constant_without_a_checkout_copy(self):
+        # A code copy of relay/ alone (no tools/relay-priv) still compares: a different installed file refuses.
+        from unittest import mock
+        self.installed()
+        gone = mock.patch.object(self.drivers, "CHECKOUT_PRIV", os.path.join(tempfile.gettempdir(), "no-such-relay-priv"))
+        gone.start()
+        self.addCleanup(gone.stop)
+        self.assertIsNone(self.drivers.checkout_sha256())
+        self.answers = [(0, json.dumps({"ok": True, "sha256": "00" * 32, "txn": {"state": "none"}}), "")]
+        pf = self.driver().preflight()
+        self.assertFalse(pf["ok"])  # it used to pass without any comparison
+        self.assertEqual(pf["expected_sha256"], self.drivers.RELAY_PRIV_SHA256)
+        self.assertIn("differs from the one this code expects", pf["error"])
+        self.answers = [(0, json.dumps({"ok": True, "sha256": self.drivers.RELAY_PRIV_SHA256,
+                                        "txn": {"state": "none"}}), "")]
+        self.assertTrue(self.driver().preflight()["ok"])
+
+    def test_preflight_refuses_when_the_installed_file_cannot_be_hashed(self):
+        # relay-priv status without a sha256, and the installed path cannot be read: refused, never "ok".
+        path = self.installed()
+        os.chmod(path, 0)
+        if os.access(path, os.R_OK):  # root reads anything
+            self.skipTest("this account can read a mode-0 file")
+        self.answers = [(0, json.dumps({"ok": True, "txn": {"state": "none"}}), "")]
+        pf = self.driver().preflight()
+        self.assertEqual((pf["ok"], pf["sha256"]), (False, None))
+        self.assertIn("cannot be hashed", pf["error"])
+
+    def test_preflight_hashes_the_installed_file_when_status_gives_no_sha256(self):
+        path = self.installed()
+        with open(path, "wb") as f, open(PRIV, "rb") as src:
+            f.write(src.read())
+        self.answers = [(0, json.dumps({"ok": True, "txn": {"state": "none"}}), "")]
+        pf = self.driver().preflight()
+        self.assertEqual((pf["ok"], pf["sha256"]), (True, self.drivers.RELAY_PRIV_SHA256))
+
+    def test_dry_preflight_compares_with_the_constant(self):
+        from unittest import mock
+        path = self.installed()
+        with open(path, "wb") as f, open(PRIV, "rb") as src:
+            f.write(src.read())
+        p = mock.patch.object(self.drivers, "CHECKOUT_PRIV", os.path.join(tempfile.gettempdir(), "no-such-relay-priv"))
+        p.start()
+        self.addCleanup(p.stop)
+        d = self.drivers.RealDriver("rack1", self.cfg, dry_run=True)
+        d.manager = "apt"
+        self.assertIs(d.preflight()["matches_checkout"], True)
+        self.assertEqual(self.calls, [])
+
+    def test_preflight_accepts_an_open_change(self):
+        self.installed()
+        self.answers = [(0, json.dumps({"ok": True, "sha256": self.drivers.checkout_sha256(), "interrupted": True,
+                                        "txn": {"state": "applied", "id": "t1"}}), "")]
+        pf = self.driver().preflight()
+        self.assertEqual((pf["ok"], pf["txn"], pf["warnings"]), (True, "applied", ["interrupted"]))
+        self.assertEqual(self.calls, [self.drivers.PRIV + ["status"]])
+
+    def test_dry_preflight_never_calls_sudo(self):
+        path = self.installed()
+        with open(path, "wb") as f, open(PRIV, "rb") as src:
+            f.write(src.read())
+        d = self.drivers.RealDriver("rack1", self.cfg, dry_run=True)
+        d.manager = "apt"
+        pf = d.preflight()
+        self.assertEqual((pf["ok"], pf["dry_run"], pf["installed"], pf["matches_checkout"]), (True, True, True, True))
+        self.assertEqual(self.calls, [])
+
+    def test_macos_preflight_makes_no_call(self):
+        pf = self.driver("macos").preflight()
+        self.assertEqual((pf["ok"], pf["person_step"]), (True, True))
+        self.assertEqual(self.calls, [])
 
     def test_macos_changes_for_real_are_the_persons_step(self):
         d = self.driver("macos")

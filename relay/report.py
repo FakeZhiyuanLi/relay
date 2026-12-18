@@ -11,10 +11,10 @@ import json
 import statistics
 import time
 from collections import Counter, defaultdict
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import Config
-from .rules import Referee
+from .rules import RACE_RULES, REMOVE_ALLOW_FILE, Referee
 from .store import Store
 
 OK, WARN, BAD, INFO, IDLE = "#2fbf71", "#f5b324", "#f2545b", "#3b9eff", "#96a3b4"
@@ -53,6 +53,7 @@ ol.log .head{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 ol.log .why{color:#96a3b4;font-size:13px;font-style:italic}
 details{color:#96a3b4;font-size:13px}
 pre{white-space:pre-wrap;word-break:break-word;margin:4px 0 0}
+.banner{margin:0;padding:10px 14px;border-radius:6px;background:rgb(242 84 91 / .12);border:1px solid rgb(242 84 91 / .5);color:#ffb3b6;font-weight:600}
 footer{display:flex;flex-wrap:wrap;gap:8px 24px;padding-top:16px;border-top:1px solid #19212c;color:#96a3b4;font-size:13px}
 """
 
@@ -76,10 +77,253 @@ def _dur(seconds: float) -> str:
     return f"{s}s"
 
 
-def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
-    """Everything the report shows, as plain data (also used for the JSON summary and tests)."""
+MODES = ("real", "dry", "sim")
+CHANGE_ACTIONS = ("apply_updates", "reboot", "rollback")
+# How one machine's apply records are read, strongest first (a later refusal does not undo an earlier apply).
+APPLY_PRECEDENCE = ("person_step", "would", "nothing_dry", "applied", "nothing", "failed", "none")
+
+
+def _int(v: Any) -> Optional[int]:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _apply_state(rec: Dict[str, Any]) -> str:
+    """One apply_updates record's class: person_step > dry run (would / nothing_dry) > applied > nothing > failed."""
+    res = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+    ok = bool(rec.get("ok", res.get("ok", True))) and res.get("ok", True) is not False
+    if res.get("person_step"):
+        return "person_step"
+    if res.get("dry_run"):
+        if not ok:
+            return "failed"
+        return "nothing_dry" if res.get("nothing_to_apply") or _int(res.get("would_apply")) == 0 else "would"
+    if ok:
+        return "nothing" if res.get("nothing_to_apply") or _int(res.get("applied")) == 0 else "applied"
+    return "failed"
+
+
+def _back_apply(backs: List[Dict[str, Any]]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """(apply state, result) from the newest back whose data the agent's runtime filled from its own records
+    (data.facts_from "relay records") and that names a change; None if there is none. Used only when the hub
+    has no apply record for the machine (one lost while the hub could not be reached, or a person step the agent
+    asked for without calling apply_updates)."""
+    for b in reversed(backs):
+        data = b["data"]
+        change = data.get("change")
+        if data.get("facts_from") != "relay records" or not isinstance(change, str) or change == "none":
+            continue
+        dry = data.get("dry_run") is True
+        if change == "person_step":
+            return "person_step", {"person_step": True, **({"dry_run": True} if dry else {})}
+        if change == "apply_failed":
+            return "failed", {"ok": False, "error": data.get("apply_error") or "no reason given",
+                              **({"dry_run": True} if dry else {})}
+        if dry and "would_apply" in data:  # would_apply, or a rollback after one
+            n = _int(data.get("would_apply"))
+            return ("nothing_dry" if n == 0 else "would"), {"dry_run": True, "would_apply": n}
+        new = {"new": data["new"]} if _int(data.get("new")) else {}
+        if not dry and _int(data.get("applied")) is not None:  # applied, or a rollback after it
+            n = _int(data.get("applied"))
+            return ("nothing" if n == 0 else "applied"), {"applied": n, **new}
+        if not dry and (change == "applied" or (change in ("rolled_back", "rollback_failed")
+                                                and "applied" in data and data["applied"] is None)):
+            # A real apply whose count is unknown (it outlived its call: the agent's back says "applied (count
+            # unknown)", data.applied None): applied, with no number. A rollback's back carries data.applied only
+            # when the span also had an ok apply.
+            return "applied", dict(new)
+    return None
+
+
+def _apply_facts(store: Store, run: str, names: List[str], backs: Dict[str, List[Dict[str, Any]]],
+                 surveys: Optional[Dict[str, Dict[str, Any]]] = None
+                 ) -> Tuple[Dict[str, Dict[str, Any]], str, List[str]]:
+    """What the agents' own action records say each machine did: (per machine, mode, dry machines).
+
+    mode is "dry run" (only dry-run changes), "mixed", "real" or "none" (no change was recorded). A back message
+    with data.dry_run also marks its machine as rehearsed, and so does a survey with data.dry_run (code-filled from
+    the agent's driver) when the machine has no real change record. Back data.change is read from back messages
+    only, never from status (whose change is relay-priv's transaction state). With no apply record at all, the
+    newest runtime-filled back data stands in (apply_from "back").
+    """
+    recs: Dict[str, List[Dict[str, Any]]] = {n: [] for n in names}
+    for r in store.actions(run):
+        if r.get("agent") in recs and r.get("action") in CHANGE_ACTIONS + ("list_updates",):
+            recs[r["agent"]].append(r)
+    dry_machines, real_any = set(), False
+    out: Dict[str, Dict[str, Any]] = {}
+    for n in names:
+        mine = recs[n]
+        real_here = False
+        for r in mine:
+            res = r.get("result") if isinstance(r.get("result"), dict) else {}
+            if r["action"] not in CHANGE_ACTIONS:
+                continue
+            if res.get("dry_run"):
+                dry_machines.add(n)
+            elif r.get("ok") and res.get("ok", True) and not res.get("person_step"):
+                real_any = real_here = True
+        if any(b["data"].get("dry_run") is True for b in backs.get(n, [])):
+            dry_machines.add(n)
+        applies = [r for r in mine if r["action"] == "apply_updates"]
+        state, chosen = "none", None
+        for r in applies:
+            k = _apply_state(r)
+            if APPLY_PRECEDENCE.index(k) <= APPLY_PRECEDENCE.index(state):
+                state, chosen = k, r  # the latest record of the strongest class
+        res = chosen.get("result") if chosen is not None and isinstance(chosen.get("result"), dict) else {}
+        source = "records" if chosen is not None else None
+        if chosen is None:
+            from_back = _back_apply(backs.get(n, []))
+            if from_back is not None:
+                state, res = from_back
+                source = "back"
+                if state in ("applied", "nothing"):
+                    real_any = real_here = True
+        if not real_here and (surveys or {}).get(n, {}).get("dry_run") is True:
+            dry_machines.add(n)
+        out[n] = {"apply_state": state, "record": chosen, "result": res, "apply_from": source,
+                  "lists": [r for r in mine if r["action"] == "list_updates"]}
+    if dry_machines and real_any:
+        mode = "mixed"
+    elif dry_machines:
+        mode = "dry run"
+    elif real_any:
+        mode = "real"
+    else:
+        mode = "none"
+    return out, mode, sorted(dry_machines)
+
+
+ROLLBACK_BACK_CHANGES = {"rolled_back": "rolled_back", "rollback_failed": "failed", "rollback_impossible": "impossible"}
+
+
+def _rollback_state(store: Store, run: str, name: str, backs: List[Dict[str, Any]]) -> Optional[str]:
+    """How the machine's last real rollback ended: "rolled_back", "failed" (relay-priv rollback_incomplete or any
+    other error: its change stays open), "closed_by_person" (it failed, and a later relay-priv done of the agent
+    closed the change: the person finished it) or "impossible" (macOS: the person's install stays); None when there
+    is no real rollback record or back (a dry run, a sim without records, or no rollback at all).
+
+    The agent's own rollback records count first (a nothing_to_roll_back answer says nothing about the machine and
+    is skipped); with none, the newest runtime-filled back's data.change stands in."""
+    state = None
+    closed = False  # a close_change succeeded after the last failed rollback (new4#0)
+    for r in store.actions(run):
+        if r.get("agent") != name:
+            continue
+        res = r.get("result") if isinstance(r.get("result"), dict) else {}
+        if r.get("action") == "close_change":
+            if state == "failed" and r.get("ok") and res.get("ok", True) is not False:
+                closed = True
+            continue
+        if r.get("action") != "rollback":
+            continue
+        if res.get("dry_run") or res.get("error") == "nothing_to_roll_back":
+            continue
+        closed = False
+        if res.get("person_step"):
+            state = "impossible"
+        elif r.get("ok", True) and res.get("ok", True) is not False:
+            state = "rolled_back"
+        else:
+            state = "failed"
+    if state == "failed" and closed:
+        # The agent's relay-priv done closed the change after its rollback failed: relay-priv's done takes only an
+        # applied or rolled-back change, so the person finished it (the T3 help asks them to). Not "still open".
+        return "closed_by_person"
+    if state is not None:
+        return state
+    for b in reversed(backs):
+        data = b["data"]
+        if data.get("facts_from") == "relay records" and data.get("dry_run") is not True \
+                and data.get("change") in ROLLBACK_BACK_CHANGES:
+            return ROLLBACK_BACK_CHANGES[data["change"]]
+    return None
+
+
+def _rebooted_with_guests(store: Store, run: str, name: str) -> bool:
+    """A real reboot of the machine that relay-priv ran with guests running (it used the allow-reboot file up)."""
+    for r in store.actions(run):
+        res = r.get("result") if isinstance(r.get("result"), dict) else {}
+        if (r.get("agent") == name and r.get("action") == "reboot" and r.get("ok") and res.get("ok", True) is not False
+                and not res.get("dry_run") and res.get("running_guests")):
+            return True
+    return False
+
+
+def _close_failure(store: Store, run: str, name: str) -> Optional[str]:
+    """relay-priv done's refusal when the machine's change was never closed in this run: no close_change record
+    succeeded and one failed for a reason other than nothing_to_close (an earlier process closed it). None if fine."""
+    errors = []
+    for r in store.actions(run):
+        if r.get("agent") != name or r.get("action") != "close_change":
+            continue
+        res = r.get("result") if isinstance(r.get("result"), dict) else {}
+        if r.get("ok") and res.get("ok", True) is not False:
+            return None
+        errors.append(str(res.get("error") or "failed"))
+    errors = [x for x in errors if x != "nothing_to_close"]
+    return errors[-1][:80] if errors else None
+
+
+def _person_step_pending(fact: Dict[str, Any], back: Optional[Dict[str, Any]], since: Optional[int]) -> Optional[int]:
+    """System updates still pending after the person's install, as an int when something says so.
+
+    macOS pending counts brew too, which the person's install never touches, so system_pending (softwareupdate
+    labels only) wins: from the last back, then from a fresh list (not reused) made after the person-step record
+    and, when records carry `seen`, after message `since` (the person's answer, else the machine's going_down).
+    A back's plain pending counts only when the back says the change was the person's step.
+
+    A failed listing is no evidence: when the back says list_error, or the newest such list made before the back
+    failed (list_error), nothing says the install happened (None).
+    """
+    data = back["data"] if back else {}
+    if data.get("list_error"):
+        return None
+    after = fact["record"]["id"] if fact.get("record") else 0
+    fresh = []
+    for r in reversed(fact["lists"]):
+        if r["id"] <= after:
+            break
+        res = r.get("result") if isinstance(r.get("result"), dict) else {}
+        seen = _int(r.get("seen"))
+        if res.get("reused") or (since is not None and seen is not None and seen < since):
+            continue
+        if back is not None and seen is not None and seen > back["id"]:
+            continue  # listed after the back: not what the back reported
+        if r.get("ok", True):
+            fresh.append(res)
+    if fresh and fresh[0].get("list_error"):
+        return None
+    if _int(data.get("system_pending")) is not None:
+        return _int(data.get("system_pending"))
+    for res in fresh:
+        if _int(res.get("system_pending")) is not None and not res.get("list_error"):
+            return _int(res.get("system_pending"))
+    if data.get("change") == "person_step" and _int(data.get("pending")) is not None:
+        return _int(data.get("pending"))
+    return None
+
+
+def _span_text(span: List[Optional[float]]) -> str:
+    a, b = span
+    start = time.strftime("%H:%M", time.gmtime(a)) if a else "?"
+    if b is None:
+        return f"{start}– (not back)"
+    return f"{start}–{time.strftime('%H:%M', time.gmtime(b))} ({round((b - a) / 60)} min)"
+
+
+def collect(cfg: Config, store: Store, run: str, mode: Optional[str] = None) -> Dict[str, Any]:
+    """Everything the report shows, as plain data (also used for the JSON summary and tests).
+
+    mode is what kind of run this was: "real", "dry" (agents without --for-real) or "sim" (the simulator). When
+    None it is inferred: "dry" if any apply record, back or survey carries dry_run, else "real". A dry run gets
+    the DRY RUN banner even before any apply record exists (explicitly, or from its surveys).
+    """
+    if mode is not None and mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
     msgs = store.messages(run)
     ref = Referee(cfg)
+    back_span: Dict[int, List[Optional[float]]] = {}  # back message id -> the down span it closed (hub times)
     # A check of a machine that has not come back answers an "overdue" request: information, not a verdict.
     # Which request a result answered is the referee's call (it may carry no re), so ask it during the replay.
     answered_overdue = set()
@@ -89,6 +333,10 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
             if rid is not None and ref.state.check_requests[rid]["kind"] == "overdue":
                 answered_overdue.add(m["id"])
         ref.apply(m)
+        if m["type"] == "back" and m["from"] in ref.state.down_spans:
+            spans = ref.state.down_spans[m["from"]]
+            if spans and spans[-1][1] == m["ts"]:
+                back_span[m["id"]] = list(spans[-1])
     st = ref.state
     by_type = Counter(m["type"] for m in msgs)
     refused = Counter(m["data"].get("rule") for m in msgs if m["type"] == "refused")
@@ -96,7 +344,24 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
     end = msgs[-1]["ts"] if msgs else 0.0
 
     surveys = {m["from"]: m["data"] for m in msgs if m["type"] == "survey"}
+    backs: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for m in msgs:
+        if m["type"] == "back":
+            backs[m["from"]].append(m)
+    facts, rec_mode, dry_machines = _apply_facts(store, run, cfg.names, backs, surveys)
+    helps_of: Dict[str, set] = defaultdict(set)  # machine -> ids of helps from it or about it
+    for m in msgs:
+        if m["type"] == "help":
+            for who in {m["from"], m["data"].get("machine")}:
+                if who in cfg.names:
+                    helps_of[who].add(m["id"])
+    run_mode = mode or ("dry" if dry_machines else "real")
+    if run_mode == "dry" and rec_mode in ("none", "real"):
+        rec_mode = "dry run" if rec_mode == "none" else "mixed"
+    elif run_mode == "real" and mode is not None and rec_mode == "dry run":
+        rec_mode = "mixed"
     verdicts = [m for m in msgs if m["type"] == "check_result" and m["id"] not in answered_overdue]
+    run_over = bool(st.stopped) or all(st.phase[n] in ("done", "skipped") for n in cfg.names)
     machines = []
     for mc in cfg.machines:
         name = mc.name
@@ -104,9 +369,19 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
         checks = [m for m in verdicts if m["data"].get("machine") == name]
         last_check = checks[-1] if checks else None
         rollbacks = st.rollbacks[name]
+        # T3: a rollback that did not work leaves the machine on the new (or partly restored) packages, and on
+        # Linux relay-priv's change stays open: never "Pass after rollback" / old_packages for it.
+        rb_state = _rollback_state(store, run, name, backs.get(name, [])) if rollbacks else None
+        close_error = _close_failure(store, run, name)
         phase = st.phase[name]
         if phase == "done" and name in st.after_skip:
             result, color = "Pass after it was skipped (updates may not be applied)", WARN
+        elif phase == "done" and rb_state == "failed":
+            result, color = "Pass, but the rollback failed (relay-priv's change is still open)", BAD
+        elif phase == "done" and rb_state == "closed_by_person":
+            result, color = "Pass; the rollback failed and the person finished it (relay-priv's change is closed)", WARN
+        elif phase == "done" and rb_state == "impossible":
+            result, color = "Pass, but rollback not possible (the person's install stays)", WARN
         elif phase == "done":
             result, color = ("Pass after rollback", WARN) if rollbacks else ("Pass", OK)
         elif phase == "failed":
@@ -131,22 +406,113 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
                     if isinstance(v, int) and not isinstance(v, bool)), None)
         # Checks made by another machine in place of the configured checker (lost or late).
         subs = sorted({m["from"] for m in checks if m["from"] != mc.checked_by})
+
+        # What was installed comes from the agent's own apply records, never from the survey.
+        fact = facts[name]
+        apply_state, res = fact["apply_state"], fact["result"]
+        dry = bool(res.get("dry_run"))
+        applied, would = _int(res.get("applied")), _int(res.get("would_apply"))
+        last_back = backs[name][-1] if backs.get(name) else None
+        pending = None
+        if apply_state == "applied":
+            text = (f"{applied} applied" if applied is not None else "applied (count unknown)") + (
+                f", {_int(res.get('new'))} new" if _int(res.get("new")) else "")
+        elif apply_state == "nothing":
+            text = "nothing to apply"
+        elif apply_state == "would":
+            text = f"would apply {would if would is not None else 'an unknown number'} (dry run)"
+        elif apply_state == "nothing_dry":
+            text = "nothing to apply (dry run)"
+        elif apply_state == "failed":
+            text = "apply failed: " + str(res.get("error") or "no reason given")[:80] + (" (dry run)" if dry else "")
+        elif apply_state == "person_step":
+            if dry:
+                text = "the person's step (dry run)"
+            else:
+                # A list counts only if it was made after the person answered this machine's help (or, with no
+                # answer, after it went down): an earlier list still shows what the person was to install.
+                since = st.down_id.get(name)
+                answers = [m["id"] for m in msgs if m["type"] == "answer" and m["from"] == "person"
+                           and m["re"] in helps_of.get(name, ()) and m["id"] > (since or 0)]
+                pending = _person_step_pending(fact, last_back, answers[-1] if answers else since)
+                text = "the person's step" + (f", {pending} still pending" if pending else "")
+        else:
+            text = f"not applied (survey said {upd})" if upd is not None else "—"
+        if fact.get("apply_from") == "back":
+            text += " (from the agent's records, in its back message)"
+        if rb_state == "failed":
+            text += ", rollback failed (relay-priv's change is still open: the person rolls back or closes it)"
+        elif rb_state == "closed_by_person":
+            text += ", rollback failed, then the person finished it (relay-priv's change was closed afterwards)"
+        elif rb_state == "impossible":
+            text += ", rollback not possible (macOS has no rollback: the person's install stays)"
+        elif rollbacks:
+            text += f", rolled back {rollbacks}×"
+        if close_error:
+            text += f"; relay-priv done refused ({close_error}): the change may still be open"
+
+        if phase != "done":
+            outcome = "not_done"
+        elif name in st.after_skip:
+            outcome = "not_applied"
+        elif rb_state == "failed":
+            outcome = "rollback failed"
+        elif rb_state == "closed_by_person":
+            outcome = "closed by the person"
+        elif rb_state == "impossible":
+            outcome = "rollback not possible"
+        elif rollbacks:
+            outcome = "old_packages"
+        elif apply_state in ("applied", "nothing"):
+            outcome = "updated"
+        elif apply_state in ("would", "nothing_dry") or (apply_state == "person_step" and dry):
+            outcome = "rehearsed"
+        elif apply_state == "person_step" and pending == 0:
+            outcome = "updated"
+        else:
+            outcome = "unverified"
+
+        spans = [list(sp) for sp in st.down_spans.get(name, [])]
+        # fixed4#0: relay-priv uses the allow-reboot file up only in a reboot that finds guests running. A real
+        # machine the person allowed that is finished for the day (or the run is over) with no such reboot may
+        # still have the file, which would let the next reboot run with guests: the report says to remove it.
+        allow_left = (name in st.allow_reboot and run_mode == "real" and name not in dry_machines
+                      and survey.get("dry_run") is not True and survey.get("manager") != "macos"
+                      and (phase in ("done", "skipped") or run_over)
+                      and not _rebooted_with_guests(store, run, name))
+        if allow_left:
+            text += (f"; the allow-reboot file may be left (no reboot found guests running): as root on {name}, "
+                     f"{REMOVE_ALLOW_FILE}")
         machines.append({
             "name": name, "slot": slot, "checked_by": mc.checked_by + (f" (checked by {', '.join(subs)} instead)" if subs else ""),
             "updates": upd, "rollbacks": rollbacks,
             "checks": len(checks), "failed_checks": sum(1 for c in checks if not c["data"].get("pass")),
             "result": result, "color": color, "window": window, "production": mc.production,
+            "outcome": outcome, "apply_state": apply_state, "updates_text": text, "apply_from": fact.get("apply_from"),
+            "rollback_state": rb_state, "close_error": close_error, "allow_file_left": allow_left,
+            "applied": applied if apply_state == "applied" else (0 if apply_state == "nothing" else None),
+            "would_apply": would if apply_state in ("would", "nothing_dry") else None,
+            "apply_seconds": _int(res.get("seconds")) if apply_state in ("applied", "nothing") else None,
+            # Down -> back by the hub's clock (State.down_spans): the measured time a slot took.
+            "down_spans": spans,
+            "down_minutes": [round((b - a) / 60, 1) if b is not None else None for a, b in spans],
         })
 
-    # Conflicts: threads with objections or counted refusals.
+    # Conflicts: threads with objections or counted refusals. A refusal the agent logged as stale (it acted on a
+    # snapshot the channel had moved past, and the rule is one that reads the channel's state) is a race, not a
+    # conflict. Only stale_refusal records mark races; runs without them count every refusal.
+    stale = {r.get("message_id") for r in store.actions(run) if r.get("action") == "stale_refusal"}
     threads: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     for m in msgs:
         threads[st.roots[m["id"]]].append(m)
     conflicts = []
+    races = 0
     for root, tm in threads.items():
-        t = st.threads.get(root)
         objections = [m for m in tm if m["type"] == "object"]
         refusals = [m for m in tm if m["type"] == "refused"]
+        raced = [r for r in refusals if r["id"] in stale and r["data"].get("rule") in RACE_RULES]
+        races += len(raced)
+        refusals = [r for r in refusals if r not in raced]
         if not objections and not refusals:
             continue
         rootmsg = tm[0]
@@ -155,8 +521,22 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
         answered = [m for m in tm if m["type"] == "answer"]
         what = rootmsg["body"] or rootmsg["type"]
         if refusals and not objections:
-            rules = Counter(r["data"].get("rule") for r in refusals)
-            what = f"{rootmsg['from']}'s {rootmsg['type']}; refused: " + ", ".join(f"{k} ×{v}" for k, v in rules.items())
+            # Name the refused attempt and its sender (the refusal's recipient), not the thread's root.
+            groups: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+            for r in refusals:
+                att = r["data"].get("attempt") or {}
+                adata = att.get("data") or {}
+                detail = ""
+                if att.get("type") == "propose" and adata.get("slot") is not None:
+                    detail = f" (slot {adata['slot']})"
+                elif att.get("type") == "agree" and adata.get("version") is not None:
+                    detail = f" (version {adata['version']})"
+                key = (r["to"][0] if r["to"] else "?", str(att.get("type") or "message"), detail, str(r["data"].get("rule")))
+                groups.setdefault(key, []).append(r)
+            what = "; ".join(
+                f"{who}'s {typ}{detail} refused ({rule})" + (f" ×{len(rs)}" if len(rs) > 1 else "")
+                + (f": {rs[-1]['data'].get('reason')}" if rs[-1]["data"].get("reason") else "")
+                for (who, typ, detail, rule), rs in groups.items())
         last = tm[-1]
         if answered:
             ended = "The person answered: " + (answered[-1]["body"] or "")
@@ -171,6 +551,7 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
         })
 
     # A failed outside check is a disagreement between the checker and the machine's owner.
+    rb_states = {m["name"]: m["rollback_state"] for m in machines}
     for i, c in enumerate(msgs):
         if c["type"] != "check_result" or c["data"].get("pass") or c["id"] in answered_overdue:
             continue
@@ -180,12 +561,15 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
                  or (m["type"] == "rollback" and m["from"] == target)]
         rolled = any(m["type"] == "rollback" for m in later)
         nxt = next((m for m in later if m["type"] == "check_result"), None)
+        rb_word = {"failed": f"{target}'s rollback failed", "impossible": f"{target} could not roll back",
+                   "closed_by_person": f"{target}'s rollback failed and the person finished it"}.get(
+            rb_states.get(target), f"{target} rolled back")
         if nxt is not None and nxt["data"].get("pass"):
-            ended = f"{target} rolled back; {c['from']}'s next check passed" if rolled else f"{c['from']}'s next check passed"
+            ended = f"{rb_word}; {c['from']}'s next check passed" if rolled else f"{c['from']}'s next check passed"
         elif nxt is not None:
-            ended = f"{target} rolled back; the next check failed too" if rolled else "The next check failed too"
+            ended = f"{rb_word}; the next check failed too" if rolled else "The next check failed too"
         else:
-            ended = f"{target} rolled back" if rolled else "Still failing at the end of the run"
+            ended = rb_word if rolled else "Still failing at the end of the run"
         failed = {k: v for k, v in (c["data"].get("evidence") or {}).items() if v not in ("ok", True)}
         conflicts.append({
             "at": c["at"], "parties": sorted({c["from"], target}),
@@ -218,7 +602,23 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
         "by_type": dict(by_type),
         "refused": dict(refused),
         "machines": machines,
+        # The final outside check passed (kept for compatibility): not the same as updated.
         "done": sum(1 for m in machines if m["result"].startswith("Pass")),
+        "mode": rec_mode,
+        "run_mode": run_mode,
+        "dry_machines": dry_machines,
+        "updated": sum(1 for m in machines if m["outcome"] == "updated"),
+        "rehearsed": sum(1 for m in machines if m["outcome"] == "rehearsed"),
+        "old_packages": [m["name"] for m in machines if m["outcome"] == "old_packages"],
+        "not_applied": [m["name"] for m in machines if m["outcome"] == "not_applied"],
+        "unverified": [m["name"] for m in machines if m["outcome"] == "unverified"],
+        "rollback_failed": [m["name"] for m in machines if m["rollback_state"] == "failed"],
+        "rollback_impossible": [m["name"] for m in machines if m["rollback_state"] == "impossible"],
+        "closed_by_person": [m["name"] for m in machines if m["rollback_state"] == "closed_by_person"],
+        "allow_file_left": [m["name"] for m in machines if m["allow_file_left"]],
+        "close_failed": [m["name"] for m in machines if m["close_error"]],
+        "races": races,
+        "back_spans": back_span,
         "conflicts": sorted(conflicts, key=lambda c: c["at"]),
         "interventions": [{"at": m["at"], "type": m["type"], "body": m["body"], "re": m["re"]} for m in interventions],
         "helps": by_type.get("help", 0),
@@ -231,11 +631,23 @@ def collect(cfg: Config, store: Store, run: str) -> Dict[str, Any]:
 
 
 def render(cfg: Config, store: Store, run: str, reasoning: str = "summary", model_name: str = "",
-           title: str = "Patch day report", note: str = "") -> str:
-    d = collect(cfg, store, run)
+           title: str = "Patch day report", note: str = "", mode: Optional[str] = None) -> str:
+    d = collect(cfg, store, run, mode)
+    n = len(d["machines"])
+    dry = d["mode"] in ("dry run", "mixed")
+    count_tiles = []
+    if d["mode"] != "dry run":
+        count_tiles.append((f"{d['updated']} of {n}", "machines updated"))
+    if dry:
+        count_tiles.append((f"{d['rehearsed']} of {n}", "machines rehearsed (dry run: nothing installed)"))
+    if d["done"] != (d["rehearsed"] if d["mode"] == "dry run" else d["updated"]) or d["mode"] == "mixed":
+        count_tiles.append((f"{d['done']} of {n}", "passed their outside check"))
+    if dry:
+        suffix = " (dry run)" if d["mode"] == "dry run" else " (partly a dry run)"
+        title = title + suffix
     tiles = [
         (_dur(d["seconds"]), "total time"),
-        (f"{d['done']} of {len(d['machines'])}", "machines updated"),
+        *count_tiles,
         (str(len(d["interventions"])), "your interventions"),
         (str(len(d["conflicts"])), "conflicts" + (f", {d['helps']} sent to you" if d["helps"] else ", all settled by agents")),
         (str(d["rollbacks"]), "rollback" + ("" if d["rollbacks"] == 1 else "s")),
@@ -251,9 +663,29 @@ def render(cfg: Config, store: Store, run: str, reasoning: str = "summary", mode
     w('<header style="display:flex;flex-direction:column;gap:8px">')
     w(f'<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center"><span class="muted">relay</span>'
       f'<span class="pill mono" style="background:#111722;color:#96a3b4">{e(run)}</span>'
+      + ('<span class="pill" style="background:rgb(242 84 91 / .18);color:#f2545b">DRY RUN</span>' if dry else "")
       + (f'<span class="pill" style="background:rgb(245 179 36 / .14);color:#f5b324">{e(note)}</span>' if note else "")
       + "</div>")
     w(f"<h1>{e(title)}</h1>")
+    if d["mode"] == "dry run":
+        w('<p role=note class=banner>DRY RUN: nothing was installed, rebooted or rolled back. '
+          '"Would apply" counts come from the agents\' dry-run apply records.</p>')
+    elif d["mode"] == "mixed":
+        w(f'<p role=note class=banner>PARTLY A DRY RUN: nothing was installed, rebooted or rolled back on '
+          f'{e(", ".join(d["dry_machines"]))}. "Would apply" counts come from the agents\' dry-run apply records.</p>')
+    if d["rollback_failed"] or d["close_failed"]:
+        w(f'<p role=note class=banner>CHANGE STILL OPEN: '
+          + e("; ".join(([f"the rollback failed on {', '.join(d['rollback_failed'])}"] if d["rollback_failed"] else [])
+                        + ([f"relay-priv done refused on {', '.join(d['close_failed'])}"] if d["close_failed"] else [])))
+          + '. As root there, relay-priv status shows the change; roll it back or close it before the next patch '
+          'day.</p>')
+    if d["allow_file_left"]:
+        w(f'<p role=note class=banner>REMOVE AN UNUSED ALLOW-REBOOT FILE on {e(", ".join(d["allow_file_left"]))}: '
+          'you allowed the reboot with guests running, and no reboot found guests running, so relay-priv did not use '
+          f'the file up. If you created it, as root there run {e(REMOVE_ALLOW_FILE)} before the next patch day.</p>')
+    if d["rollback_impossible"]:
+        w(f'<p role=note class=banner>ROLLBACK NOT POSSIBLE on {e(", ".join(d["rollback_impossible"]))}: macOS has '
+          'no rollback of system updates, so the person\'s install stays.</p>')
     w(f'<p class="muted" style="margin:0;font-size:15px">An experiment in agent teamwork · {e(d["start"][:10])} · '
       f'{e(_hhmm(d["start"]))} to {e(_hhmm(d["end"]))} UTC · {len(d["machines"])} machines, {len(d["machines"])} agents</p>')
     w("</header>")
@@ -263,16 +695,18 @@ def render(cfg: Config, store: Store, run: str, reasoning: str = "summary", mode
     w("</section>")
 
     w('<section><h2>Machines</h2><div class="scroll"><table><thead><tr>'
-      "<th scope=col>Machine</th><th scope=col>Slot</th><th scope=col>Updates</th><th scope=col>Checked by</th>"
-      "<th scope=col>Checks</th><th scope=col>Result</th><th scope=col>Window (UTC)</th></tr></thead><tbody>")
+      "<th scope=col>Machine</th><th scope=col>Slot</th><th scope=col>Updates (from apply records)</th><th scope=col>Checked by</th>"
+      "<th scope=col>Checks</th><th scope=col>Result</th><th scope=col>Window (UTC)</th>"
+      "<th scope=col>Down → back (UTC, hub clock)</th></tr></thead><tbody>")
     for m in sorted(d["machines"], key=lambda x: (x["slot"] is None, x["slot"] or 0)):
-        upd = f"{m['updates']} packages" if isinstance(m["updates"], int) else "—"
-        if m["rollbacks"]:
-            upd += f", rolled back {m['rollbacks']}×"
         checks = f"{m['checks']}" + (f" ({m['failed_checks']} failed)" if m["failed_checks"] else "")
+        down = "; ".join(_span_text(sp) for sp in m["down_spans"]) or "—"
+        if m["apply_seconds"]:
+            down += f"; apply took {_dur(m['apply_seconds'])}"
         w(f"<tr><th scope=row>{e(m['name'])}{' <span class=muted>(production)</span>' if m['production'] else ''}</th>"
-          f"<td>{e(m['slot'] or '—')}</td><td>{e(upd)}</td><td>{e(m['checked_by'])}</td><td>{e(checks)}</td>"
-          f"<td style=\"color:{m['color']}\">{e(m['result'])}</td><td class=mono>{e(m['window'] or '—')}</td></tr>")
+          f"<td>{e(m['slot'] or '—')}</td><td>{e(m['updates_text'])}</td><td>{e(m['checked_by'])}</td><td>{e(checks)}</td>"
+          f"<td style=\"color:{m['color']}\">{e(m['result'])}</td><td class=mono>{e(m['window'] or '—')}</td>"
+          f"<td class=mono>{e(down)}</td></tr>")
     w("</tbody></table></div></section>")
 
     w("<section><h2>Conflicts and how they ended</h2>")
@@ -302,6 +736,7 @@ def render(cfg: Config, store: Store, run: str, reasoning: str = "summary", mode
     numbers = [
         ("messages by type", ", ".join(f"{k} {v}" for k, v in sorted(d["by_type"].items()))),
         ("refusals by rule", ", ".join(f"{k} {v}" for k, v in sorted(d["refused"].items())) or "none"),
+        ("refusals from races (agents acted on the same snapshot)", str(d["races"])),
         ("timeouts", str(d["timeouts"])),
         ("help messages", str(d["helps"])),
         ("malformed or unlogged attempts", str(d["rejects"])),
@@ -336,6 +771,8 @@ def render(cfg: Config, store: Store, run: str, reasoning: str = "summary", mode
           + "</div>")
         if m["body"]:
             w(f"<div>{e(m['body'])}</div>")
+        if m["type"] == "back" and m["id"] in d["back_spans"]:
+            w(f"<div class=muted style='font-size:13px'>Down → back by the hub's clock: {e(_span_text(d['back_spans'][m['id']]))} UTC</div>")
         if m["data"] and m["type"] not in ("refused",):
             w(f"<details><summary>data</summary><pre class=mono>{e(json.dumps(m['data'], indent=1, ensure_ascii=False))}</pre></details>")
         if reasoning != "hidden" and m["why"]:
@@ -355,6 +792,22 @@ def render(cfg: Config, store: Store, run: str, reasoning: str = "summary", mode
 
 
 def summary_line(d: Dict[str, Any]) -> str:
-    return (f"{d['done']}/{len(d['machines'])} machines updated in {_dur(d['seconds'])}; "
+    n = len(d["machines"])
+    if d.get("mode") == "dry run":
+        head = f"{d['rehearsed']}/{n} machines rehearsed (dry run: nothing installed)"
+    elif d.get("mode") == "mixed":
+        head = (f"{d['updated']}/{n} machines updated, {d['rehearsed']}/{n} rehearsed (dry run) "
+                f"({d['done']} passed their check)")
+    else:
+        head = f"{d['updated']}/{n} machines updated ({d['done']} passed their check)"
+    if d.get("rollback_failed"):
+        head += f"; rollback failed on {', '.join(d['rollback_failed'])} (change still open)"
+    if d.get("rollback_impossible"):
+        head += f"; rollback not possible on {', '.join(d['rollback_impossible'])}"
+    if d.get("closed_by_person"):
+        head += f"; rollback failed and the person finished it on {', '.join(d['closed_by_person'])}"
+    if d.get("allow_file_left"):
+        head += f"; remove an unused allow-reboot file on {', '.join(d['allow_file_left'])} ({REMOVE_ALLOW_FILE})"
+    return (f"{head} in {_dur(d['seconds'])}; "
             f"{len(d['interventions'])} interventions, {len(d['conflicts'])} conflicts, {d['rollbacks']} rollbacks, "
             f"{d['agent_messages']} agent messages")

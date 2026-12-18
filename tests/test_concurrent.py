@@ -74,6 +74,7 @@ class StartTimes(unittest.TestCase):
         live = self.ch.state()
         live.pop("run")
         self.clock.advance(86400 * 3)  # replaying days later changes nothing
+        live.pop("tool", None)
         self.assertEqual(replay_state(self.ch.cfg, msgs), live)
         fresh = Referee(self.ch.cfg)
         for m in msgs:

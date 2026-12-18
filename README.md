@@ -42,7 +42,7 @@ command. One LabMon note per run is planned; until relay writes it, the person a
 ## Running it
 
 ```sh
-python3 -m unittest discover -s tests -v          # 330+ tests, no model needed
+python3 -m unittest discover -s tests -v          # 640+ tests, no model needed
 python3 -m relay sim --scenario rsync-break        # a simulated patch day, scripted model
 python3 -m relay --config relay.toml sim --scenario clean --model llm   # the same with the model
 python3 -m relay sim --scenario stubborn --report reports/   # also write the run's report page
@@ -53,6 +53,76 @@ Scenarios: `clean`, `backup-window`, `rsync-break`, `slot-clash`, `stale-status`
 `stubborn`, `lost-machine`, and three where services move to another machine during their home's slot so they
 stay up: `service-migration`, `migration-capacity`, `migration-fails` (simulation only; see Services in
 [docs/DESIGN.md](docs/DESIGN.md)).
+
+On the machines, each agent runs in dry run unless told otherwise, and the person uses the same CLI:
+
+```sh
+python3 -m relay --config relay.toml agent --machine rack2 --token-file agent.token   # dry run: changes nothing
+python3 -m relay --config relay.toml agent --machine rack2 --preflight-only           # dry: is relay-priv installed, with the expected sha256? (no sudo)
+python3 -m relay --config relay.toml agent --machine rack2 --for-real --preflight-only   # read-only sudo -n relay-priv status
+python3 -m relay --config relay.toml agent --machine ms1 --token-file agent.token --dry-person-step   # rehearse ms1's person step
+python3 -m relay --config relay.toml approve 3 --allow-reboot rack1,rack-laptop   # approve; these may reboot with containers running
+python3 -m relay --config relay.toml answer 42 --allow-reboot                     # the same, answering that agent's help (text optional: "reboot allowed")
+python3 -m relay --config relay.toml report --mode dry --out report.html          # real | dry | sim; a dry run gets a DRY RUN banner
+```
+
+`relay agent` exits 2 for a bad config or arguments (for example `--dry-person-step` with `--for-real`, or on
+a machine that is not macOS), and also when its mode differs from its machine's survey in this run (the mode
+lock: start it in the same mode, or start a new run with `relay serve --new-run`); 3 when the hub refuses its
+token; and 4 when `--for-real` is refused because relay-priv did not pass the preflight or, with `hostname` set
+in the machine's `[[machine]]`, none of this host's short names matches it (on macOS also its LocalHostName and HostName; for ms1 use
+`scutil --get LocalHostName`) (unset, the preflight warns "hostname not
+configured"). A service unit should not restart on these (`RestartPreventExitStatus=2 3 4`). The preflight
+compares the installed relay-priv with `RELAY_PRIV_SHA256` in `relay/drivers.py` (the sha256 of this revision's
+`tools/relay-priv`), so a copy of `relay/` alone still checks.
+
+Containers or VMs on a Linux machine block its slot when it has updates to apply, its update count is unknown, or
+it already needs a reboot; a known 0 updates and no reboot pending does not block it. Only the person's
+allowance lifts the block, and stopping the guests does not: `relay approve N --allow-reboot rack2` at the
+approval, or `relay answer HELP_ID --allow-reboot` to the agent's help after it. For real, relay-priv then also
+needs, before the slot, either the guests stopped (then no file is needed) or, as root on that machine, `sudo
+touch /var/lib/relay-priv/allow-reboot` for each such reboot ([docs/RELAY-PRIV.md](docs/RELAY-PRIV.md)). Only
+a reboot that finds guests running uses the file up, so after the day remove a file that was not used (no
+reboot was needed, the slot was skipped, or the guests were stopped after all): as root on that machine,
+`sudo rm -f /var/lib/relay-priv/allow-reboot`. The report names each allowed machine that finished without such
+a reboot. In a
+dry run the allowance is enough: do not stop any guest and do not create the allow-reboot file in a dry run (no
+dry reboot uses it up, so it would stay into the real day).
+
+An outside check that fails is tried again (`[rules] check_retries`, default 2, `check_retry_s` apart, default
+30 s) before it counts as failed and the machine rolls back. The checks run in rounds (every check once, then
+only the failing ones), and one check request takes at most half of `check_within_s` (default 900 s), so the
+checking agent can still post its result in time. A rollback that does not work (relay-priv's
+`rollback_incomplete`, or ms1, which cannot roll back) leaves the change open for the person, and the report
+says "rollback failed" or "rollback not possible", never "Pass after rollback".
+
+### Real day: ms1 restart during its person step
+
+ms1 runs the hub and the model, so while it restarts for its macOS update nothing tells you what happens (the
+console is the hub's) and the other agents only retry. After the console install and the restart, at ms1:
+
+1. Unlock ms1 (FileVault) and log in.
+2. Check Tailscale: `tailscale status` lists ms1 and the other machines.
+3. Start oMLX with the model as before, and wait until `curl -s http://127.0.0.1:8000/v1/models` lists it (the
+   example config's endpoint).
+4. Start the hub WITHOUT `--new-run`: it resumes the latest run, and every open deadline moves later by the
+   outage (the hub posts `resumed`).
+
+   ```sh
+   python3 -m relay --config relay.toml serve
+   ```
+
+5. Start ms1's agent in the SAME mode as before the restart (`--for-real` on the real day). The mode lock
+   refuses a switch with exit 2.
+
+   ```sh
+   python3 -m relay --config relay.toml agent --machine ms1 --for-real --token-file agent.token
+   ```
+
+6. ms1's agent lists its updates and posts `back`; expect rack1's outside check of ms1 next (`relay status`
+   shows ms1 `awaiting_check`, then `done`).
+
+[docs/DESIGN.md](docs/DESIGN.md) has the same runbook (ms1 restart during its person step).
 
 ## License
 

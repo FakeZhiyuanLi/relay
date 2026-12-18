@@ -10,13 +10,14 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
 from .channel import Channel, ConfigMismatch, new_run_name
 from .client import HubClient, HubError
 from .config import ConfigError, expand, load
 from .hub import Hub, Tokens
+from .rules import ALLOW_FILE, allow_file_text, guests_text as rules_guests_text
 from .store import Store
 
 
@@ -50,6 +51,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     host, port = _split_listen(args.listen or cfg.hub.listen)
     bound = hub.serve(host, port)
     print(f"relay {__version__}: run {run} on http://{bound[0]}:{bound[1]} ({channel.last_id} messages replayed)", flush=True)
+    if hub.resumed is not None:
+        print(f"relay: resumed run {run} (message {hub.resumed['id']}): {hub.resumed['body']}", flush=True)
     done = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: done.set())
     signal.signal(signal.SIGINT, lambda *_: done.set())
@@ -112,24 +115,140 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"  help {h['id']} ({h['reason']}, {h.get('machine')}): relay answer {h['id']} \"...\" --decision wait|skip")
         else:
             print(f"  help {h['id']}" + (f" ({h['reason']})" if h.get("reason") else "") + f": relay answer {h['id']} \"...\"")
+    if st.get("allow_reboot"):
+        print(f"  allowed to reboot with containers or VMs running: {', '.join(st['allow_reboot'])}")
+    if st.get("reboot_blocked"):
+        print("  " + reboot_blocked_line(st))
+    if st.get("resumed"):
+        last = time.strftime("%H:%M", time.gmtime(st["resumed"][-1]))
+        print(f"  hub resumed this run {len(st['resumed'])} time(s), last at {last} UTC: open deadlines moved later "
+              "by the time the hub was not running")
     if st["stopped"]:
         print("  STOPPED")
     return 0
 
 
+def _dry(st: Dict[str, Any], m: str) -> Optional[bool]:
+    """Whether the machine's survey says it runs dry (None: no survey said)."""
+    v = ((st.get("survey_facts") or {}).get(m) or {}).get("dry_run")
+    return v if isinstance(v, bool) else None
+
+
+def _guests_of(st: Dict[str, Any], m: str) -> Any:
+    """The guests the machine's survey saw, for the T1 texts (rules.guest_names names them)."""
+    g = ((st.get("survey_facts") or {}).get(m) or {}).get("guests")
+    return [str(x) for x in g] if isinstance(g, list) else []
+
+
+def _agent_help(st: Dict[str, Any], m: str) -> Any:
+    """The id of the machine's open help (its agent's), or HELP_ID when it has none open."""
+    for h in st.get("helps") or []:
+        if h.get("reason") == "agent" and h.get("machine") == m:
+            return h["id"]
+    return "HELP_ID"
+
+
+def guests_text(st: Dict[str, Any], m: str) -> str:
+    """T1: what the person can do about machine m's guests-blocked reboot, by its mode (its survey's dry_run) and
+    the moment (before or after approval: approve --allow-reboot is refused once a version is approved)."""
+    approved = bool(st.get("approved"))
+    version = st.get("approved") or st.get("approve_requested") or st.get("version") or "N"
+    help_id = _agent_help(st, m)
+    h = next((x for x in st.get("helps") or [] if x.get("id") == help_id and x.get("guests")), None)
+    guests = [str(g) for g in h["guests"]] if h else _guests_of(st, m)  # the help's guests first, as the console
+    dry = _dry(st, m) is True
+    return rules_guests_text(m, guests, version, dry=dry, approved=approved, help_id=help_id,
+                             stopped=bool(h and h.get("guests_stopped")) and not dry)
+
+
+def reboot_blocked_line(st: Dict[str, Any]) -> str:
+    """`relay status`: the machines whose reboot the newest approve_request said guests block, and what the person
+    can do (T1: only an allowance lifts the block; a dry run is never told to stop guests or create the file)."""
+    allowed = set(st.get("allow_reboot") or [])
+    blocked = list(st.get("reboot_blocked") or [])
+    open_ = [m for m in blocked if m not in allowed]
+    line = ("reboot blocked by containers or VMs (approval request v" + str(st.get("approve_requested")) + "): "
+            + ", ".join(m + (" (allowed)" if m in allowed else "") for m in blocked))
+    if open_:
+        line += "; " + "; ".join(f"{m}: {guests_text(st, m)}" for m in open_)
+    return line
+
+
+def machine_list(text: str, names: List[str], option: str = "--allow-reboot") -> List[str]:
+    """A comma list of machine names (m1,m2), each a machine of the config and named once; ValueError otherwise."""
+    given = [x.strip() for x in (text or "").split(",") if x.strip()]
+    if not given:
+        raise ValueError(f"{option} needs machine names, for example {option} {','.join(names[:2])}")
+    unknown = [x for x in given if x not in names]
+    if unknown:
+        raise ValueError(f"{option}: {', '.join(unknown)} {'is' if len(unknown) == 1 else 'are'} not a machine in "
+                         f"the config ({', '.join(names)})")
+    twice = sorted({x for x in given if given.count(x) > 1})
+    if twice:
+        raise ValueError(f"{option} names {', '.join(twice)} more than once")
+    return given
+
+
 def cmd_approve(args: argparse.Namespace) -> int:
+    allow = None
+    if getattr(args, "allow_reboot", None) is not None:
+        # Checked here as the hub checks it (approved data.allow_reboot: distinct machine names), so a typo never
+        # reaches the hub as a refused approval.
+        allow = machine_list(args.allow_reboot, load(args.config).names)
     try:
-        out = _client(args, "person").approve(args.version, args.note or "")
+        out = _client(args, "person").approve(args.version, args.note or "", allow_reboot=allow)
     except HubError as e:
         print(f"not approved: {e.message}", file=sys.stderr)
         return 1
     print(f"approved schedule version {args.version} (message {out['message']['id']})")
+    if allow:
+        print(f"allowed to reboot with containers or VMs running: {', '.join(allow)}")
+        try:
+            st = _client(args, "person").state()
+        except (HubError, OSError, ValueError):
+            st = {}
+        # R-dry-allow: only a real run needs relay-priv's file; a dry run is told never to create it.
+        dry = [m for m in allow if _dry(st, m) is True]
+        real = [m for m in allow if _dry(st, m) is False]
+        unknown = [m for m in allow if m not in dry and m not in real]
+        if real:
+            where = real[0] if len(real) == 1 else "each"
+            print(f"  {', '.join(real)}: {allow_file_text(where)} (Only a reboot that finds guests running uses "
+                  "the file up.)")
+        if dry:
+            print(f"  {', '.join(dry)}: dry run: do not stop any guest and do not create the allow-reboot file in a "
+                  "dry run.")
+        if unknown:
+            where = unknown[0] if len(unknown) == 1 else "each"
+            print(f"  {', '.join(unknown)}: no survey says whether it runs dry. In a real run: {allow_file_text(where)} "
+                  "In a dry run: do not stop any guest and do not create the allow-reboot file in a dry run.")
     return 0
 
 
+ANSWER_ALLOW_TEXT = "reboot allowed"  # `relay answer HELP --allow-reboot` without a text
+
+
 def cmd_answer(args: argparse.Namespace) -> int:
-    data = {"decision": args.decision} if args.decision else None
-    out = _client(args, "person").send("answer", ["all"], re=args.help_id, body=args.text, data=data)
+    if args.text is None and not getattr(args, "allow_reboot", False):
+        print('relay answer: give the answer\'s text (relay answer HELP "TEXT"); only --allow-reboot may leave it out',
+              file=sys.stderr)
+        return 2
+    client = _client(args, "person")
+    data: Dict[str, Any] = {}
+    if args.decision:
+        data["decision"] = args.decision
+    if getattr(args, "allow_reboot", False):
+        # Only a help from a machine's agent can carry the allowance (the hub refuses others with rule cite).
+        helps = {h.get("id"): h for h in client.state().get("helps") or []}
+        h = helps.get(args.help_id)
+        if h is not None and h.get("reason") != "agent":
+            print(f"relay: help {args.help_id} is a {h.get('reason')} help; --allow-reboot answers a help that a "
+                  "machine's agent posted (it allows that machine's reboot with containers or VMs running)",
+                  file=sys.stderr)
+            return 2
+        data["allow_reboot"] = True
+    text = args.text if args.text is not None else ANSWER_ALLOW_TEXT
+    out = client.send("answer", ["all"], re=args.help_id, body=text, data=data or None)
     print(json.dumps(out["message"], indent=2))
     return 0 if out["accepted"] else 1
 
@@ -160,12 +279,126 @@ def _say(line: str, stream=None) -> None:
         pass
 
 
+EXIT_REFUSED = 4  # --for-real (or --preflight-only) refused by the preflight; agent units: RestartPreventExitStatus=2 3 4
+EXIT_MODE = 2  # T2: the agent's mode differs from its machine's survey in this run
+
+AGENT_EPILOG = """exit status:
+  0  the run finished or was stopped (with --preflight-only: the preflight passed)
+  2  bad arguments or config (for example --dry-person-step with --for-real, or on a machine that is not macOS),
+     or the agent's mode differs from this run's: a machine keeps one mode for a whole run. When its survey in
+     the hub says dry run, a --for-real agent is refused, and the other way round: "this run is a DRY|REAL run
+     for MACHINE (its survey says so)". Start a new run (relay serve --new-run) or the agent in the same mode.
+  3  the hub refused this agent's token
+  4  --for-real refused: relay-priv did not pass the preflight (not installed, no sudoers rule, or not the
+     relay-priv this code expects: RELAY_PRIV_SHA256), or this is not the machine's host ([[machine]] hostname
+     differs from this host's name); nothing was changed.
+A service unit must not restart on 2, 3 or 4 (systemd: RestartPreventExitStatus=2 3 4).
+
+--preflight-only checks without contacting the hub (no token file needed). With --for-real on Linux it runs
+`sudo -n relay-priv status` (read-only); a dry run never calls sudo. Both compare this host's name (short,
+case-insensitive) with [[machine]] hostname; without one they warn that the host cannot be checked."""
+
+
+def _dry_person_step_error(manager: str, for_real: bool) -> Optional[str]:
+    """Why --dry-person-step cannot be used here (None if it can): it rehearses macOS's person step in a dry run."""
+    if for_real:
+        return "--dry-person-step is for dry runs"
+    if manager != "macos":
+        return f"--dry-person-step is only for a macOS machine (this one uses {manager})"
+    return None
+
+
+def _preflight_line(machine: str, pf: Dict[str, Any]) -> str:
+    """One line for a preflight that passed."""
+    if pf.get("person_step") is not None and "sha256" not in pf and "installed" not in pf:  # macOS: no relay-priv
+        if not pf.get("dry_run"):
+            how = "the person installs the updates at the console"
+        elif pf.get("person_step"):
+            how = "dry run, the person's step is rehearsed and nothing is installed"
+        else:
+            how = "dry run, nothing is installed"
+        return f"relay agent {machine}: preflight ok (macOS, no relay-priv: {how})"
+    if pf.get("dry_run"):
+        if not pf.get("installed"):
+            facts = "relay-priv is not installed (a --for-real start would be refused)"
+        else:
+            match = {True: "the expected one (RELAY_PRIV_SHA256)",
+                     False: "NOT the expected one, RELAY_PRIV_SHA256 (a --for-real start would be refused)",
+                     None: "not compared"}[pf.get("matches_checkout")]
+            facts = f"relay-priv installed, sha256 {str(pf.get('sha256'))[:8]}, {match}"
+        return f"relay agent {machine}: preflight ok (dry run, no sudo call): {facts}"
+    return f"relay agent {machine}: relay-priv ok, sha256 {str(pf.get('sha256'))[:8]}, change {pf.get('txn', 'none')}"
+
+
+def _short_host(name: str) -> str:
+    return (name or "").strip().split(".")[0].lower()
+
+
+def _scutil(key: str) -> Optional[str]:
+    """macOS: `scutil --get KEY` (read-only), or None when it is not set, fails or takes over 5 s."""
+    import subprocess
+
+    try:
+        r = subprocess.run(["scutil", "--get", key], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    name = (r.stdout or "").strip()
+    return name if r.returncode == 0 and name and " " not in name else None
+
+
+def host_names() -> List[Tuple[str, str]]:
+    """This host's names, (source, name): socket.gethostname(), and on macOS also the LocalHostName and the HostName
+    (when set). A Mac's kernel host name comes from DHCP or reverse DNS (ms1: "Mac.lan", which changes with the
+    network); its LocalHostName is set by its owner and stays."""
+    import platform
+    import socket
+
+    out = [("socket.gethostname()", socket.gethostname())]
+    if platform.system() == "Darwin":
+        for key in ("LocalHostName", "HostName"):
+            name = _scutil(key)
+            if name:
+                out.append((f"scutil --get {key}", name))
+    return out
+
+
+def host_check(cfg: Any, machine: str, here: Optional[str] = None,
+               names: Optional[List[Tuple[str, str]]] = None) -> Tuple[Optional[str], Optional[str]]:
+    """T5: (why the preflight refuses, a warning) for an agent of `machine` started on this host. [[machine]]
+    hostname, when set, must match one of this host's names (host_names(): socket.gethostname(), and on macOS the
+    LocalHostName and HostName; short names, case-insensitive), so a unit copied to the wrong host never patches and
+    reboots that host; unset, nothing is compared and the preflight warns. `here` (tests): the one name to compare."""
+    want = cfg.machine(machine).hostname
+    if not want:
+        return None, f"hostname not configured for {machine}: cannot check the agent runs on the right machine"
+    if names is None:
+        names = [("socket.gethostname()", here)] if here is not None else host_names()
+    if any(_short_host(n) == _short_host(want) for _, n in names):
+        return None, None
+    seen = ", ".join(f"{n} ({src})" for src, n in names)
+    return (f"this host is {seen}, but the config says {machine} runs on {want} ([[machine]] hostname) and none of "
+            f"these names matches it (short names compared); start {machine}'s agent on {want}"), None
+
+
+def mode_conflict(st: Dict[str, Any], machine: str, dry: bool) -> Optional[str]:
+    """T2: why this agent may not run in this run (None: it may). A machine keeps one mode for the whole run: its
+    survey in the hub's state says which (dry_run), and an agent in the other mode must not continue its span (a
+    real agent would act on a dry run's allowance and records; a dry one would turn a real install into no apply)."""
+    f = (st.get("survey_facts") or {}).get(machine) or {}
+    run_dry = f.get("dry_run")
+    if not isinstance(run_dry, bool) or run_dry == dry:
+        return None
+    return (f"this run is a {'DRY' if run_dry else 'REAL'} run for {machine} (its survey says so); start a new run "
+            "with relay serve --new-run, or start the agent in the same mode")
+
+
 def cmd_agent(args: argparse.Namespace) -> int:
     """Run one machine's agent against the hub until the run is finished or stopped."""
     import time as _time
 
+    from . import drivers
     from .agent import Agent
-    from .drivers import RealDriver
     from .llm import HubModel
     from .scripted import ScriptedModel
 
@@ -178,13 +411,45 @@ def cmd_agent(args: argparse.Namespace) -> int:
         print("relay: [[service]] entries are for the simulation only; the real driver cannot move services",
               file=sys.stderr)
         return 2
-    with open(expand(args.token_file), "r", encoding="utf-8") as f:
+    # Flags added later are read with getattr: callers (and tests) may build the Namespace without them.
+    for_real = bool(getattr(args, "for_real", False))
+    preflight_only = bool(getattr(args, "preflight_only", False))
+    person_step = bool(getattr(args, "dry_person_step", False))
+    token_file = getattr(args, "token_file", None)
+    if not token_file and not preflight_only:
+        print("relay: --token-file is required (only --preflight-only runs without it)", file=sys.stderr)
+        return 2
+    if person_step:
+        why = _dry_person_step_error("" if for_real else drivers.detect_manager(), for_real)
+        if why:
+            print(f"relay: {why}", file=sys.stderr)
+            return 2
+    driver = drivers.RealDriver(args.machine, cfg, dry_run=not for_real, person_step=person_step)
+    if for_real or preflight_only:
+        # Before the hub: an agent that cannot change its machine must not take a slot. A dry run never calls sudo.
+        # T5: first, that this is the machine's own host (before any sudo call).
+        wrong_host, host_warning = host_check(cfg, args.machine)
+        if wrong_host:
+            _say(f"relay: {'--for-real' if for_real else 'the preflight'} refused on {args.machine}: {wrong_host}")
+            return EXIT_REFUSED
+        if host_warning:
+            _say(f"relay agent {args.machine}: warning: {host_warning}")
+        pf = driver.preflight()
+        if not pf.get("ok"):
+            what = "--for-real" if for_real else "the preflight"
+            _say(f"relay: {what} refused on {args.machine}: {pf.get('error') or 'relay-priv did not pass'}")
+            return EXIT_REFUSED
+        _say(_preflight_line(args.machine, pf), sys.stdout)
+        for w in pf.get("warnings") or []:
+            _say(f"relay agent {args.machine}: warning: relay-priv reports {w}; the agent starts so it can roll back")
+        if preflight_only:
+            return 0
+    with open(expand(token_file), "r", encoding="utf-8") as f:
         token = f.read().strip()
     host, port = _split_listen(cfg.hub.listen)
     client = HubClient(args.hub or f"http://{host}:{port}", token, timeout=90)
-    driver = RealDriver(args.machine, cfg, dry_run=not args.for_real)
     model = ScriptedModel(args.scripted) if args.scripted else HubModel(client)
-    mode = "FOR REAL" if args.for_real else "dry run"
+    mode = "FOR REAL" if for_real else ("dry run, person step" if person_step else "dry run")
     agent = None
     errors = 0
     while True:
@@ -193,6 +458,10 @@ def cmd_agent(args: argparse.Namespace) -> int:
                 agent = Agent(args.machine, cfg, client, driver, model)
                 _say(f"relay agent {args.machine} ({mode}): {len(agent.inbox)} messages replayed", sys.stdout)
             st = client.state()
+            conflict = mode_conflict(st, args.machine, not for_real)
+            if conflict:  # T2: before this agent acts on the run (even its closing relay-priv done)
+                _say(f"relay agent {args.machine}: {conflict}")
+                return EXIT_MODE
             if st["stopped"] or all(p in ("done", "skipped") for p in st["phases"].values()):
                 agent._close_if_done(st)  # this machine's change, if its check passed last
                 _say(f"relay agent {args.machine}: run {'stopped' if st['stopped'] else 'finished'}", sys.stdout)
@@ -219,7 +488,9 @@ def cmd_report(args: argparse.Namespace) -> int:
     if not run:
         print("no runs in the database", file=sys.stderr)
         return 1
-    page = render(cfg, store, run, reasoning=cfg.console.reasoning, model_name=cfg.model.name)
+    # Without --mode the report infers dry or real from the agents' own records (dry_run in their results).
+    page = render(cfg, store, run, reasoning=cfg.console.reasoning, model_name=cfg.model.name,
+                  mode=getattr(args, "mode", None))
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(page)
     print(f"wrote {args.out} for run {run}")
@@ -300,7 +571,7 @@ def cmd_sim(args: argparse.Namespace) -> int:
             path = os.path.join(args.report, f"{run}.html")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(render(_loads(scenario_config_text(args.scenario)), store, run, reasoning="full",
-                               model_name=name,
+                               model_name=name, mode="sim",
                                title=f"Simulated patch day: {args.scenario}", note="Simulation · scripted machines"))
         out = res.to_dict()
         out.pop("events")
@@ -344,13 +615,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     s = sub.add_parser("approve", help="approve a schedule version")
     s.add_argument("version", type=int)
     s.add_argument("--note")
+    s.add_argument("--allow-reboot", metavar="MACHINES",
+                   help="comma list of machines allowed to reboot while their containers or VMs run (only this "
+                        "allowance lifts a guests block; in a real run with the guests kept running each also needs, "
+                        "as root: touch /var/lib/relay-priv/allow-reboot; never in a dry run)")
     s.set_defaults(func=cmd_approve)
 
     s = sub.add_parser("answer", help="answer a help message")
     s.add_argument("help_id", type=int)
-    s.add_argument("text")
+    s.add_argument("text", nargs="?", help=f'the answer (with --allow-reboot it may be left out: "{ANSWER_ALLOW_TEXT}")')
     s.add_argument("--decision", choices=["wait", "skip"],
                    help="for a machine that is late or did not act in time: wait longer, or skip it for today")
+    s.add_argument("--allow-reboot", action="store_true",
+                   help="answering a machine agent's help: allow that machine to reboot while its containers or "
+                        "VMs run (the way to allow it after approval; in a real run with the guests kept running it "
+                        "also needs, as root: touch /var/lib/relay-priv/allow-reboot; never in a dry run)")
     s.set_defaults(func=cmd_answer)
 
     s = sub.add_parser("stop", help="halt every agent")
@@ -380,10 +659,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--progress", action="store_true", help="print each round's phases to stderr")
     s.set_defaults(func=cmd_sim)
 
-    s = sub.add_parser("agent", help="run one machine's agent against the hub")
+    s = sub.add_parser("agent", help="run one machine's agent against the hub", epilog=AGENT_EPILOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
     s.add_argument("--machine", required=True)
-    s.add_argument("--token-file", required=True, help="a file holding this agent's token")
-    s.add_argument("--for-real", action="store_true", help="apply, reboot and roll back through relay-priv (default: dry run)")
+    s.add_argument("--token-file", help="a file holding this agent's token (required, except with --preflight-only)")
+    s.add_argument("--for-real", action="store_true",
+                   help="apply, reboot and roll back through relay-priv (default: dry run); refused with exit 4 when "
+                        "relay-priv does not pass the preflight")
+    s.add_argument("--preflight-only", action="store_true",
+                   help="only check that this agent could start (relay-priv with --for-real), print the result and "
+                        "exit: 0 ok, 4 refused; the hub is not contacted")
+    s.add_argument("--dry-person-step", action="store_true",
+                   help="macOS dry run: treat the update as the person's step (Help, answer, back) as on the real day")
     s.add_argument("--scripted", metavar="SCENARIO", help="use the scripted model instead of the hub's model")
     s.add_argument("--wait", type=float, default=25.0, help="longest wait for a new message, in seconds")
     s.add_argument("--verbose", action="store_true")
@@ -391,6 +678,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     s = sub.add_parser("report", help="write a run's report page")
     s.add_argument("--run", help="run name (default: the latest)")
+    s.add_argument("--mode", choices=["real", "dry", "sim"],
+                   help="what kind of run it was (default: inferred from the agents' records)")
     s.add_argument("--db", help="SQLite file (default: [hub] db)")
     s.add_argument("--out", default="report.html")
     s.set_defaults(func=cmd_report)
