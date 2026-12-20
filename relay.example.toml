@@ -10,13 +10,30 @@ tokens = "~/.config/relay/tokens.json"
 reasoning = "summary"            # hidden | summary | full
 
 [model]
-endpoint = "http://127.0.0.1:8000/v1"   # oMLX on ms1
-name = "Qwen4-35B-A3B-oQ3e-mtp"
-concurrency = 2
+# Claude Opus 5.5 through the Anthropic API (2026-12-20: until a machine large enough for a stronger local
+# model arrives; see "Claude in the simulation" in docs/BENCHMARKS.md). Sign in on the hub machine once
+# (ant auth login --no-browser) and run the hub and `relay sim` from the venv: .venv/bin/python -m relay ...
+# (the anthropic package needs Python 3.10+). The agents on the machines are unchanged: they still talk only
+# to the hub. Their prompts (rules, the channel log, LabMon facts the hub filtered) go to Anthropic.
+provider = "anthropic"
+name = "claude-opus-5-5"   # or "claude-sonnet-5-5": about 60% of the price, more invalid answers
+effort = "high"            # low | medium | high | xhigh | max: how hard it thinks
+max_tokens = 16000         # thinking counts toward it
+concurrency = 5            # no local GPU to share: one call per agent at once
 timeout_s = 300
-thinking = true      # right decisions need it (see docs/BENCHMARKS.md); about 4x slower
-json_mode = true     # 95% valid actions instead of 60%
-max_tokens = 2048    # thinking uses 700-1300 tokens per action
+budget_usd = 25.0          # required: the hub refuses model calls once the run has cost this much at list
+                           # price (calls already running can pass it by a little). Stored with the run, so
+                           # a restarted hub keeps counting. A simulated day cost about $2.50 on Opus.
+
+# The local model (oMLX on ms1), for when the run must not leave the homelab:
+# [model]
+# endpoint = "http://127.0.0.1:8000/v1"   # oMLX on ms1
+# name = "Qwen4-35B-A3B-oQ3e-mtp"
+# concurrency = 2
+# timeout_s = 300
+# thinking = true      # right decisions need it (see docs/BENCHMARKS.md); about 4x slower
+# json_mode = true     # 95% valid actions instead of 60%
+# max_tokens = 2048    # thinking uses 700-1300 tokens per action
 
 [labmon]
 command = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "rack1", "~/.local/bin/labmon"]

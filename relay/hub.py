@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .channel import Channel, ChannelClosed
+from .claude import Claude, ClaudeError, Spend, record_fields
 from .config import Config, ModelCfg
 from .protocol import PERSON, InvalidMessage, maybe_int, public_view, visible_to
 from .rules import AWAITING_CHECK, DOWN, FAILED
@@ -88,8 +89,17 @@ def urllib_transport(url: str, body: bytes, headers: Dict[str, str], timeout: fl
 class ModelQueue:
     """The only caller of the model server. Lower priority numbers go first; ties go in arrival order."""
 
-    def __init__(self, cfg: ModelCfg, store: Store, run: str, transport: Transport = urllib_transport) -> None:
+    def __init__(self, cfg: ModelCfg, store: Store, run: str, transport: Transport = urllib_transport,
+                 claude: Any = None) -> None:
         self.cfg = cfg
+        # Claude (provider = "anthropic") replaces the HTTP transport; tests pass a stand-in.
+        # max_retries 1: an overloaded API is tried once more, and the agent (which waits 600 s for the hub)
+        # is not left waiting through several long attempts.
+        self.claude = (claude or Claude(cfg.name, cfg.effort, float(cfg.timeout_s), max_retries=1)) \
+            if cfg.provider == "anthropic" else None
+        # A restarted hub serving the same run keeps what the run has already spent.
+        self.spend = Spend(cfg.budget_usd if cfg.provider == "anthropic" else 0.0,
+                           store.model_cost_usd(run) if cfg.provider == "anthropic" else 0.0)
         self.store = store
         self.run = run
         self.transport = transport
@@ -135,6 +145,13 @@ class ModelQueue:
         extra = sorted(set(payload) - allowed)
         if extra:
             return 400, {"error": "unsupported fields: " + ", ".join(repr(x)[:40] for x in extra[:5])}
+        if self.claude is not None:
+            if self.spend.exhausted():
+                return 503, {"error": self._budget_spent()}
+            # The hub decides how Claude runs: model, effort and max_tokens (thinking counts toward it) come from
+            # the config; sampling fields are not sent (the current models refuse them).
+            return self._per_agent_call(agent, priority, {"messages": payload["messages"],
+                                                           "max_tokens": int(self.cfg.max_tokens)}, {})
         mt = payload.get("max_tokens", self.cfg.max_tokens)
         if not isinstance(mt, int) or isinstance(mt, bool) or not (1 <= mt <= 8192):
             return 400, {"error": "max_tokens must be an integer from 1 to 8192"}
@@ -151,6 +168,10 @@ class ModelQueue:
         if key:
             headers["Authorization"] = "Bearer " + key
 
+        return self._per_agent_call(agent, priority, body, headers)
+
+    def _per_agent_call(self, agent: str, priority: int, body: Dict[str, Any],
+                        headers: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
         with self._cond:
             if self._per_agent.get(agent, 0) >= self.max_per_agent:
                 return 429, {"error": "you already have a model call queued or running"}
@@ -169,6 +190,8 @@ class ModelQueue:
             return 503, {"error": "the model queue is full; try again"}
         started = time.time()
         self.store.model_call_update(call_id, started=started, status="running")
+        if self.claude is not None:
+            return self._call_claude(call_id, queued, started, body)
         try:
             status, raw = self.transport(
                 self.cfg.endpoint.rstrip("/") + "/chat/completions",
@@ -202,6 +225,42 @@ class ModelQueue:
             "queued_ms": int((started - queued) * 1000),
             "run_ms": int((ended - started) * 1000),
         }
+
+    def _budget_spent(self) -> str:
+        return (f"this run's model budget (${self.spend.budget_usd:.2f}) is spent; the person can raise "
+                "[model] budget_usd and restart the hub (what the run has spent is kept)")
+
+    def _call_claude(self, call_id: int, queued: float, started: float, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        # The slot was taken in _call; release it here, whatever happens.
+        try:
+            if self.spend.exhausted():  # spent while this call waited in the queue
+                self.store.model_call_update(call_id, ended=time.time(), status="error", error="budget spent")
+                return 503, {"error": self._budget_spent()}
+            data, cost = self.claude(body["messages"], body["max_tokens"])
+        except ClaudeError as e:
+            # A refusal or a cut-off answer is still billed: count it against the budget.
+            self.spend.add(e.cost_usd, e.usage)
+            extra = record_fields(e.usage, e.cost_usd) if e.usage else {}
+            self.store.model_call_update(call_id, ended=time.time(), status="error", error=str(e)[:300], **extra)
+            return 502, {"error": f"Claude: {e}"[:300]}
+        except Exception as e:  # a bug in the stand-in or the SDK: still the agent's lost turn, not the hub's
+            self.store.model_call_update(call_id, ended=time.time(), status="error", error=f"{type(e).__name__}"[:300])
+            return 502, {"error": f"Claude call failed: {type(e).__name__}"}
+        finally:
+            self._release()
+        usage = data.get("usage") or {}
+        self.spend.add(cost, usage.get("claude"))
+        ended = time.time()
+        self.store.model_call_update(call_id, ended=ended, status="ok", prompt_tokens=usage.get("prompt_tokens"),
+                                     completion_tokens=usage.get("completion_tokens"),
+                                     **record_fields(usage.get("claude") or {}, cost))
+        return 200, {"response": data, "queued_ms": int((started - queued) * 1000), "run_ms": int((ended - started) * 1000)}
+
+    def spend_view(self) -> Optional[Dict[str, Any]]:
+        if self.claude is None:
+            return None
+        return {"model": self.cfg.name, "spent_usd": round(self.spend.spent_usd, 4), "budget_usd": self.spend.budget_usd,
+                "unpriced_calls": self.spend.unpriced_calls}
 
 
 # ----------------------------------------------------------------------- facts
@@ -496,6 +555,9 @@ class _Handler(BaseHTTPRequestHandler):
         elif url.path == "/state":
             st = self.hub.channel.state()
             st["model_waiting"] = self.hub.models.waiting()
+            spend = self.hub.models.spend_view()
+            if spend is not None and who in (PERSON, "console"):
+                st["model_spend"] = spend
             st["down_spans"] = self.hub.down_spans()
             self._send(200, st)
         elif url.path.startswith("/facts/"):

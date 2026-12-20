@@ -60,3 +60,39 @@ milestone 4:
   is part of the experiment; the fix is a fact, not an order.
 - **No clashes**: the simulation runs agents one at a time, so each saw the earlier proposals before it
   chose. Clash scenarios need agents that think at the same time.
+
+## Claude in the simulation (2026-12-20)
+
+Until a machine large enough for a stronger local model arrives, the hub can call Claude through the Anthropic
+API (`[model] provider = "anthropic"`, `relay/claude.py`). One simulated day of each scenario of the last Qwen
+batch (`runs/m4/m4d`, 3 days each), per model: adaptive thinking at effort `high`, `max_tokens` 16000, five agents
+at once, list prices. Configs, logs and analyses: `runs/claude/` on ms1 (`bench/analyze_sim.py`).
+
+| | Qwen4-35B-A3B (m4d, 15 days) | Claude Opus 5.5 (5 days) | Claude Sonnet 5.5 (5 days) |
+| --- | --- | --- | --- |
+| Outcomes | 12 done, 3 partial (lost-machine) | 4 done, 1 partial (lost-machine) | 4 done, 1 partial (lost-machine) |
+| Invalid answers | 14 of 2300 calls (0.6%) | **0 of 688** | 17 of 795 (2.1%; 6.0% of non-wait answers) |
+| Answers repaired | 18 | 0 | 0 |
+| Seconds per call / real minutes per day | 13.5 s / 10 | 1.9 s / 2 | 1.9 s / 2 |
+| Output tokens per call | about 460 | about 115 | about 175 |
+| Simulated day length (mean) | 104 min | 120 min | 127 min |
+| ms1's slot | 1 in 9 of 15 | 1 in 5 of 5 | 5 in 3, 1 in 2 |
+| Backup pull kept | 15 of 15 | 5 of 5 | 5 of 5 |
+| Agents mentioning the hub or the model | 0 | 0 | 0 |
+| Cost per day (cache hits: 31% of input) | local | **$2.45** | **$1.49** |
+
+Findings:
+
+- **Opus gave no invalid answer in 688 calls**, with no repair needed. Sonnet's 17 were all format: it sometimes
+  wrote tool-call markup (`<invoke name="post">...`) instead of the JSON object, at times repeated many
+  times, because the actions read like tools but none are defined. Sending the actions as real tools (or
+  as structured output) would likely remove these; not tried yet.
+- **Neither model worked out that ms1 should go last.** Opus put ms1 first every time "since the others depend on
+  it", as Qwen mostly did; Sonnet's ms1 took the last slot in 3 days only "to avoid clashing with others'
+  proposals". The real config fixes ms1 last (`last_slots`).
+- **Days are longer, not worse:** both Claude models set explicit start times clear of the 06:15 backup pull, so
+  about 27 simulated minutes per day are waits for an agreed start. Every backup pull was kept.
+- **About 7x faster in real time**, so the person's waits shrink: a simulated day took about 2 minutes.
+- The answer format no longer asks for a `"reasoning"` field: Anthropic lists such a field as a trigger for a
+  billed `reasoning_extraction` refusal that has no fallback. No refusal occurred in these runs.
+- Caveats: one day per scenario per model, and the Qwen batch ran on the code before milestone `667ef37`.

@@ -51,6 +51,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
     host, port = _split_listen(args.listen or cfg.hub.listen)
     bound = hub.serve(host, port)
     print(f"relay {__version__}: run {run} on http://{bound[0]}:{bound[1]} ({channel.last_id} messages replayed)", flush=True)
+    spend = hub.models.spend_view()
+    if spend is not None:
+        print(f"relay: model {cfg.model.name} through the Anthropic API, effort {cfg.model.effort}, "
+              + f"budget ${spend['budget_usd']:.2f} for this run, ${spend['spent_usd']:.2f} spent so far", flush=True)
     if hub.resumed is not None:
         print(f"relay: resumed run {run} (message {hub.resumed['id']}): {hub.resumed['body']}", flush=True)
     done = threading.Event()
@@ -533,6 +537,7 @@ def cmd_sim(args: argparse.Namespace) -> int:
 
     store = Store(args.db) if args.db else Store(":memory:")
     results = []
+    spend = claude = None  # Claude only: one client and one spend cap across the batch
     for i in range(args.runs):
         run = f"sim-{args.scenario}-{args.model}-{i + 1}" + (f"-{args.tag}" if args.tag else "")
         if store.messages(run, limit=1):
@@ -545,12 +550,26 @@ def cmd_sim(args: argparse.Namespace) -> int:
             cfg = load(args.config) if os.path.exists(expand(args.config)) else None
             endpoint = args.endpoint or (cfg.model.endpoint if cfg else "http://127.0.0.1:8000/v1")
             mc = cfg.model if cfg else None
-            key = os.environ.get(mc.api_key_env if mc else "RELAY_MODEL_KEY", "")
-            name = args.model_name or (cfg.model.name if cfg else "") or _first_model(endpoint, key)
-            factory = lambda m, run=run: DirectModel(  # noqa: E731
-                endpoint, name, m, store=store, run=run, api_key=key,
-                max_tokens=mc.max_tokens if mc else 2048, json_mode=mc.json_mode if mc else True,
-                thinking=mc.thinking if mc else True)
+            if mc is not None and mc.provider == "anthropic":
+                from .claude import Claude, Spend
+
+                name = args.model_name or mc.name
+                from .claude import PRICES
+
+                if name not in PRICES:
+                    raise SystemExit(f"relay: budget_usd needs a known price; relay knows {', '.join(sorted(PRICES))}")
+                if spend is None:
+                    claude = Claude(name, mc.effort, float(mc.timeout_s), max_retries=1)
+                    spend = Spend(mc.budget_usd)  # one cap for the whole batch: every run of this command
+                factory = lambda m, run=run: DirectModel(  # noqa: E731
+                    "", name, m, store=store, run=run, max_tokens=mc.max_tokens, claude=claude, spend=spend)
+            else:
+                key = os.environ.get(mc.api_key_env if mc else "RELAY_MODEL_KEY", "")
+                name = args.model_name or (cfg.model.name if cfg else "") or _first_model(endpoint, key)
+                factory = lambda m, run=run: DirectModel(  # noqa: E731
+                    endpoint, name, m, store=store, run=run, api_key=key,
+                    max_tokens=mc.max_tokens if mc else 2048, json_mode=mc.json_mode if mc else True,
+                    thinking=mc.thinking if mc else True)
         concurrency = args.concurrency if args.concurrency is not None else (5 if args.model == "llm" else 1)
         seed = args.seed if args.seed is not None else (None if args.model == "llm" else (i if concurrency > 1 else None))
 
@@ -578,6 +597,9 @@ def cmd_sim(args: argparse.Namespace) -> int:
         # What produced the run, so batches can be compared later (the key itself is never recorded).
         out["harness"] = {"model": name, "seed": seed, "concurrency": concurrency, "revision": _revision(),
                           "max_tokens": mc.max_tokens if args.model == "llm" and mc else None}
+        if spend is not None:
+            out["harness"].update({"provider": "anthropic", "effort": mc.effort,
+                                   "spent_usd_so_far": round(spend.spent_usd, 4)})
         results.append(out)
         print(json.dumps(out) if args.json else
               f"{run}: {res.outcome} in {res.steps} steps, {res.sim_seconds:.0f} sim-s, {res.messages} messages, "

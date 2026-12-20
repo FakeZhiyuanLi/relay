@@ -107,6 +107,10 @@ class Service:
 
 @dataclass
 class ModelCfg:
+    # "openai": an OpenAI-compatible server (oMLX on ms1) at endpoint. "anthropic": Claude through the Messages
+    # API (relay/claude.py); endpoint, api_key_env, thinking and json_mode are then unused, and the hub runs
+    # from the venv (Python 3.10+, the anthropic package).
+    provider: str = "openai"
     endpoint: str = "http://127.0.0.1:8000/v1"
     name: str = ""
     concurrency: int = 2
@@ -117,6 +121,10 @@ class ModelCfg:
     thinking: bool = True
     json_mode: bool = True
     max_tokens: int = 2048
+    # anthropic only. effort: how hard Claude thinks (adaptive thinking; its tokens count toward max_tokens).
+    # budget_usd: the hub refuses model calls once a run has cost this much at list price (0: no cap).
+    effort: str = "high"
+    budget_usd: float = 0.0
 
 
 @dataclass
@@ -304,6 +312,23 @@ def validate(cfg: Config) -> None:
         raise ConfigError("[console] reasoning must be one of " + ", ".join(REASONING_MODES))
     if cfg.model.concurrency < 1:
         raise ConfigError("[model] concurrency must be at least 1")
+    mc = cfg.model
+    if mc.provider not in ("openai", "anthropic"):
+        raise ConfigError('[model] provider must be "openai" or "anthropic"')
+    if mc.provider == "anthropic":
+        from .claude import EFFORTS, PRICES
+
+        if not mc.name:
+            raise ConfigError('[model] name is required with provider = "anthropic", e.g. "claude-opus-5-5"')
+        if mc.effort not in EFFORTS:
+            raise ConfigError("[model] effort must be one of " + ", ".join(EFFORTS))
+        if not isinstance(mc.max_tokens, int) or not (4096 <= mc.max_tokens <= 64000):
+            raise ConfigError("[model] max_tokens must be 4096 to 64000 with Claude: its thinking counts toward it")
+        # Any agent token can ask for model calls, so Claude always runs under a cap.
+        if not isinstance(mc.budget_usd, (int, float)) or isinstance(mc.budget_usd, bool) or not (0 < mc.budget_usd <= 1000):
+            raise ConfigError("[model] budget_usd (USD per run, more than 0, at most 1000) is required with Claude")
+        if mc.name not in PRICES:
+            raise ConfigError(f"[model] name: relay knows the prices of {', '.join(sorted(PRICES))}")
 
 
 def loads(text: str) -> Config:

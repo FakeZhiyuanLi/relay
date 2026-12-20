@@ -104,7 +104,7 @@ def parse_action(text: str) -> Dict[str, Any]:
     if extra:
         raise ActionError(
             "unknown top-level fields: " + ", ".join(extra)
-            + '; the answer has only "action", "args", "why" and "reasoning", and a message goes inside "args"'
+            + '; the answer has only "action", "args" and "why", and a message goes inside "args"'
         )
     if obj.get("action") not in ACTIONS + SERVICE_ACTIONS:
         hint = ""
@@ -822,11 +822,11 @@ A machine the person skipped is out of today's order (lost: skipped while down a
 skipped and comes back, post back; do not apply updates: they stay pending for the person.{self._fixed_line()}{self._jobs_line()}
 
 Answer with exactly one JSON object and nothing else:
-{{"action": "{'|'.join(self.allowed)}", "args": {{...}}, "why": "one short sentence", "reasoning": "brief"}}
+{{"action": "{'|'.join(self.allowed)}", "args": {{...}}, "why": "one short sentence"}}
 post: args is the message {{"type", "to": [machine names, "all" or "person"; never "channel"], "re": id or null, "body", "data"}}.
 For example: {{"action": "post", "args": {{"type": "agree", "to": ["all"], "re": null, "body": "I agree to version 3.",
-"data": {{"version": 3}}}}, "why": "Every machine holds a slot.", "reasoning": "brief"}}. No wrapper around the message;
-"why" and "reasoning" stay outside args.
+"data": {{"version": 3}}}}, "why": "Every machine holds a slot."}}. No wrapper around the message;
+"why" stays outside args.
 agree means "I accept schedule version N exactly as it stands"; to back someone's objection, post evidence re it.
 object and evidence reply with re, or name data.machine or data.version instead. A note changes no schedule:
 to agree post agree, to object post object, to move your slot propose with data.move true.

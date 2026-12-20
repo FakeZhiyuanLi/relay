@@ -71,6 +71,12 @@ CREATE TABLE IF NOT EXISTS alive (
 # so a log from before it opens as it is and has no heartbeat (the resume then counts from the last message).
 
 
+# Claude only: the model that answered (a fallback may differ from the one asked), the cached input tokens,
+# and the call's list-price cost in USD. NULL for oMLX calls.
+MODEL_CALL_COLUMNS = (("model", "TEXT"), ("cache_read_tokens", "INTEGER"), ("cache_write_tokens", "INTEGER"),
+                      ("cost_usd", "REAL"))
+
+
 class Store:
     def __init__(self, path: str) -> None:
         if path != ":memory:":
@@ -85,6 +91,11 @@ class Store:
             self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.executescript(SCHEMA)
+        # Columns added after the first logs were written (Claude as the model): add them to an older log.
+        have = {r[1] for r in self._db.execute("PRAGMA table_info(model_calls)").fetchall()}
+        for col, kind in MODEL_CALL_COLUMNS:
+            if col not in have:
+                self._db.execute(f"ALTER TABLE model_calls ADD COLUMN {col} {kind}")
 
     def close(self) -> None:
         with self._lock:
@@ -215,7 +226,8 @@ class Store:
             return int(cur.lastrowid)
 
     def model_call_update(self, call_id: int, **fields: Any) -> None:
-        allowed = {"started", "ended", "prompt_tokens", "completion_tokens", "status", "error"}
+        allowed = {"started", "ended", "prompt_tokens", "completion_tokens", "status", "error"} | {
+            c for c, _ in MODEL_CALL_COLUMNS}
         keys = [k for k in fields if k in allowed]
         if not keys:
             return
@@ -224,6 +236,12 @@ class Store:
                 "UPDATE model_calls SET " + ", ".join(f"{k} = ?" for k in keys) + " WHERE id = ?",
                 [fields[k] for k in keys] + [call_id],
             )
+
+    def model_cost_usd(self, run: str) -> float:
+        """What the run's model calls cost so far (Claude only; 0 for oMLX), so a restarted hub keeps its budget."""
+        with self._lock:
+            row = self._db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM model_calls WHERE run = ?", (run,)).fetchone()
+        return float(row[0])
 
     def model_calls(self, run: str) -> List[Dict[str, Any]]:
         with self._lock:

@@ -57,7 +57,13 @@ class DirectModel:
         timeout_s: float = 600.0,
         api_key: Optional[str] = None,
         thinking: bool = True,
+        claude: Any = None,
+        spend: Any = None,
     ) -> None:
+        # claude: a relay.claude.Claude (provider = "anthropic"); endpoint, key, thinking and json_mode are then
+        # unused. spend: a relay.claude.Spend shared by the run's agents; past its budget calls fail.
+        self.claude = claude
+        self.spend = spend
         self.endpoint = endpoint.rstrip("/") + "/chat/completions"
         self.name = name
         self.agent = agent
@@ -71,6 +77,8 @@ class DirectModel:
         self.thinking = thinking
 
     def __call__(self, messages: List[Dict[str, str]], ctx: Dict[str, Any]) -> str:
+        if self.claude is not None:
+            return self._call_claude(messages)
         body: Dict[str, Any] = {
             "model": self.name,
             "messages": messages,
@@ -103,5 +111,36 @@ class DirectModel:
             self.store.model_call_update(
                 call_id, ended=time.time(), status="ok",
                 prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+            )
+        return _content(data)
+
+    def _call_claude(self, messages: List[Dict[str, str]]) -> str:
+        if self.spend is not None and self.spend.exhausted():
+            raise ModelError(f"the simulation's model budget (${self.spend.budget_usd:.2f}) is spent")
+        t0 = time.time()
+        call_id = self.store.model_call_start(self.run, self.agent, 1, t0) if self.store else None
+        if call_id is not None:
+            self.store.model_call_update(call_id, started=t0, status="running")
+        from .claude import record_fields  # noqa: PLC0415
+
+        try:
+            data, cost = self.claude(messages, self.max_tokens)
+        except Exception as e:
+            billed = float(getattr(e, "cost_usd", 0.0) or 0.0)  # a refusal or a cut-off answer is still billed
+            usage_e = getattr(e, "usage", None) or {}
+            if self.spend is not None:
+                self.spend.add(billed, usage_e)
+            if call_id is not None:
+                self.store.model_call_update(call_id, ended=time.time(), status="error", error=str(e)[:300],
+                                             **(record_fields(usage_e, billed) if usage_e else {}))
+            raise ModelError(f"{type(e).__name__}: {e}"[:500]) from e
+        usage = data.get("usage") or {}
+        if self.spend is not None:
+            self.spend.add(cost, usage.get("claude"))
+        if call_id is not None:
+            self.store.model_call_update(
+                call_id, ended=time.time(), status="ok",
+                prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+                **record_fields(usage.get("claude") or {}, cost),
             )
         return _content(data)

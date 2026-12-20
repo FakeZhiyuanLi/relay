@@ -36,7 +36,9 @@ command. One LabMon note per run is planned; until relay writes it, the person a
 - **Agents talk only through the channel**, so the log is the whole story.
 - **Each agent acts only on its own machine**, through an allowlist.
 - **One action per model turn**, as JSON checked against a schema.
-- **No dependencies:** Python 3.9+ standard library, SQLite and plain HTTP.
+- **No dependencies:** Python 3.9+ standard library, SQLite and plain HTTP. The one exception is optional:
+  with `[model] provider = "anthropic"` the hub (and `relay sim`) call Claude through the `anthropic`
+  package, from a Python 3.10+ venv; the agents stay standard-library only.
 - **The same code runs for real and in simulation:** actions go through a driver.
 
 ## Running it
@@ -47,6 +49,15 @@ python3 -m relay sim --scenario rsync-break        # a simulated patch day, scri
 python3 -m relay --config relay.toml sim --scenario clean --model llm   # the same with the model
 python3 -m relay sim --scenario stubborn --report reports/   # also write the run's report page
 python3 -m relay --config relay.toml serve      # the hub; the console is at /console#token=<console token>
+```
+
+With Claude as the model (see the commented `[model]` section in `relay.example.toml`):
+
+```sh
+/opt/homebrew/bin/python3.11 -m venv .venv && .venv/bin/pip install anthropic   # once, on the hub machine
+ant auth login --no-browser                                                     # once: your Console sign-in
+.venv/bin/python -m relay --config relay-claude.toml sim --scenario clean --model llm --runs 3
+.venv/bin/python -m relay --config relay-claude.toml serve
 ```
 
 Scenarios: `clean`, `backup-window`, `rsync-break`, `slot-clash`, `stale-status`, `crash-mid-reboot`,
