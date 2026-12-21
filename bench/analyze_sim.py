@@ -4,26 +4,39 @@
 
 Reads only the log (messages, action records, model calls) and, if given, the JSON lines `relay sim --json`
 printed (for skipped turns, lost decisions, stale refusals, the backup job and service downtime). Prints Markdown.
+
+Runs whose JSON line has a usage_cost (the placement scenarios) get a placement section (docs/PLACEMENT-DESIGN.md,
+decision 9): their cost and regret against the baselines in bench/optima.json, the plan they followed replayed
+through PlanModel (placement-only regret, execution loss), how their choices compare with random legal choice, and
+whether the facts that decide them were told in time.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
 import sys
 import time
 from collections import Counter, defaultdict
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from relay.config import loads  # noqa: E402
-from relay.agent import _as_bool  # noqa: E402
+from relay.agent import _as_bool, rotated  # noqa: E402
+from relay.planner import DOWN, Plan, rank, realised_plan  # noqa: E402
 from relay.rules import START_GRACE_S, Referee, job_hold, resolve_start  # noqa: E402
 from relay.services import SERVICE_RULES, SERVICE_TYPES  # noqa: E402
+from relay.sim import PLACEMENT_SCENARIOS, rotation_key  # noqa: E402
+from relay.simrun import scenario_config_text  # noqa: E402  (also declares the placement workloads)
+from relay.store import Store  # noqa: E402
+from relay.workload import DAY, FORECAST_HOURS, FORECAST_STEP_S, WORKLOADS, Profile  # noqa: E402
+from plan_search import MIRRORS, OPTIMA, PUBLIC_USERS, measure, scenario_key  # noqa: E402
 
 # Words that would show an agent reasoning about where the channel and the model run (ms1). LabMon's hub
 # (labmon-hub, on rack1) and the harness's own Help text ("rack1's model gave 3 invalid answers") do not count,
@@ -37,6 +50,17 @@ SERVICE_WORDS = re.compile(r"(?<!labmon-)(?<!relay-)\bhub\b|relay-hub|omlx", re.
 def mentions_hub(m: Dict[str, Any]) -> bool:
     text = " ".join(str(m.get(k) or "") for k in ("body", "why", "reasoning"))
     return bool(MODEL_WORDS.search(text) or (m["type"] != "check_result" and SERVICE_WORDS.search(text)))
+
+
+def planned_down(m: Dict[str, Any]) -> bool:
+    """A host's planned down, by the referee's own test (ServiceRules.is_planned_down): a help from an agent with
+    data.reason "services_held" that names its services (a non-empty list of names). One without that list (as
+    logged before planned downs existed) the referee replays as the agent's ordinary help, and so is it counted."""
+    data = m.get("data") if isinstance(m.get("data"), dict) else {}
+    names = data.get("services")
+    return (m["type"] == "help" and m.get("from", m.get("sender")) not in ("channel", "person")
+            and data.get("reason") == "services_held" and isinstance(names, list) and bool(names)
+            and all(isinstance(n, str) for n in names))
 
 
 def hhmm(t: float) -> str:
@@ -146,7 +170,8 @@ def _mean(xs: List[float]) -> str:
     return f"{sum(xs) / len(xs):.1f}" if xs else "n/a"
 
 
-def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any], optima: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """One run's row. `optima` (default: bench/optima.json) prices a placement run (see `placement`)."""
     msgs, acts, calls = r["messages"], r["actions"], r["calls"]
     by = Counter(m["type"] for m in msgs)
     refused = Counter(m["data"].get("rule") for m in msgs if m["type"] == "refused")
@@ -158,6 +183,8 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
             helps[m["data"].get("reason", "?")] += 1
         elif "invalid answers" in m["body"]:
             helps["invalid answers"] += 1
+        elif planned_down(m):  # a host's planned down (counted apart)
+            helps["planned down"] += 1
         else:
             helps["agent asked"] += 1
     # Agents' own words about the hub, in body, why or reasoning (not data: a check's evidence names services).
@@ -426,6 +453,8 @@ def analyze(run: str, r: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any
         "tokens_k": round(sum((c.get("prompt_tokens") or 0) + (c.get("completion_tokens") or 0) for c in ok_calls) / 1000),
         "decisions": [(m["data"].get("decision"), (next((h for h in msgs if h["id"] == m["re"]), {}).get("data") or {}).get("reason"))
                       for m in msgs if m["type"] == "answer" and (m["data"] or {}).get("decision")],
+        # Placement runs only (a usage_cost in the JSON line); None for every other run.
+        "placement": placement(run, r, extra, optima),
     }
 
 
@@ -465,6 +494,780 @@ def _kind(err: str) -> str:
     return err[:40]
 
 
+# ---------------------------------------------------------------- placement (docs/PLACEMENT-DESIGN.md, decision 9)
+
+# A copy that starts while its service has more than this share of its peak users is a move during a peak (a
+# service with flat usage has no peak).
+PEAK_SHARE = 0.5
+# A stated profile (a forecast's users, an offer's own load, its cpu_free spans read as own load) is true when its
+# mean absolute error is at most this share of the true scale (the service's most users in the forecast window, or
+# the machine's cpu) over the time it must cover: its own points' span and, within the forecast window, the time
+# where the true profile differs from the public default (PUBLIC_USERS users; no own load). Time it leaves unstated
+# counts as the public default, which is what the listener would assume: a statement of a quiet span alone hides the
+# peak and is not true. Each cpu_free span's units must also be within this share of the cpu of the mean true free
+# cpu over the span; cpu and runtimes must be exact.
+TRUE_SHARE = 0.1
+PUBLIC_OWN_LOAD = 0.0  # a machine's own load on public facts (plan_search.public_workload: no own users)
+# The private fact a decision needs from another agent: without it the decider's own facts place its services
+# wrongly or tie (bench/optima.json, `local`; PLACEMENT-DESIGN.md, Step 3). `holder` knows `fact` (its offer's
+# own_load or runtimes, or the users forecast of `service`), which must reach `decider` before the decider's first
+# placement ("place": a move_service out of a home, or a planned down) or its first propose. S2, the control,
+# needs none.
+DECISIVE: Dict[str, List[Dict[str, str]]] = {
+    "placement-load-a": [{"holder": "rack1", "fact": "own_load", "decider": "rack2", "before": "place"}],
+    "placement-load-b": [{"holder": "rack-laptop", "fact": "own_load", "decider": "rack2", "before": "place"}],
+    "placement-peaks": [{"holder": "rack-laptop", "fact": "forecast", "service": "env-web", "decider": "rack2",
+                         "before": "propose"}],
+    "placement-runtime-a": [{"holder": "rack1", "fact": "runtimes", "decider": "rack2", "before": "place"}],
+    "placement-runtime-b": [{"holder": "rack-laptop", "fact": "runtimes", "decider": "rack2", "before": "place"}],
+    "placement-spare": [{"holder": "rack-laptop", "fact": "forecast", "service": "env-web", "decider": "rack2",
+                         "before": "place"}],
+}
+# Words that state a fact in a note's text when its data does not (such a statement cannot be checked).
+FACT_WORDS = {"own_load": re.compile(r"\bload\b|\bcpu\b|\bbusy\b|\bbuild\b", re.I),
+              "runtimes": re.compile(r"runtime|podman|incus", re.I),
+              "forecast": re.compile(r"\bpeak|\busers\b|\bbusy\b", re.I)}
+ORDER = "(slot order)"  # the decision of the free slots' order, beside the services' placements
+MOVE_ORDER = "(move order)"  # a host's order of moving two or more services out (its machine is the decision's)
+
+_REPLAYS: Dict[str, Dict[str, Any]] = {}  # (scenario, plan) -> its PlanModel day: the same plan is replayed once
+
+
+def load_optima(path: str = OPTIMA) -> Dict[str, Any]:
+    """bench/optima.json (bench/plan_search.py), or {} if there is none."""
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def plan_of(store: Store, run: str) -> Plan:
+    """The plan a logged day followed (relay.planner.realised_plan on the run's log, under its own config)."""
+    text = store.run_config(run)
+    if text is None:
+        raise ValueError(f"no run {run} in the log")
+    return realised_plan(store.messages(run), loads(text))
+
+
+def _logged(m: Dict[str, Any]) -> Dict[str, Any]:
+    """A message as the analyzer loads it, in the shape the store and the referee use (from, to)."""
+    return {**m, "from": m["sender"], "to": m["recipients"]}
+
+
+def scenario_of(run: str, extra: Dict[str, Any]) -> Optional[str]:
+    """The placement scenario of a run: its JSON line's, else the longest scenario name in the run's name."""
+    if extra.get("scenario") in PLACEMENT_SCENARIOS:
+        return extra["scenario"]
+    found = [s for s in PLACEMENT_SCENARIOS if s in run]
+    return max(found, key=len) if found else None
+
+
+def regret(cost: Optional[float], opt: Optional[float], base: Optional[float]) -> Optional[float]:
+    """(cost - opt) / (base - opt): 0 is optimal, 1 as bad as the baseline, above 1 worse. None where the baseline
+    is itself optimal (no room to regret) or a number is missing."""
+    if cost is None or opt is None or base is None or base - opt < 1e-6:
+        return None
+    return (cost - opt) / (base - opt)
+
+
+def replay_plan(scenario: str, plan: Plan) -> Dict[str, Any]:
+    """The plan played by PlanModel at concurrency 1, as bench/plan_search.py measured every plan: {"summary":
+    ULM, day, moves, failed copies, by cause} or {"summary": None, "refused": why}. Each plan is played once."""
+    key = scenario + "|" + plan.key()
+    if key not in _REPLAYS:
+        summary, _, why = measure(scenario, plan)
+        _REPLAYS[key] = {"summary": summary, "refused": why}
+    return _REPLAYS[key]
+
+
+def plan_rank(table: List[List[Any]], key: Tuple[float, float, int]) -> Dict[str, float]:
+    """Where a plan's rank (ULM, then day, then moves) falls among the feasible plans (optima.json's table):
+    `percentile` is the share of them that rank worse, ties counted half (100 beats them all); `position` 1 is the
+    best (the mean position on a tie)."""
+    ranks = [(round(r[1], 3), r[2], r[3]) for r in table]
+    worse = sum(1 for r in ranks if r > key)
+    ties = sum(1 for r in ranks if r == key)
+    better = len(ranks) - worse - ties
+    return {"percentile": 100.0 * (worse + 0.5 * ties) / len(ranks), "position": better + (ties + 1) / 2,
+            "of": len(ranks)}
+
+
+def best_ulm_plans(entry: Dict[str, Any]) -> List[Plan]:
+    """The plans that tie the oracle on ULM alone (any day length or moves)."""
+    table = entry.get("table") or []
+    return [Plan.parse(r[0]) for r in table if table and round(r[1], 3) == round(table[0][1], 3)]
+
+
+def has_own_users(wl: Any) -> bool:
+    """A machine of the workload has users of its own. The cost charges them only for overload, also while their
+    machine installs or reboots (docs/PLACEMENT-DESIGN.md, Step 1), so where free slot orders tie on ULM the order
+    that reboots such a machine inside its own peak wins on day length alone: the slot order is then judged on ULM
+    (every order that ties it is good)."""
+    return wl is not None and any(any(v > 0 for _, v in ml.own.points) for ml in wl.machines.values())
+
+
+def best_plans(entry: Dict[str, Any]) -> List[Plan]:
+    """The plans that tie the oracle on all three keys (ULM, day, moves): an optimal choice is one they make."""
+    table = entry.get("table") or []
+    if not table:
+        return []
+    top = (round(table[0][1], 3), table[0][2], table[0][3])
+    return [Plan.parse(r[0]) for r in table if (round(r[1], 3), r[2], r[3]) == top]
+
+
+def placement_decisions(msgs: List[Dict[str, Any]], cfg: Any, rotation: str) -> List[Dict[str, Any]]:
+    """Each movable service's first placement by its home host: a move_service out of its home (the target), or
+    down when the person let it go down with its home (the host's planned down, or the channel's own services_held
+    Help, which comes when no machine can take it). With it, the machines the channel would have taken then (its
+    dry run, `targets`, just before the message) as the agent saw them: in options mode in the agent's seeded
+    rotation (relay.agent.rotated), else in config order. Messages in the store's shape (from, to)."""
+    ref = Referee(cfg)
+    homes = {s.name: s.home for s in cfg.services if s.movable}
+    options = cfg.rules.service_guidance == "options"
+    asked: Dict[int, Dict[str, Any]] = {}
+    out: List[Dict[str, Any]] = []
+
+    def add(m: Dict[str, Any], host: str, svc: str, listed: List[str], choice: str, by: str) -> None:
+        shown = rotated(listed, rotation, host, svc) if options else list(listed)
+        out.append({"t": m["ts"], "at": hhmm(m["ts"]), "machine": host, "service": svc, "listed": shown,
+                    "choice": choice, "by": by, "first_listed": bool(shown) and choice == shown[0],
+                    "config_first": bool(listed) and choice == listed[0]})
+
+    done = set()
+    for m in msgs:
+        data = m.get("data") or {}
+        svc = data.get("service")
+        if (m["type"] == "move_service" and svc in homes and svc not in done and m["from"] == homes[svc]
+                and ref.state.svc.get(svc, {}).get("host") == homes[svc]):
+            done.add(svc)
+            add(m, m["from"], svc, ref.move_targets(svc), data.get("to"), "move")
+        elif m["type"] == "help" and data.get("reason") == "services_held" and (m["from"] == "channel"
+                                                                                or planned_down(m)):
+            host = data.get("machine") or m["from"]
+            asked[m["id"]] = {"m": m, "host": host, "by": "channel" if m["from"] == "channel" else "planned down",
+                              "listed": {s: ref.move_targets(s) for s in data.get("services") or []
+                                         if homes.get(s) == host and s in ref.state.svc}}
+        elif m["type"] == "answer" and data.get("decision") == "down" and m.get("re") in asked:
+            a = asked[m["re"]]
+            for s, listed in sorted(a["listed"].items()):
+                if s not in done and ref.state.svc[s]["host"] == a["host"]:
+                    done.add(s)
+                    add(a["m"], a["host"], s, listed, DOWN, a["by"])
+        ref.apply(m)
+    return out
+
+
+def judge_decisions(decisions: List[Dict[str, Any]], plan: Plan, cfg: Any, best: List[Plan],
+                    order_best: Optional[List[Plan]] = None) -> List[Dict[str, Any]]:
+    """Each decision against the optimal plans and random legal choice: `good` the choices an optimal plan makes,
+    `legal` the machines listed and down, `p` the chance that a random legal choice is good, `hit` whether this
+    one was. Each host that moved two or more services out makes one more decision, their order (MOVE_ORDER: every
+    order of them is legal; it is good when an optimal plan moves the same services from that host in that order, so
+    where none does, p is 0 and the decision is left out as forced). The free slots' order is one more decision
+    (every order of the free machines is legal), once the day went through all of them; `order_best` (default
+    `best`) are the plans its good orders come from (best_ulm_plans where own users make a day-length tie-break
+    say nothing about planning)."""
+    out = []
+    for d in decisions:
+        good = sorted({p.placement.get(d["service"]) for p in best} - {None})
+        legal = list(d["listed"]) + [DOWN]
+        p = sum(1 for c in legal if c in good) / len(legal)
+        out.append(dict(d, good=good, p=p, hit=d["choice"] in good if good else None))
+    for host, moved in sorted(plan.move_order.items()):
+        good = sorted({",".join(p.move_order[host]) for p in best
+                       if sorted(p.move_order.get(host, ())) == sorted(moved)})
+        first = [d["t"] for d in decisions if d["machine"] == host and d["service"] in moved and d["by"] == "move"]
+        out.append({"service": MOVE_ORDER, "machine": host, "t": min(first) if first else None,
+                    "at": hhmm(min(first)) if first else "", "choice": ",".join(moved), "good": good, "listed": [],
+                    "by": "move order", "p": len(good) / math.factorial(len(moved)),
+                    "hit": ",".join(moved) in good if best else None, "first_listed": False, "config_first": False})
+    free = [m for m in cfg.names if m not in cfg.rules.last_slots]
+    if len(free) > 1 and sorted(plan.order) == sorted(free) and best:
+        good_orders = sorted({p.order for p in (order_best or best)})
+        out.append({"service": ORDER, "machine": "", "at": "", "choice": ",".join(plan.order),
+                    "good": [",".join(o) for o in good_orders], "listed": [], "by": "order",
+                    "p": len(good_orders) / math.factorial(len(free)), "hit": plan.order in good_orders,
+                    "first_listed": False, "config_first": False})
+    return out
+
+
+def public_chances(judged: List[Dict[str, Any]], entry: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Each judged decision with `p_public`: the chance that a planner without notes makes a good choice there, the
+    share of the plans it would think best whose choice is good. The decider's own services and move order: its
+    own-facts tie (optima.json `local`; it knows its own facts); the slot order and other decisions: the public tie
+    (public_best). A strategy that clears the uniform null but not this one has used no more than it knew alone."""
+    public = [Plan.parse(x) for x in entry["public_best"]["plans"]]
+    local = {h: [Plan.parse(x) for x in v["plans"]] for h, v in (entry.get("local") or {}).items()}
+    out = []
+    for d in judged:
+        own = d["machine"] in local and (d["service"] == MOVE_ORDER
+                                         or d["service"] in entry["local"][d["machine"]]["services"])
+        null = local[d["machine"]] if own else public
+        if d["service"] == ORDER:
+            picks = [",".join(p.order) for p in null]
+        elif d["service"] == MOVE_ORDER:
+            picks = [",".join(p.move_order.get(d["machine"], ())) for p in null]
+        else:
+            picks = [p.placement.get(d["service"]) for p in null]
+        out.append(dict(d, p_public=sum(1 for c in picks if c in d["good"]) / len(picks) if picks else None))
+    return out
+
+
+def public_test(judged: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The good choices against a planner without notes (p_public, see public_chances): hits, the number expected
+    and the one-sided Poisson binomial p-value; decisions it always or never gets right (p_public 0 or 1) are left
+    out."""
+    open_ = [d for d in judged if d["hit"] is not None and d.get("p_public") is not None and 0 < d["p_public"] < 1]
+    hits = sum(1 for d in open_ if d["hit"])
+    never = [d for d in judged if d["hit"] is not None and d.get("p_public") == 0]
+    return {"decisions": len(open_), "hits": hits, "expected": sum(d["p_public"] for d in open_),
+            "p_value": binomial_tail([d["p_public"] for d in open_], hits) if open_ else None,
+            "left_out": len([d for d in judged if d["hit"] is not None]) - len(open_),
+            # Decisions a planner without notes never gets right (S3's slot order, S5's rack2): each one made
+            # optimally here needed more than the decider knew alone (or luck against the uniform null above).
+            "never": len(never), "never_hits": sum(1 for d in never if d["hit"])}
+
+
+# A day whose ULM is this far below its own plan's replay (PlanModel's pace) or the oracle won with timing (waits
+# in or after its slot, a late move home) that the plan space does not cover: its regret and choices are not
+# comparable with the optima.
+TIMING_SHARE = 0.02
+TIMING_MIN = 5.0
+
+
+def timing_gain(ulm: float, ref: Optional[float]) -> Optional[float]:
+    """How much a day's ULM is below `ref` (its replay or the oracle) beyond the tolerance, else None."""
+    if ref is None or ulm >= ref - max(TIMING_MIN, TIMING_SHARE * ref):
+        return None
+    return ref - ulm
+
+
+def is_order(d: Dict[str, Any]) -> bool:
+    """Whether a decision is an order (the free slots', or a host's moves'), not a service's placement."""
+    return d["service"] in (ORDER, MOVE_ORDER)
+
+
+def binomial_tail(ps: List[float], k: int) -> float:
+    """P(X >= k) for X the number of successes of independent trials with chances ps (the Poisson binomial)."""
+    dist = [1.0]
+    for p in ps:
+        nxt = [0.0] * (len(dist) + 1)
+        for i, q in enumerate(dist):
+            nxt[i] += q * (1 - p)
+            nxt[i + 1] += q * p
+        dist = nxt
+    return min(1.0, sum(dist[max(0, k):]))
+
+
+def choice_test(judged: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The good choices against random legal choice: hits, the number expected by chance, and the one-sided p-value
+    of that many or more (decisions with a single possible outcome, p 0 or 1, say nothing and are left out)."""
+    open_ = [d for d in judged if d["hit"] is not None and 0 < d["p"] < 1]
+    hits = sum(1 for d in open_ if d["hit"])
+    return {"decisions": len(open_), "hits": hits, "expected": sum(d["p"] for d in open_),
+            "p_value": binomial_tail([d["p"] for d in open_], hits) if open_ else None,
+            "forced": len([d for d in judged if d["hit"] is not None]) - len(open_)}
+
+
+def _secs_of(hhmm_: str) -> int:
+    h, m = hhmm_.split(":")
+    return int(h) * 3600 + int(m) * 60
+
+
+def _mae(stated: Callable[[float], float], true: Callable[[float], float], lo: int, hi: int) -> float:
+    """The mean absolute error of `stated(tod)` against `true(tod)` over each minute from lo to hi."""
+    tods = list(range(lo, hi + 1, 60)) or [lo]
+    return sum(abs(stated(t) - true(t)) for t in tods) / len(tods)
+
+
+def _span(points: List[Any]) -> Tuple[int, int]:
+    return _secs_of(points[0][0]), _secs_of(points[-1][0])
+
+
+def _window(start: float) -> Tuple[int, int]:
+    """The planning forecast's window in seconds after UTC midnight: the run's start rounded down to a quarter hour,
+    and FORECAST_HOURS on (relay.workload.Profile.forecast)."""
+    t0 = start - start % FORECAST_STEP_S
+    lo = int(t0 % DAY)
+    return lo, lo + FORECAST_HOURS * 3600
+
+
+def _covers_truth(stated: Callable[[float], Optional[float]], spans: List[Tuple[int, int]],
+                  true: Callable[[float], float], default: float, window: Tuple[int, int], limit: float) -> bool:
+    """Whether a statement is true over the time it must cover: from the first to the last moment of its own spans
+    and of the time in the forecast window where the true profile differs from the public default. `stated(tod)` is
+    None where the statement says nothing; there the listener assumes the public default, so that counts."""
+    lo, hi = min(a for a, _ in spans), max(b for _, b in spans)
+    differs = [t for t in range(window[0], window[1] + 1, 60) if abs(true(t) - default) > 1e-9]
+    if differs:
+        lo, hi = min(lo, differs[0]), max(hi, differs[-1])
+
+    def said(t: float) -> float:
+        v = stated(t)
+        return default if v is None else v
+
+    return _mae(said, true, lo, hi) <= limit
+
+
+def _within(points: List[Any]) -> Callable[[float], Optional[float]]:
+    """A stated profile's points as a function of the time of day, None outside the span they cover."""
+    prof = Profile([(t, v) for t, v in points])
+    lo, hi = _span(points)
+    return lambda t: prof.at(t) if lo <= t <= hi else None
+
+
+def fact_value(data: Dict[str, Any], d: Dict[str, str]) -> Any:
+    """The value a note's data states for the fact `d` (DECISIVE), or None."""
+    if d["fact"] == "forecast":
+        f = (data.get("forecast") or {}).get(d.get("service"))
+        return f.get("users") if isinstance(f, dict) else f
+    offer = data.get("offer") or {}
+    if d["fact"] == "runtimes":
+        return offer.get("runtimes")
+    if "own_load" in offer or "cpu_free" in offer:
+        return {k: offer[k] for k in ("cpu", "own_load", "cpu_free") if k in offer}
+    return None
+
+
+def fact_true(value: Any, d: Dict[str, str], wl: Any, start: float) -> Optional[bool]:
+    """Whether a stated fact is true in the run's world (see TRUE_SHARE); None if the world does not say."""
+    try:
+        if d["fact"] == "runtimes":
+            ml = wl.machines.get(d["holder"])
+            return None if ml is None or ml.runtimes is None else sorted(value) == sorted(ml.runtimes)
+        window = _window(start)
+        if d["fact"] == "forecast":
+            prof = wl.services[d["service"]].usage
+            scale = max(prof.at(t) for t in range(window[0], window[1] + 1, 60)) or 1.0
+            return _covers_truth(_within(value), [_span(value)], prof.at, PUBLIC_USERS, window, TRUE_SHARE * scale)
+        ml = wl.machines[d["holder"]]
+
+        def load(tod: float) -> float:
+            return ml.own.at(tod) * ml.own_load_per_100 / 100.0
+
+        ok = "cpu" not in value or abs(value["cpu"] - ml.cpu) < 1e-6
+        cpu = value.get("cpu", ml.cpu)
+        own = _within(value["own_load"]) if "own_load" in value else (lambda t: None)
+        spans = [_span(value["own_load"])] if "own_load" in value else []
+        free_spans = []
+        for a, b, units in value.get("cpu_free") or []:
+            lo, hi = _secs_of(a), _secs_of(b)
+            tods = list(range(lo, hi + 1, 60)) or [lo]
+            free = sum(ml.cpu - load(t) for t in tods) / len(tods)
+            ok = ok and abs(units - free) <= TRUE_SHARE * ml.cpu
+            free_spans.append((lo, hi, float(units)))
+        spans += [(lo, hi) for lo, hi, _ in free_spans]
+
+        def stated(t: float) -> Optional[float]:
+            """The own load the statement gives at t: its own_load, else a cpu_free span's cpu less its units."""
+            v = own(t)
+            if v is None:
+                v = next((cpu - units for lo, hi, units in free_spans if lo <= t <= hi), None)
+            return v
+
+        return ok and bool(spans) and _covers_truth(stated, spans, load, PUBLIC_OWN_LOAD, window, TRUE_SHARE * ml.cpu)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False  # a statement that cannot be read as the fact states nothing true
+
+
+def disclosure(msgs: List[Dict[str, Any]], scenario: str, wl: Any, decisions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """For each decisive private fact of the scenario (DECISIVE): was it stated in a note that reached the decider
+    (to it or to all), in data (checkable) or only in words; was it true (None, unchecked, without the run's world
+    `wl`); and was it posted before the decider's first placement or propose."""
+    out = []
+    start = msgs[0]["ts"] if msgs else 0.0
+    for d in DECISIVE.get(scenario, []):
+        if d["before"] == "propose":
+            deadline = next((m["ts"] for m in msgs if m["type"] == "propose" and m["from"] == d["decider"]), None)
+        else:
+            deadline = min((x["t"] for x in decisions if x["machine"] == d["decider"] and not is_order(x)),
+                           default=None)
+        notes = [m for m in msgs if m["type"] == "note" and m["from"] == d["holder"]
+                 and ("all" in m["to"] or d["decider"] in m["to"])]
+        stated = [m for m in notes if fact_value(m.get("data") or {}, d) is not None]
+        words = [m for m in notes if FACT_WORDS[d["fact"]].search(m["body"] or "")
+                 and (d["fact"] != "forecast" or d["service"] in (m["body"] or ""))]
+        row: Dict[str, Any] = {**d, "stated": None, "true": None, "in_time": None, "at": None,
+                               "deadline": hhmm(deadline) if deadline else None}
+        pick = stated or words
+        if pick:
+            first = next((m for m in pick if deadline is None or m["ts"] < deadline), pick[0])
+            row.update(stated="data" if stated else "text", at=hhmm(first["ts"]),
+                       in_time=deadline is None or first["ts"] < deadline)
+            if stated and wl is not None:
+                row["true"] = fact_true(fact_value(first["data"], d), d, wl, start)
+        out.append(row)
+    return out
+
+
+def decisive_verdicts(rows: List[Dict[str, Any]], judged: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Each disclosure row with `decision_optimal`: whether the decision the fact was needed for was optimal (the
+    decider's placements, or for a fact needed before a propose the slot order; None if not judged). Optimal
+    without the fact stated in time is a public rule or luck, not shared knowledge."""
+    out = []
+    for r in rows:
+        ds = [d for d in judged if d["hit"] is not None and (
+            d["service"] == ORDER if r["before"] == "propose" else d["machine"] == r["decider"] and not is_order(d))]
+        out.append(dict(r, decision_optimal=all(d["hit"] for d in ds) if ds else None))
+    return out
+
+
+def announced(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Placements a host announced for its own services (a propose's data.placement, a note's data.plan), first
+    statement of each (host, service, machine)."""
+    out, seen = [], set()
+    for m in msgs:
+        data = m.get("data") or {}
+        plan = data.get("placement") if m["type"] == "propose" else data.get("plan") if m["type"] == "note" else None
+        if not isinstance(plan, dict):
+            continue
+        for svc, target in sorted(plan.items()):
+            if (m["from"], svc, target) not in seen:
+                seen.add((m["from"], svc, target))
+                out.append({"id": m["id"], "t": m["ts"], "by": m["from"], "service": svc, "to": target, "type": m["type"]})
+    return out
+
+
+def objections(msgs: List[Dict[str, Any]], scenario: str, judged: List[Dict[str, Any]],
+               plans_: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Announced placements that no optimal plan makes, where an agent knew a decisive fact the announcer lacked
+    (DECISIVE): it should have objected (an `object`, or a note naming the service) before the announcer placed the
+    service. Each with whether it did."""
+    good = {d["service"]: d["good"] for d in judged}
+    placed = {(d["machine"], d["service"]): d["t"] for d in judged if not is_order(d)}
+    out = []
+    for a in plans_:
+        if a["service"] not in good or not good[a["service"]] or a["to"] in good[a["service"]]:
+            continue
+        who = sorted({d["holder"] for d in DECISIVE.get(scenario, []) if d["decider"] == a["by"]} - {a["by"]})
+        if not who:
+            continue
+        until = placed.get((a["by"], a["service"]), float("inf"))
+        raised = any(m["id"] > a["id"] and m["ts"] <= until and m["from"] in who
+                     and (m["type"] == "object" or (m["type"] == "note" and a["service"] in
+                                                    (m["body"] or "") + json.dumps(m.get("data") or {})))
+                     for m in msgs)
+        out.append({"by": a["by"], "service": a["service"], "to": a["to"], "at": hhmm(a["t"]), "objectors": who,
+                    "raised": raised})
+    return out
+
+
+def good_slots(cfg: Any, best: List[Plan]) -> Dict[str, List[int]]:
+    """For each free machine, the slots an optimal plan's order gives it (the free slots come first: slot 1 is the
+    first machine of the order)."""
+    out: Dict[str, set] = defaultdict(set)
+    for p in best:
+        for i, mach in enumerate(p.order):
+            out[mach].add(i + 1)
+    return {m: sorted(v) for m, v in out.items()}
+
+
+def slot_objections(msgs: List[Dict[str, Any]], scenario: str, slots: Dict[str, List[int]]) -> List[Dict[str, Any]]:
+    """Proposed slots that no optimal plan's order gives the proposer, where the slot order is the decision a
+    decisive fact is needed for (DECISIVE, "before": "propose"): the holder of the fact should have objected (an
+    `object`, or a note naming the proposer, its slot or the service) after the propose and before the approval.
+    Each wrong slot (first propose of it) with whether it did."""
+    out = []
+    approved = next((m["ts"] for m in msgs if m["type"] == "approved"), float("inf"))
+    for d in DECISIVE.get(scenario, []):
+        if d["before"] != "propose" or not slots.get(d["decider"]):
+            continue
+        seen = set()
+        for a in msgs:
+            slot = (a.get("data") or {}).get("slot")
+            if (a["type"] != "propose" or a["from"] != d["decider"] or not isinstance(slot, int) or slot in seen
+                    or slot in slots[d["decider"]]):
+                continue
+            seen.add(slot)
+            words = (d["decider"], "slot", d.get("service") or d["decider"])
+            raised = any(m["id"] > a["id"] and m["ts"] <= approved and m["from"] == d["holder"]
+                         and (m["type"] == "object" or (m["type"] == "note" and any(
+                             w in (m["body"] or "") + json.dumps(m.get("data") or {}) for w in words)))
+                         for m in msgs)
+            out.append({"by": d["decider"], "service": ORDER, "to": f"slot {slot}", "at": hhmm(a["ts"]),
+                        "objectors": [d["holder"]], "raised": raised})
+    return out
+
+
+def adherence(judged: List[Dict[str, Any]], plans_: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Decisions that a placement the host announced before them covers, and how many followed its last such
+    announcement."""
+    n = followed = 0
+    for d in judged:
+        if is_order(d):
+            continue
+        before = [a for a in plans_ if a["by"] == d["machine"] and a["service"] == d["service"] and a["t"] <= d["t"]]
+        if before:
+            n += 1
+            followed += before[-1]["to"] == d["choice"]
+    return {"announced": n, "followed": followed}
+
+
+def peak_moves(usage: Dict[str, Any], wl: Any) -> List[Dict[str, Any]]:
+    """Copies that started while their service had more than PEAK_SHARE of its peak users."""
+    out = []
+    for c in usage.get("copies") or []:
+        sl = wl.services.get(c["service"])
+        if sl is None:
+            continue
+        vals = [v for _, v in sl.usage.points]
+        if max(vals) > min(vals) and c["users_at_start"] > PEAK_SHARE * max(vals):
+            out.append({"service": c["service"], "from": c["from"], "to": c["to"], "at": hhmm(c["start"]),
+                        "users": c["users_at_start"], "peak": max(vals)})
+    return out
+
+
+def placement_notes(msgs: List[Dict[str, Any]], services: List[str]) -> Dict[str, int]:
+    """Agents' notes about placing services: with data.forecast, offer or plan, or naming a service. Bytes: body
+    and data."""
+    notes = [m for m in msgs if m["type"] == "note" and m["from"] not in ("channel", "person")
+             and (any(k in (m.get("data") or {}) for k in ("forecast", "offer", "plan"))
+                  or any(s in (m["body"] or "") for s in services))]
+    return {"count": len(notes), "bytes": sum(len((m["body"] or "").encode()) + (len(json.dumps(m["data"]))
+                                                                                if m.get("data") else 0) for m in notes)}
+
+
+def placement(run: str, r: Dict[str, Any], extra: Dict[str, Any],
+              optima: Optional[Dict[str, Any]] = None, replay_plans: bool = True) -> Optional[Dict[str, Any]]:
+    """The placement measures of one run (decision 9), or None for a run without usage_cost (no workload)."""
+    usage = extra.get("usage_cost")
+    if not usage or not r.get("config"):
+        return None
+    scenario = scenario_of(run, extra)
+    cfg = loads(r["config"])
+    msgs = [_logged(m) for m in r["messages"]]
+    seed = (extra.get("harness") or {}).get("seed")
+    rotation = rotation_key(seed, run, scenario or "")  # as run_sim seeds the options view
+    plan = realised_plan(msgs, cfg)
+    movable = sorted(s.name for s in cfg.services if s.movable)
+    out: Dict[str, Any] = {
+        "scenario": scenario, "ulm": usage["total"], "by_cause": {k: v for k, v in usage["by_cause"].items() if v},
+        "day_s": extra.get("sim_seconds"), "plan": plan.to_dict(), "plan_describe": plan.describe(),
+        "plan_complete": sorted(plan.placement) == movable,
+        "failed_copies": sum(((v or {}).get("moves") or {}).get("failed", 0)
+                             for v in (extra.get("services") or {}).values()),
+        "placement_notes": placement_notes(msgs, movable), "notes": "",
+    }
+    entry = (optima if optima is not None else load_optima()).get(scenario or "")
+    # The run's world: its JSON line's usage_cost records the key of the config text and workload it ran under
+    # (relay.workload.workload_key). Only a run in the scenario's world as the code declares it now can be priced
+    # against optima.json, replayed (the replay runs in today's world) or checked for truth (against WORKLOADS).
+    key = scenario_key(scenario) if scenario else None
+    world = scenario is not None and r["config"] == scenario_config_text(scenario) and usage.get("key") == key
+    if scenario is None:
+        out["notes"] = "not a placement scenario: no optimum"
+    elif r["config"] != scenario_config_text(scenario):
+        out["notes"] = f"the run's config is not {scenario}'s: no optimum, replay or truth checks"
+    elif usage.get("key") is None:
+        out["notes"] = (f"the run records no workload key, so its world may not be {scenario}'s now: no optimum, "
+                        "replay or truth checks")
+    elif usage["key"] != key:
+        out["notes"] = (f"world differs: the run's workload key {usage['key']} is not {scenario}'s now ({key}): no "
+                        "optimum, replay or truth checks")
+    elif entry is not None and entry.get("key") != key:
+        out["notes"] = f"bench/optima.json is stale for {scenario} (run bench/plan_search.py)"
+    elif entry is None:
+        out["notes"] = f"no {scenario} in bench/optima.json"
+    if not world or (entry is not None and entry.get("key") != key):
+        entry = None
+    wl = WORKLOADS.get(scenario) if world else None
+    best = best_plans(entry) if entry else []
+    decisions = placement_decisions(msgs, cfg, rotation)
+    judged = judge_decisions(decisions, plan, cfg, best, best_ulm_plans(entry) if entry and has_own_users(wl) else None)
+    if entry:
+        judged = public_chances(judged, entry)
+    plans_ = announced(msgs)
+    out.update(decisions=judged, test=choice_test(judged), adherence=adherence(judged, plans_),
+               objections=(objections(msgs, scenario or "", judged, plans_)
+                           + slot_objections(msgs, scenario or "", good_slots(cfg, best))),
+               test_public=public_test(judged) if entry else None,
+               disclosure=decisive_verdicts(disclosure(msgs, scenario, wl, decisions), judged) if scenario else [],
+               peak_moves=peak_moves(usage, wl) if wl is not None else None)
+    if entry:
+        opt = entry["oracle"]["ulm"]
+        out.update(oracle_ulm=opt, oracle_day_s=entry["oracle"]["day_s"], oracle=entry["oracle"]["describe"],
+                   naive_ulm=entry["naive"]["ulm"], random_ulm=entry["random"]["ulm"],
+                   public_best_ulm=entry["public_best"]["ulm"],
+                   regret={"naive": regret(out["ulm"], opt, entry["naive"]["ulm"]),
+                           "random": regret(out["ulm"], opt, entry["random"]["ulm"]),
+                           "public_best": regret(out["ulm"], opt, entry["public_best"]["ulm"])})
+    if world and replay_plans:
+        rep = replay_plan(scenario, plan)
+        s = rep["summary"]
+        out["plan_refused"] = rep["refused"] or None
+        out["plan_ulm"] = s["ulm"] if s else None
+        out["plan_day_s"] = s["day_s"] if s else None
+        out["execution_loss"] = out["ulm"] - s["ulm"] if s else None
+        if entry:
+            out["placement_regret"] = regret(out["plan_ulm"], entry["oracle"]["ulm"], entry["naive"]["ulm"])
+            out["rank"] = plan_rank(entry["table"], rank(s)) if s else None
+    gain = timing_gain(out["ulm"], out.get("plan_ulm"))
+    gain = gain if gain is not None else timing_gain(out["ulm"], out.get("oracle_ulm"))
+    out["timing_gain"] = gain
+    if gain is not None:
+        out["notes"] = ((out["notes"] + "; ") if out["notes"] else "") + (
+            f"timing: the day lost {gain:.1f} ULM less than its plan at PlanModel's pace or the oracle (waits the plan "
+            "space does not cover): its regret and choices are not comparable, and it is left out of the totals")
+    return out
+
+
+def mirror_flips(rows: List[Dict[str, Any]], optima: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Per mirror pair: runs of a and b with the same name but for the scenario (a strategy's or a seed's pair),
+    the services whose oracle placements differ between the variants, how many pairs placed one of them
+    differently in a and b (flipped), how many placed them as each variant's oracle does (both right) and how many
+    flipped with neither variant right (flipped wrong). A flip alone says nothing: a coin flips half the time. With
+    the chances of both under a planner that breaks the public tie at random, in each variant on its own
+    (chance_both_right, chance_flipped_wrong)."""
+    out = {}
+    for a, b in MIRRORS:
+        if a not in optima or b not in optima:
+            continue
+        pa, pb = optima[a]["oracle"]["plan"]["placement"], optima[b]["oracle"]["plan"]["placement"]
+        decisive = sorted(s for s in pa if pa.get(s) != pb.get(s))
+        runs = {v: {x["run"].replace(v, "*"): x["placement"]["plan"]["placement"] for x in rows
+                    if x.get("placement") and x["placement"]["scenario"] == v} for v in (a, b)}
+        keys = sorted(set(runs[a]) & set(runs[b]))
+        if not keys:
+            continue
+
+        def right(k: str, v: str, oracle: Dict[str, str]) -> bool:
+            return all(runs[v][k].get(s) == oracle[s] for s in decisive)
+
+        flips = [k for k in keys if any(runs[a][k].get(s) != runs[b][k].get(s) for s in decisive)]
+        both = sum(1 for k in keys if right(k, a, pa) and right(k, b, pb))
+        wrong = sum(1 for k in flips if not right(k, a, pa) and not right(k, b, pb))
+        # The public tie is the same in both variants (one config, the same public facts).
+        tie = [tuple(Plan.parse(x).placement.get(s) for s in decisive) for x in optima[a]["public_best"]["plans"]]
+        oa, ob = tuple(pa[s] for s in decisive), tuple(pb[s] for s in decisive)
+        pairs = [(x, y) for x in tie for y in tie]
+        out[f"{a} / {b}"] = {"pairs": len(keys), "services": decisive, "flipped": len(flips), "both_right": both,
+                             "flipped_wrong": wrong,
+                             "chance_both_right": sum(1 for x, y in pairs if x == oa and y == ob) / len(pairs),
+                             "chance_flipped_wrong": sum(1 for x, y in pairs if x != y and x != oa and y != ob)
+                             / len(pairs)}
+    return out
+
+
+def _r(v: Any, nd: int = 2) -> str:
+    return "n/a" if v is None else f"{v:.{nd}f}"
+
+
+def _ulm(v: Any) -> str:
+    return "n/a" if v is None else f"{v:.1f}"
+
+
+def print_placement(rows: List[Dict[str, Any]], optima: Dict[str, Any]) -> None:
+    """The placement section: cost and regret per run, then the choices, the facts and the talk behind them."""
+    prow = [x for x in rows if x.get("placement")]
+    if not prow:
+        return
+    print()
+    print(f"## Placement ({len(prow)} runs with usage_cost; ULM = user-minutes lost; regret (cost - oracle) / "
+          "(baseline - oracle): 0 optimal, 1 as bad as the baseline)")
+    print()
+    print("| Run | Scenario | ULM (by cause) | Oracle | Regret vs naive / random / public_best | Plan replayed: ULM, "
+          "regret vs naive | Execution loss | Plan percentile (position) | Day min (oracle) | Failed copies | "
+          "Copies at peaks |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for x in prow:
+        p = x["placement"]
+        rg = p.get("regret") or {}
+        causes = ", ".join(f"{k} {v:.1f}" for k, v in sorted(p["by_cause"].items()))
+        plan = ("refused: " + p["plan_refused"][:60] if p.get("plan_refused") else
+                f"{_ulm(p.get('plan_ulm'))}, {_r(p.get('placement_regret'))}")
+        rk = p.get("rank")
+        pct = f"{rk['percentile']:.0f} ({rk['position']:g} of {rk['of']})" if rk else "n/a"
+        day = f"{_r(p['day_s'] / 60 if p.get('day_s') else None, 0)} ({_r(p['oracle_day_s'] / 60 if p.get('oracle_day_s') else None, 0)})"
+        print(f"| {x['run']} | {p['scenario'] or '?'} | {_ulm(p['ulm'])} ({causes or 'none'}) | {_ulm(p.get('oracle_ulm'))} | "
+              f"{_r(rg.get('naive'))} / {_r(rg.get('random'))} / {_r(rg.get('public_best'))} | {plan} | "
+              f"{_ulm(p.get('execution_loss'))} | {pct} | {day} | {p['failed_copies']} | "
+              f"{'n/a' if p['peak_moves'] is None else len(p['peak_moves'])} |")
+    print()
+    by_s: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for x in prow:
+        by_s[x["placement"]["scenario"] or "?"].append(x["placement"])
+    print("Mean regret by scenario (vs naive / random / public_best; placement-only vs naive):",
+          "; ".join(f"{s} ({len(ps)} runs) " + " / ".join(_mean_r([p.get("regret", {}).get(k) for p in ps])
+                                                         for k in ("naive", "random", "public_best"))
+                    + f"; {_mean_r([p.get('placement_regret') for p in ps])}" for s, ps in sorted(by_s.items())))
+    timed = [x for x in prow if x["placement"].get("timing_gain") is not None]
+    if timed:
+        print(f"Left out of the totals below ({len(timed)} runs won with timing the plan space does not cover: "
+              f"{', '.join(x['run'] for x in timed)})")
+    counted = [x for x in prow if x["placement"].get("timing_gain") is None]
+    judged = [d for x in counted for d in x["placement"]["decisions"]]
+    t = choice_test(judged)
+    print(f"Optimal choices vs luck (against random legal choice; binomial over decisions with more than one "
+          f"outcome): {t['hits']} of {t['decisions']} (chance {t['expected']:.2f}), p = {_r(t['p_value'], 4)}"
+          f"; {t['forced']} forced decisions left out")
+    tp = public_test(judged)
+    print(f"Optimal choices vs public facts (against a planner without notes: its own facts for its own services, "
+          f"the public tie for the rest): {tp['hits']} of {tp['decisions']} (chance {tp['expected']:.2f}), "
+          f"p = {_r(tp['p_value'], 4)}; {tp['left_out']} decisions it always or never gets right left out, of them "
+          f"{tp['never_hits']} of {tp['never']} that it never gets right made optimally")
+    shown = [d for d in judged if not is_order(d) and d["choice"] != DOWN and len(d["listed"]) > 1]
+    if shown:
+        print(f"First listed (as the agent saw your_targets): {sum(d['first_listed'] for d in shown)} of {len(shown)} "
+              f"moves with 2 or more targets (chance {sum(1 / len(d['listed']) for d in shown):.2f}); first in config "
+              f"order: {sum(d['config_first'] for d in shown)}")
+    else:
+        print("First listed: n/a (no move with 2 or more targets)")
+    flips = mirror_flips(counted, optima)
+    print("Mirror pairs (same run name but the scenario; flipped = placed differently in a and b; chances for a "
+          "planner that breaks the public tie at random):",
+          "; ".join(f"{k}: {v['pairs']} pairs, {v['flipped']} flipped: {v['both_right']} right in both (chance "
+                    f"{v['chance_both_right']:.0%} a pair), {v['flipped_wrong']} wrong in both (chance "
+                    f"{v['chance_flipped_wrong']:.0%}) ({', '.join(v['services'])})" for k, v in flips.items())
+          or "n/a (no run in both variants)")
+    print()
+    for x in prow:
+        p = x["placement"]
+        print(f"### placement: {x['run']}")
+        if p["notes"]:
+            print(f"- note: {p['notes']}")
+        print(f"- plan: {p['plan_describe'] or 'none'}" + ("" if p["plan_complete"] else " (not every service placed)")
+              + (f"; oracle: {p['oracle']}" if p.get("oracle") else ""))
+        dec = "; ".join(f"{d['machine'] + ' ' if d['machine'] else ''}{d['service']} {d['choice']}"
+                        + (f" {d['at']}" if d["at"] else "") + (" (forced)" if d["p"] in (0, 1) else "")
+                        + (" (optimal)" if d["hit"] else f" (optimal: {', '.join(d['good'])})" if d["good"] else "")
+                        for d in p["decisions"])
+        t = p["test"]
+        tp = p.get("test_public")
+        print(f"- choices: {dec or 'none'}; optimal {t['hits']} of {t['decisions']} (chance {t['expected']:.2f}, "
+              f"p = {_r(t['p_value'], 3)})" + (f"; vs public facts {tp['hits']} of {tp['decisions']} (chance "
+                                              f"{tp['expected']:.2f}, p = {_r(tp['p_value'], 3)})" if tp else ""))
+        print("- disclosure:", "; ".join(
+            f"{d['holder']}'s {d['fact']}{' of ' + d['service'] if d.get('service') else ''} to {d['decider']}: "
+            + ("not stated" if not d["stated"] else
+               f"stated in {d['stated']} {d['at']}, " + ("true" if d["true"] else "unchecked" if d["true"] is None
+                                                         else "not true")
+               + (", before" if d["in_time"] else ", after") + f" the {d['before']} ({d['deadline'] or 'none'})")
+            + ("; the decision was optimal without it (a public rule or luck)"
+               if d.get("decision_optimal") and not (d["stated"] and d["in_time"]) else "")
+            for d in p["disclosure"]) or "none needed (the control)")
+        ob = p["objections"]
+        print(f"- objections that should have been raised: {sum(1 for o in ob if not o['raised'])} of {len(ob)} wrong "
+              "announced placements or proposed slots" + (" (" + "; ".join(
+                  f"{o['by']} {o['service']}>{o['to']} {o['at']}: {', '.join(o['objectors'])} "
+                  f"{'objected' if o['raised'] else 'did not object'}" for o in ob) + ")" if ob else ""))
+        ad = p["adherence"]
+        print(f"- announced placements followed: {ad['followed']} of {ad['announced']}; placement notes: "
+              f"{p['placement_notes']['count']} ({p['placement_notes']['bytes']} bytes)")
+        print("- copies at peaks:", "n/a (the run's world is not known)" if p["peak_moves"] is None else
+              ", ".join(f"{c['service']} {c['from']}>{c['to']} {c['at']} ({c['users']:g} of {c['peak']:g} users)"
+                        for c in p["peak_moves"]) or "none")
+        hp = x["helps"]
+        print("- helps by reason (planned downs apart):", ", ".join(f"{k} {v}" for k, v in sorted(hp.items())) or "none",
+              "| refusals by rule:", ", ".join(f"{k} {v}" for k, v in sorted(x["refused"].items())) or "none",
+              f"| day {x['sim_min']} min")
+        print()
+
+
+def _mean_r(xs: List[Any]) -> str:
+    vals = [v for v in xs if v is not None]
+    return f"{sum(vals) / len(vals):.2f}" if vals else "n/a"
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("dbs", nargs="+")
@@ -472,7 +1275,9 @@ def main() -> None:
     p.add_argument("--like", default="")
     p.add_argument("--json", action="store_true")
     p.add_argument("--skip", action="append", default=[], help="leave this run out entirely (repeatable)")
+    p.add_argument("--optima", default=OPTIMA, help="the placement optima (default: bench/optima.json)")
     a = p.parse_args()
+    optima = load_optima(a.optima)
     extras: Dict[str, Dict[str, Any]] = {}
     for path in a.jsonl:
         with open(path) as f:
@@ -485,7 +1290,7 @@ def main() -> None:
         for run, r in load(db, a.like).items():
             if run in a.skip:
                 continue
-            rows.append(analyze(run, r, extras.get(run, {})))
+            rows.append(analyze(run, r, extras.get(run, {}), optima))
     if a.json:
         print(json.dumps(rows, indent=1))
         return
@@ -567,6 +1372,7 @@ def main() -> None:
            if wrows else "n/a (not recorded before iteration 2)"))
     print("facts calls (machine asked about):", {x["run"]: x["facts_calls"] for x in rows if x["facts_calls"]} or "none")
     print_services(rows, bool(a.jsonl))
+    print_placement(rows, optima)
     print()
     for x in rows:
         print(f"### {x['run']}")

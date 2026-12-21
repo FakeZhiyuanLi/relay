@@ -5,7 +5,9 @@ for its slot, its owner moves the service elsewhere: `move_service` (the owner o
 room to take it), the target's agent starts a copy and posts `service_moved`, and a third agent checks the
 service there. Only a passing check moves `host`; the old copy keeps serving until then. After its own check
 passes, the home takes its services back with `move_back`. A copy that fails its check is rolled back with
-`move_back` before anything is patched.
+`move_back` before anything is patched. A host whose slot is open may also ask the person to let some of its
+services go down with it for the slot although a machine has room for them (a planned down: its own help with
+data.reason "services_held"); the person decides as on the channel's services_held Help.
 
 Every state that is not settled has a deadline or a Help for the person, so a day never stops in silence: an
 open move (its report, its check), a failed copy (its rollback), a service waiting to go home (its return), a
@@ -20,14 +22,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .protocol import InvalidMessage
+
 SERVICE_TYPES = ("move_service", "move_back", "service_moved")
 # Helps about services: the person's decisions for each.
 SERVICE_HELPS = {"services_held": ("down", "wait", "skip"), "move": ("wait", "skip"), "services_away": ("wait", "skip")}
 SERVICE_RULES = {"services_held", "moves_open", "capacity", "not_host", "move_target", "move_open", "move_failed", "move_early",
-                 "guests_first", "no_move_pending"}
+                 "guests_first", "no_move_pending", "planned_down"}
 # Rules other agents' messages can change (a refusal may come from a race in a concurrent round).
 SERVICE_RACE_RULES = {"services_held", "moves_open", "capacity", "move_target", "move_open", "guests_first", "move_early",
-                      "no_move_pending"}
+                      "no_move_pending", "planned_down"}
 # Deadlines of service states: timeout kinds handled here.
 SERVICE_TIMEOUTS = ("move", "service_check", "svc_recheck", "return", "stray", "held", "away", "held_move")
 # A slot's deadline waits for moving services this many times; after that the person gets the usual slot Help.
@@ -247,7 +251,23 @@ class ServiceRules:
                          "stray": v["stray"], "left": v["left"], "failed_on": self.not_again(name),
                          "returning": name in ret, "stuck": name in stuck, "waiting_for_room": name in waiting,
                          "move": None if mv is None else {"id": mv["id"], "kind": mv["kind"], "from": mv["from"],
-                                                          "to": mv["to"], "moved": mv["moved_id"] is not None}}
+                                                          "to": mv["to"], "moved": mv["moved_id"] is not None},
+                         **self._service_traits(name)}
+        return out
+
+    def _service_traits(self, name: str) -> Dict[str, Any]:
+        """The config's public traits of a service (kind, depends_on, colocate), only those that are set, so a
+        config without them shows exactly what it showed before."""
+        sc = next((x for x in self.cfg.services if x.name == name), None)
+        if sc is None:
+            return {}
+        out: Dict[str, Any] = {}
+        if sc.kind:
+            out["kind"] = sc.kind
+        if sc.depends_on:
+            out["depends_on"] = list(sc.depends_on)
+        if sc.colocate:
+            out["colocate"] = True
         return out
 
     # ----------------------------------------------------------------- check
@@ -426,6 +446,77 @@ class ServiceRules:
                            re_id)
         return None
 
+    # ----------------------------------------------------------------- planned downs
+
+    def is_planned_down(self, msg: Dict[str, Any]) -> bool:
+        """A host's own help with data.reason "services_held": it asks the person to let the services it names
+        go down with its machine in its slot, even though a machine may have room for them (a planned down).
+        Only one that names its services (a non-empty list of names): a help logged before planned downs existed,
+        with that reason and no such list, replays as the agent's ordinary help it was."""
+        data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+        names = data.get("services")
+        return (msg.get("type") == "help" and msg.get("from") in self.names and data.get("reason") == "services_held"
+                and isinstance(names, list) and bool(names) and all(isinstance(n, str) for n in names))
+
+    def _check_planned_down(self, msg: Dict[str, Any]) -> Optional[Any]:
+        """A planned down is asked by the host whose own slot is open, about services it hosts that are not moving,
+        while the person is not deciding about its services already."""
+        from .rules import Refusal, _hhmm
+        s = self.state
+        me, names = msg["from"], msg["data"]["services"]
+        if not s.svc:
+            return Refusal("sender", "this run has no services to move")
+        unknown = [n for n in names if n not in s.svc]
+        if unknown:
+            raise InvalidMessage(f"data.services names no service of this run: {', '.join(unknown)} "
+                                 f"({', '.join(sorted(s.svc))})")
+        if s.phase[me] != "pending" or not self._own_slot_open(me):
+            mine = (s.claims.get(me) or {}).get("slot")
+            return Refusal("planned_down", f"{me} asks to let its services go down when its own slot is open "
+                           f"(open slot {self.open_slot()}, yours {mine}; {me} is {s.phase[me]})", msg["re"])
+        hid = s.open_helps.get(("services_held", f"{me}:held"))
+        if hid is not None:
+            return Refusal("help_open", f"the person is already deciding about {me}'s services (help {hid})", hid)
+        bad = []
+        for n in names:
+            v = s.svc[n]
+            if v["host"] != me:
+                bad.append(f"{n} runs on {v['host']}, not on {me}")
+            elif not v["movable"]:
+                bad.append(f"{n} is not movable: it goes down with {me} anyway")
+            elif v["move"] or v["stray"]:
+                bad.append(f"{n} has a move or a failed copy open")
+            elif n in s.waivers.get(me, []):
+                bad.append(f"the person already let {n} go down with {me}")
+        if bad:
+            return Refusal("planned_down", "; ".join(bad), msg["re"])
+        until = s.held_wait.get(me, 0.0)
+        if self._now is not None and self._now < until:
+            return Refusal("planned_down", f"the person asked to wait about {me}'s services until {_hhmm(until)} UTC",
+                           msg["re"])
+        return None
+
+    def _still_planned(self, m: str, names: List[str]) -> List[str]:
+        """The services of a planned down that still run on m and are not moving (not let go down yet)."""
+        s = self.state
+        return [n for n in names if n in s.svc and s.svc[n]["host"] == m and not s.svc[n]["move"]
+                and not s.svc[n]["stray"] and n not in s.waivers.get(m, [])]
+
+    def asked_down(self, m: str) -> List[str]:
+        """The services an open planned down of m names: the person is deciding whether they go down with m, so
+        the channel does not tell m to move them meanwhile."""
+        s = self.state
+        hid = s.open_helps.get(("services_held", f"{m}:held"))
+        info = s.helps.get(hid) or {} if hid is not None else {}
+        return list(info.get("services") or []) if info.get("planned") else []
+
+    def planned_down_subject(self, msg: Dict[str, Any]) -> Dict[str, Any]:
+        """What a planned down is about: the same subject as the channel's services_held Help for that machine
+        (so one is open at a time and the person's decisions are the same), marked planned."""
+        m = msg["from"]
+        return {"reason": "services_held", "subject": f"{m}:held", "machine": m, "kind": "held", "timeout": None,
+                "blocked": False, "services": list(msg["data"]["services"]), "move": None, "planned": True}
+
     def may_reboot_skipped(self, m: str) -> bool:
         """A machine the person skipped while it was up may reboot only if it holds no movable service."""
         return not self.held(m)
@@ -545,17 +636,30 @@ class ServiceRules:
             return None, ts
         start = self.start_at(m)
         begin = max(ts, start - START_GRACE_S) if start is not None else ts
-        if not any(self.move_targets(n) for n in self.held(m) if s.svc[n]["host"] == m):
+        if not self._could_move_out(m):
             return None, ts
         return m, begin
+
+    def _could_move_out(self, m: str) -> List[str]:
+        """The services m hosts that could move out now, less those its open planned down names (the person is
+        deciding about them)."""
+        s, asked = self.state, set(self.asked_down(m))
+        return [n for n in self.held(m) if s.svc[n]["host"] == m and n not in asked and self.move_targets(n)]
 
     def service_timeout_draft(self, e: Any) -> Optional[Tuple[List[str], str]]:
         """Recipients and text of a service deadline's timeout, when they differ from the generic ones."""
         if e.key[1] != "held_move":
             return None
         m = e.machine
-        steps = [f"{n} to one of {', '.join(self.move_targets(n))}" for n in self.held(m)
-                 if self.state.svc[n]["host"] == m and self.move_targets(n)]
+        if self.cfg.rules.service_guidance == "options":
+            # Options mode names no machine and no service order: the host chooses (your_targets) the machine and
+            # the order (a list here would be in name order, and the order can change the cost), or plans a
+            # service down. The agent's view lists the services in its seeded rotation.
+            return [m], (f"{m}'s slot is open and no service is moving: move each service in "
+                         "your_slot_waits_for_services out with move_service (the order is yours to choose; "
+                         "your_targets lists the machines that may take each) or ask the person to let it go down "
+                         "with your machine, then post going_down.")
+        steps = [f"{n} to one of {', '.join(self.move_targets(n))}" for n in self._could_move_out(m)]
         return [m], (f"{m}'s slot is open and no service is moving: move each service out with move_service "
                      f"({'; '.join(steps) or 'see service_todo'}), then post going_down.")
 
@@ -751,7 +855,10 @@ class ServiceRules:
         if reason == "services_held":
             m = info["machine"]
             if decision == "down":
-                s.waivers[m] = sorted(set(s.waivers.get(m, [])) | set(info.get("services") or []))
+                names = info.get("services") or []
+                if info.get("planned"):  # only those still on the machine (the host may have moved one meanwhile)
+                    names = self._still_planned(m, names)
+                s.waivers[m] = sorted(set(s.waivers.get(m, [])) | set(names))
                 return True
             if decision == "wait":
                 s.held_wait[m] = msg["ts"] + self.cfg.rules.overdue_wait_s
@@ -803,8 +910,10 @@ class ServiceRules:
         kind = info.get("kind")
         if kind == "held":
             m = info.get("machine")
+            # A planned down applies while one of the services it names still runs on the machine, not moving.
+            held = self._still_planned(m, info["services"]) if info.get("planned") else self.held(m)
             return (s.phase.get(m) == "pending" and self.open_slot() == (s.claims.get(m) or {}).get("slot")
-                    and bool(self.held(m)))
+                    and bool(held))
         if kind == "move":
             v = s.svc.get(info.get("machine"))
             return bool(v and v["move"] and v["move"] == info.get("move"))

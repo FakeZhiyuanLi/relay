@@ -677,7 +677,14 @@ class Referee(ServiceRules):
             if len(blocked) > 1:
                 parts.append(one_approval_text(s.version, blocked))
             lines.append(" ".join(parts))
-        return lines, {"machines": rows, "production": prod, "reboot_blocked": blocked}
+        out: Dict[str, Any] = {"machines": rows, "production": prod, "reboot_blocked": blocked}
+        plans = {m: s.claims[m]["placement"] for _, m in sorted(s.leases.items()) if s.claims[m].get("placement")}
+        if plans:  # only when a propose carried one, so a brief without plans is as it was
+            lines.append("Placement plans from the proposals (not binding; each host decides with move_service): "
+                         + "; ".join(f"{m}: " + ", ".join(f"{svc} {to}" for svc, to in sorted(p.items()))
+                                     for m, p in plans.items()) + ".")
+            out["placement"] = plans
+        return lines, out
 
     def near_job(self, machine: str, span: Tuple[Optional[float], Optional[float]]
                  ) -> Optional[Tuple[str, float, float, int]]:
@@ -844,6 +851,8 @@ class Referee(ServiceRules):
     def _check_agent_help(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         if PERSON not in msg["to"]:
             return Refusal("cite", "a help message must be addressed to person")
+        if self.is_planned_down(msg):
+            return self._check_planned_down(msg)
         if ("agent", msg["from"]) in self.state.open_helps:
             return Refusal("help_open", "your earlier help message is still waiting for the person", self.state.open_helps[("agent", msg["from"])])
         return None
@@ -1130,6 +1139,9 @@ class Referee(ServiceRules):
                 del s.leases[old["slot"]]
             s.leases[data["slot"]] = sender
             s.claims[sender] = {"slot": data["slot"], "start": data.get("start"), "minutes": data.get("minutes"), "id": mid}
+            # A placement plan (not binding; options mode only, where its shape was checked): the brief shows it.
+            if "placement" in data and self.cfg.rules.placement_data:
+                s.claims[sender]["placement"] = dict(data["placement"])
             s.version += 1
             s.version_msg[s.version] = mid
             s.version_ts[s.version] = msg["ts"]
@@ -1446,6 +1458,8 @@ class Referee(ServiceRules):
 
     def _help_subject(self, msg: Dict[str, Any], root: int) -> Dict[str, Any]:
         data = msg["data"]
+        if self.is_planned_down(msg):
+            return self.planned_down_subject(msg)
         if msg["from"] in self.names:
             return {"reason": "agent", "subject": msg["from"], "thread": root}
         reason = data.get("reason", "rounds")
@@ -1858,8 +1872,10 @@ class Referee(ServiceRules):
             "after_skip": list(s.after_skip),
             # An agent's help names its machine too (the subject), so relay status and the console can fill in the
             # help id of a guests allowance (T1).
-            "helps": [{"id": h, **{k: v for k, v in s.helps.get(h, {}).items() if k in ("reason", "machine", "kind", "guests", "guests_stopped")},
-                       **({"machine": s.helps[h]["subject"]} if (s.helps.get(h) or {}).get("reason") == "agent" else {})}
+            "helps": [{"id": h, **{k: v for k, v in s.helps.get(h, {}).items() if k in ("reason", "machine", "kind", "guests", "guests_stopped", "planned")},
+                       **({"machine": s.helps[h]["subject"]} if (s.helps.get(h) or {}).get("reason") == "agent" else {}),
+                       # A planned down names its services, so its host's agent waits for the answer about them.
+                       **({"services": list(s.helps[h]["services"])} if (s.helps.get(h) or {}).get("planned") else {})}
                       for h in sorted(s.open_helps.values())],
             "overdue": dict(s.overdue),
             "overdue_checks": copy.deepcopy(s.overdue_checks),

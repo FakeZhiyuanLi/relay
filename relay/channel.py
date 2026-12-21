@@ -140,7 +140,7 @@ class Channel:
             if self.closed:
                 raise ChannelClosed("the hub is shutting down")
             try:
-                msg = normalize(raw, sender, self.cfg.names)
+                msg = normalize(raw, sender, self.cfg.names, self.cfg.rules.placement_data)
                 # An objection or evidence that names a machine or a schedule version instead of a message
                 # replies to that machine's claim or that version's proposal; the log keeps a plain re.
                 msg["re"] = self.referee.resolve_re(msg)

@@ -75,6 +75,18 @@ class Rules:
     # result is pass false (a service may still be starting right after the boot).
     check_retries: int = 2
     check_retry_s: int = 30
+    # How the agents' view words the service moves: "guided" names each step (move X to one of the targets);
+    # "options" (the placement scenarios) leaves the choice of target and order to the agents.
+    service_guidance: str = "guided"
+
+    @property
+    def placement_data(self) -> bool:
+        """Options mode reserves the placement data (a note's forecast, offer and plan, a propose's placement): the
+        channel checks their shapes and the approval brief shows the placements. In guided mode they are free."""
+        return self.service_guidance == "options"
+
+
+SERVICE_GUIDANCE = ("guided", "options")
 
 
 @dataclass
@@ -103,6 +115,12 @@ class Service:
     size: int = 1  # environments it takes on a host
     data: str = "stateless"  # or "local": its data is copied when it moves
     copy_minutes: int = 0  # in the simulation: how long copying its data takes
+    # What it runs on, for example "incus" or "podman" ("": anything). A machine that lacks it cannot run it.
+    kind: str = ""
+    # Services it needs: while one is down, it is no use to its users.
+    depends_on: List[str] = field(default_factory=list)
+    # It should run on the same machine as the services it depends on (apart, its users lose some service).
+    colocate: bool = False
 
 
 @dataclass
@@ -279,6 +297,16 @@ def validate(cfg: Config) -> None:
             raise ConfigError(f"service {s.name}: data must be stateless or local")
         if not isinstance(s.copy_minutes, int) or isinstance(s.copy_minutes, bool) or not (0 <= s.copy_minutes <= 1440):
             raise ConfigError(f"service {s.name}: copy_minutes must be 0 to 1440")
+        if not isinstance(s.kind, str) or (s.kind and not s.kind.replace("-", "").replace("_", "").isalnum()):
+            raise ConfigError(f"service {s.name}: kind must be a plain name, or left out")
+        if (not isinstance(s.depends_on, list) or any(d not in snames or d == s.name for d in s.depends_on)
+                or len(set(s.depends_on)) != len(s.depends_on)):
+            raise ConfigError(f"service {s.name}: depends_on must name other services, each once")
+        if not isinstance(s.colocate, bool):
+            raise ConfigError(f"service {s.name}: colocate must be true or false")
+        if s.colocate and not s.depends_on:
+            raise ConfigError(f"service {s.name}: colocate needs depends_on (the services to run next to)")
+    _no_service_cycle(cfg.services)
     for m in cfg.machines:
         home = sum(s.size for s in cfg.services if s.home == m.name and s.movable)
         if home > m.capacity:
@@ -292,6 +320,12 @@ def validate(cfg: Config) -> None:
             raise ConfigError(f"[rules] {k} must be {lo} to {hi}")
     if not (1 <= r.job_guard_minutes <= 1440):
         raise ConfigError("[rules] job_guard_minutes must be 1 to 1440")
+    if r.service_guidance not in SERVICE_GUIDANCE:
+        raise ConfigError("[rules] service_guidance must be " + " or ".join(f'"{g}"' for g in SERVICE_GUIDANCE))
+    if r.service_guidance == "options" and not cfg.services:
+        # Without services the agents' view and prompt stay guided while the channel would check the placement
+        # shapes: one mode for the whole run, or none.
+        raise ConfigError('[rules] service_guidance "options" needs [[service]] entries')
     if len(set(r.last_slots)) != len(r.last_slots) or any(x not in names for x in r.last_slots):
         raise ConfigError("[rules] last_slots must name distinct machines")
     if len(set(r.pin_starts)) != len(r.pin_starts) or any(x not in names for x in r.pin_starts):
@@ -329,6 +363,24 @@ def validate(cfg: Config) -> None:
             raise ConfigError("[model] budget_usd (USD per run, more than 0, at most 1000) is required with Claude")
         if mc.name not in PRICES:
             raise ConfigError(f"[model] name: relay knows the prices of {', '.join(sorted(PRICES))}")
+
+
+def _no_service_cycle(services: List[Service]) -> None:
+    """Services may not depend on each other in a circle."""
+    deps = {s.name: list(s.depends_on) for s in services}
+    done: set = set()
+
+    def visit(n: str, path: List[str]) -> None:
+        if n in path:
+            raise ConfigError(f"services depend on each other in a circle: {' -> '.join(path + [n])}")
+        if n in done:
+            return
+        for d in deps.get(n, []):
+            visit(d, path + [n])
+        done.add(n)
+
+    for n in deps:
+        visit(n, [])
 
 
 def loads(text: str) -> Config:

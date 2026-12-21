@@ -97,10 +97,12 @@ def _int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def normalize(raw: Any, sender: str, participants: Iterable[str]) -> Dict[str, Any]:
+def normalize(raw: Any, sender: str, participants: Iterable[str], placement_data: bool = False) -> Dict[str, Any]:
     """Check a submitted message and return it in canonical form, without id, run and at.
 
-    `sender` comes from the caller's token. `participants` are the machine names of the run.
+    `sender` comes from the caller's token. `participants` are the machine names of the run. `placement_data`
+    (runs in options mode, `Rules.placement_data`) checks the shapes of a note's forecast, offer and plan and of a
+    propose's placement; otherwise those keys are free, as they were before the placement milestone.
     Raises InvalidMessage on any problem of shape.
     """
     if not isinstance(raw, dict):
@@ -148,7 +150,7 @@ def normalize(raw: Any, sender: str, participants: Iterable[str]) -> Dict[str, A
     if expects is not None:
         expects = _expects(expects, machines)
 
-    _check_data(mtype, data, len(machines), machines)
+    _check_data(mtype, data, len(machines), machines, placement_data)
 
     return {
         "from": sender,
@@ -216,17 +218,116 @@ def _check_survey(data: Dict[str, Any]) -> None:
         raise InvalidMessage("data.priv must be an object")
 
 
-def _check_data(mtype: str, data: Dict[str, Any], machine_count: int, machines: Iterable[str] = ()) -> None:
+# Placement data (docs/PLACEMENT-DESIGN.md): what an agent may share in a note, and a non-binding placement plan.
+# Shapes only; the channel's rules never read them. Only runs in options mode reserve these keys (`placement_data`
+# of normalize): in a guided run, as before, a note's forecast, offer and plan and a propose's placement are free.
+DOWN = "down"  # a placement: the service goes down with its home in its slot (a planned down)
+PLACEMENT_MAX = 32  # services in one placement or forecast
+POINTS_MAX = 200  # points in one forecast line
+OFFER_KEYS = ("room", "cpu", "own_load", "cpu_free", "runtimes")
+RUNTIMES_MAX = 16
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and abs(value) != float("inf")
+
+
+def _check_points(name: str, value: Any, what: str) -> None:
+    """[["HH:MM", value], ...]: values by UTC time, read as straight lines between the points."""
+    if (not isinstance(value, list) or not 1 <= len(value) <= POINTS_MAX
+            or not all(isinstance(p, list) and len(p) == 2 and isinstance(p[0], str) and _HHMM.match(p[0])
+                       and _number(p[1]) and p[1] >= 0 for p in value)):
+        raise InvalidMessage(f'{name} must be a list of ["HH:MM", {what}] points (UTC; {what} 0 or more; '
+                             f"at most {POINTS_MAX})")
+
+
+def _check_names(name: str, value: Any, what: str) -> None:
+    if not isinstance(value, dict) or not value or len(value) > PLACEMENT_MAX:
+        raise InvalidMessage(f"{name} must be an object of 1 to {PLACEMENT_MAX} {what}")
+    if not all(isinstance(k, str) and k for k in value):
+        raise InvalidMessage(f"{name} must be keyed by service names")
+
+
+def _check_placement(name: str, value: Any, machines: Iterable[str]) -> None:
+    """{service: machine or "down"}: where each service goes while its home is patched (not binding)."""
+    _check_names(name, value, "services")
+    allowed = set(machines) | {DOWN}
+    bad = sorted(k for k, v in value.items() if not isinstance(v, str) or v not in allowed)
+    if bad:
+        raise InvalidMessage(f'{name} maps each service to a machine of this run or "down" ({", ".join(bad[:5])})')
+
+
+def _check_forecast(value: Any) -> None:
+    """{service: points} or {service: {"users": points, "load_per_100": n}}: users of each service by UTC time."""
+    _check_names("data.forecast", value, "services")
+    for svc, f in value.items():
+        if isinstance(f, dict):
+            extra = sorted(set(f) - {"users", "load_per_100"})
+            if extra:
+                raise InvalidMessage(f"data.forecast.{svc} takes users and load_per_100 only")
+            if "load_per_100" in f and (not _number(f["load_per_100"]) or f["load_per_100"] < 0):
+                raise InvalidMessage(f"data.forecast.{svc}.load_per_100 must be a number, 0 or more")
+            _check_points(f"data.forecast.{svc}.users", f.get("users"), "users")
+        else:
+            _check_points(f"data.forecast.{svc}", f, "users")
+
+
+def _check_offer(value: Any) -> None:
+    """What a machine can give: free environments (room), cpu units, its own load by time (cpu units), free cpu by
+    time span, the service kinds it runs."""
+    if not isinstance(value, dict) or not value:
+        raise InvalidMessage("data.offer must be a non-empty object: " + ", ".join(OFFER_KEYS))
+    extra = sorted(set(value) - set(OFFER_KEYS))
+    if extra:
+        raise InvalidMessage("data.offer takes only " + ", ".join(OFFER_KEYS) + f" (not {', '.join(extra[:5])})")
+    if "room" in value and (not _int(value["room"]) or value["room"] < 0):
+        raise InvalidMessage("data.offer.room must be the number of free environments (an integer, 0 or more)")
+    if "cpu" in value and (not _number(value["cpu"]) or value["cpu"] <= 0):
+        raise InvalidMessage("data.offer.cpu must be the machine's cpu units (a number above 0)")
+    if "own_load" in value:
+        _check_points("data.offer.own_load", value["own_load"], "cpu units")
+    if "cpu_free" in value:
+        spans = value["cpu_free"]
+        if (not isinstance(spans, list) or len(spans) > POINTS_MAX
+                or not all(isinstance(x, list) and len(x) == 3 and all(isinstance(t, str) and _HHMM.match(t) for t in x[:2])
+                           and _number(x[2]) and x[2] >= 0 for x in spans)):
+            raise InvalidMessage('data.offer.cpu_free must be a list of ["HH:MM", "HH:MM", cpu units] spans (UTC)')
+    if "runtimes" in value:
+        rts = value["runtimes"]
+        if (not isinstance(rts, list) or len(rts) > RUNTIMES_MAX or len(set(map(str, rts))) != len(rts)
+                or not all(isinstance(r, str) and r and len(r) <= 64 for r in rts)):
+            raise InvalidMessage(f"data.offer.runtimes must be a list of at most {RUNTIMES_MAX} distinct names")
+
+
+def _check_note_shapes(data: Dict[str, Any], machines: Iterable[str]) -> None:
+    """A note's optional placement data: forecast, offer and plan. A note without them is free, as before."""
+    if "forecast" in data:
+        _check_forecast(data["forecast"])
+    if "offer" in data:
+        _check_offer(data["offer"])
+    if "plan" in data:
+        _check_placement("data.plan", data["plan"], machines)
+
+
+def _check_data(mtype: str, data: Dict[str, Any], machine_count: int, machines: Iterable[str] = (),
+                placement_data: bool = False) -> None:
     if mtype == "propose":
         slot = data.get("slot")
         if not _int(slot) or not (1 <= slot <= machine_count):
             raise InvalidMessage(f"propose needs data.slot, an integer from 1 to {machine_count}")
         start = data.get("start")
+        if start is not None and placement_data:
+            # Options mode: no agreed start. A start after a service's peak would beat every plan the plan space
+            # (relay.planner) measures, at no cost but a longer day (docs/PLACEMENT-DESIGN.md, "Review fixes").
+            raise InvalidMessage("data.start is not taken in this run: a slot opens when the earlier slots pass "
+                                 "(leave start out)")
         if start is not None and (not isinstance(start, str) or not _HHMM.match(start)):
             raise InvalidMessage("data.start must be HH:MM (UTC)")
         minutes = data.get("minutes")
         if minutes is not None and (not _int(minutes) or not (1 <= minutes <= 1440)):
             raise InvalidMessage("data.minutes must be an integer from 1 to 1440")
+        if placement_data and "placement" in data:
+            _check_placement("data.placement", data["placement"], machines)
     elif mtype in ("agree", "approved"):
         if not _int(data.get("version")) or data["version"] < 1:
             raise InvalidMessage(f"{mtype} needs data.version, the schedule version")
@@ -259,6 +360,15 @@ def _check_data(mtype: str, data: Dict[str, Any], machine_count: int, machines: 
         minutes = data.get("minutes")
         if minutes is not None and (not _int(minutes) or not (1 <= minutes <= 1440)):
             raise InvalidMessage("data.minutes must be an integer from 1 to 1440")
+        if placement_data:
+            _check_note_shapes(data, machines)
+    elif mtype == "help":
+        if data.get("reason") == "services_held":  # a planned down (from a host) or the channel's own
+            names = data.get("services")
+            if (not isinstance(names, list) or not names or len(names) > 16 or len(set(map(str, names))) != len(names)
+                    or not all(isinstance(n, str) and n for n in names)):
+                raise InvalidMessage('a help with data.reason "services_held" needs data.services, a list of the '
+                                     "distinct services to let go down")
     elif mtype == "answer":
         if data.get("decision") not in (None, "wait", "skip", "down"):
             raise InvalidMessage('data.decision must be "wait", "skip" or "down"')

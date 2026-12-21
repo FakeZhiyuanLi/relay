@@ -39,21 +39,21 @@ message that breaks a rule is answered by a `refused` message in the log.
 | Type | Sent by | `data` | Notes |
 | --- | --- | --- | --- |
 | `survey` | agent | object; the runtime fills `updates`, `reboot_required`, `restart_expected`, `manager`, `guests`, `guests_unknown`, `list_error`, `priv_error`, `priv`, `dry_run`, `system_pending` (macOS: the softwareupdate labels among `updates`; null when the listing failed) | What my machine needs and runs. The channel checks only the types of those keys (see Facts the runtime fills) |
-| `propose` | agent | `slot` (1..number of machines), optional `start` (`HH:MM` UTC), `minutes`, `move` | Claims a slot; moves the sender's earlier claim only with `move: true` |
+| `propose` | agent | `slot` (1..number of machines), optional `start` (`HH:MM` UTC; refused in options mode), `minutes`, `move`, `placement` (options mode: a placement plan, see Services, Placement data) | Claims a slot; moves the sender's earlier claim only with `move: true`. A `placement` binds nobody: in options mode the approval brief shows it |
 | `object` | agent | `rule` (text) or `evidence` (non-empty object) | Needs `re`, or `machine` (replies to that machine's claim) or `version` (replies to the proposal that made it); the channel logs the `re` |
 | `agree` | agent | `version` | Accepts schedule version N |
 | `evidence` | agent | `rule` or `evidence`, as `object` | Needs `re`, `machine` or `version`, as `object` |
-| `note` | agent | free; optional `minutes` | Changes no schedule. After approval, the owner's `minutes` is its new estimate: the projection uses it, and the job rule uses it only when it is longer |
+| `note` | agent | free; optional `minutes`; in options mode optional placement data `forecast`, `offer`, `plan` (shapes in Services, Placement data) | Changes no schedule. After approval, the owner's `minutes` is its new estimate: the projection uses it, and the job rule uses it only when it is longer. The channel never reads the placement data |
 | `going_down`, `back`, `rollback` | agent | optional `machine` (must be the sender); the runtime fills `back` data from the agent's records | |
 | `move_service` | agent | `service`, `to`, optional `from` | Asks `to` to take a movable service from the sender's machine (runs with services only; see Services) |
 | `move_back` | agent | `service` | The home takes its service back, or the host rolls back a copy that failed its check |
 | `service_moved` | agent | `service`, optional `on` | The move's target says its copy runs; the channel asks a third machine to check it |
 | `check_result` | agent | `machine`, `pass` (bool), `evidence` (non-empty object), `reported` | Answers an open `check_request` (its `re`, or the newest one to the sender); the agent runtime fills `pass` and `evidence` from its check |
-| `help` | agent | free | To the person, when the agent is stuck (one open at a time) |
+| `help` | agent | free; a planned down: `reason: "services_held"` and `services` (distinct services of this run) | To the person, when the agent is stuck (one open at a time). A planned down asks the person to let the named services, which the sender's machine runs, go down with it in its open slot (see Services) |
 | `check_request` | channel | `machine`, `attempt`, `kind` (`back`, `overdue`, `recheck`, `service`), `substitute_for`, `service`, `move` | Sent to the checker after `back`, or to a substitute (below); `kind: service` asks for a check of a moved service |
 | `refused` | channel | `rule`, `reason`, `attempt` (`job_window` adds `job`, `until`) | Sent to the sender |
 | `timeout` | channel | `for`, `kind`, `missing`, `types`, `machine` | Sent to all |
-| `approve_request` | channel | `version`, `schedule` (with projected times), `warnings`, `machines`, `production`, `reboot_blocked` | Sent to the person; the body is the approval brief (see Plans) |
+| `approve_request` | channel | `version`, `schedule` (with projected times), `warnings`, `machines`, `production`, `reboot_blocked`, and `placement` ({machine: its propose's placement}) only when a proposal carried one | Sent to the person; the body is the approval brief (see Plans), with one more line for the placement plans when there are any |
 | `help` | channel | `reason` (`rounds`, `budget`, `failed_checks`, `overdue`, `timeout`, `job_missed`, `no_checker`, `services_held`, `move`, `services_away`) and its subject | Sent to the person and the agents concerned |
 | `approved` | person | `version`, optional `allow_reboot` (distinct machine names) | `allow_reboot` names the machines that may reboot while containers or VMs run (see Guests) |
 | `answer` | person | free; `decision` (`wait`, `skip`, `down`); optional `allow_reboot` (a bool) | Needs `re` to an open `help` message; a decision help needs a `decision` (`down` only for `services_held`). `allow_reboot: true` is accepted only re a help from a machine's agent, and allows that machine's reboot with guests (`cite` otherwise) |
@@ -298,6 +298,7 @@ machine again that day.
 | `move_early` | `move_service` by a pending machine whose own slot is not open, except a service sent to its home once the home is done. A service parked on a machine that goes down earlier would have to move again. Not a round |
 | `guests_first` | `move_service` from a machine that still holds a service whose home is done. Not a round |
 | `no_move_pending` | `service_moved`, or a service check result, with no matching open move or request. Not a round |
+| `planned_down` | A planned down (an agent's `help` with `reason: "services_held"`) from a machine that is not pending in its own open slot, naming a service it does not run, one that is not movable, has a move or failed copy open or is already let go down, or while the person's `wait` on its services lasts. Unknown service names are malformed. A second one while the person decides about its services is `help_open`. Not a round |
 
 `move_back` and `service_moved` are lifecycle messages: never refused for the budget or the round limit.
 
@@ -320,6 +321,18 @@ Every state that is not settled has a deadline or a Help, so a day never stops i
 - A slot whose machine is held by a service no machine has room for, while nothing moves: the person
   (`services_held`: `down` lets those services go down with the machine for its slot, `wait` asks again after
   `overdue_wait_s`, `skip` skips the slot).
+- A planned down: the slot holder may itself ask the person to let some of its services go down with it,
+  although a machine has room for them (a plan that keeps the room for a busier service, say). It is its own
+  `help` with `reason: "services_held"` and `services`, the same subject as the channel's Help above: one open
+  at a time per machine, the same decisions (`down` lets the services it names, if they still run there and are
+  not moving, go down with the machine; `wait`; `skip`), and the slot deadline waits for the answer as for the
+  channel's. It no longer applies (the answer is refused) once none of those services runs there unmoved. The
+  state's `helps` marks it `planned` and lists its `services`; the simulated person answers it `down`, and the
+  analyzer counts it apart. While it is open the services it names get no `held_move` timeout (and the
+  host's `service_todo` says the person decides about them), so the host is never told to move what it asked
+  to let go down; after `wait` the timeout comes again. Only a help that lists its services (a non-empty list
+  of names) is a planned down: an older log's agent help with that reason and no list replays as the agent's
+  ordinary help. The person answers with `relay answer HELP "..." --decision down` (or `wait`, `skip`).
 
 While services move, or the person decides about the slot holder's services, the slot deadline waits, as it
 does for a job window, at most three times; then the person gets the usual slot Help. A rollback after a passed
@@ -327,7 +340,13 @@ check takes the machine down again, so it obeys the same service rules as `going
 rollback of a machine is never held: a broken machine is fixed first, and its services' downtime is measured
 as such.
 
-The agent's view shows `services` (home, host, open move, failed copy, machines it may not move to today),
+A `[[service]]` may also say what it runs on (`kind`, for example `"incus"`; empty: anything), which services
+it needs (`depends_on`, other services, no circles) and whether it should run next to them (`colocate`, which
+needs `depends_on`). The channel's rules never read them; they are public facts the state's `services` and the
+agent's view show, each only when it is set, so a config without them shows exactly what it showed before.
+
+The agent's view shows `services` (home, host, open move, failed copy, machines it may not move to today, and
+the set traits above),
 `moves_allowed_now` (true, or why no service may move: not approved yet, a machine is down), `your_room` (free
 environments a push to its machine may use; moves on their way count), `your_targets` (for each service on its
 machine, the machines a `move_service` would be accepted to now: a dry run of the channel's rules),
@@ -340,6 +359,73 @@ repaired when their meaning is clear (`service args`). Wait answers are recorded
 the agent as actions. `check` takes an
 optional `service`, and a check result for a service is filled from a check of that service on that host.
 
+*Options mode* (`[rules] service_guidance = "options"`, which needs `[[service]]` entries: config validation
+refuses it without them; the default `"guided"` is everything above, byte for byte). The channel's rules are the
+same but one (a propose takes no `start`, below); what the agents read changes, so that nothing hands out the
+answer:
+
+- `service_todo` keeps every forced step (checks, rollbacks, taking a copy asked of you, going home, the person
+  deciding), but for the services the slot holder places it has one line that names no machine and no order:
+  "before going_down, place X, Y (the order is yours to choose): for each, choose a machine from your_targets and
+  post move_service ..., or ask the person to let it go down with you (help with data.reason "services_held" and
+  data.services)" (with one service: "place X: choose a machine ..."). The order can change the cost, so the line
+  never calls it free; the services come in a seeded rotation (per agent), as do `your_slot_waits_for_services`
+  and the services of `placement_options`, so their position says nothing.
+- `your_targets` lists every legal machine, in a seeded rotation (by the simulator's `--seed`, else the run's
+  name with a mirror variant's name made its pair's, so `sim-placement-load-a-llm-1` and
+  `sim-placement-load-b-llm-1` show the same lists: `relay.sim.rotation_key`; per agent and service), and
+  `your_targets_order` says it is unordered.
+- `placement_options` (only while the agent's machine is pending): for each movable service whose home it is,
+  its `size`, `kind` and `depends_on` when set, and the machines that could host it on public facts (every other
+  machine whose capacity less its own services' sizes fits it): `machine`, `spare` and `copy_minutes` (its
+  `copy_minutes` times the machine's public copy factor; 0 for stateless data), in the same kind of rotation.
+  The legal dry run (`your_targets`) still applies when the slot opens.
+- `placement_notes`: each agent's latest placement data this agent can see (a note's `forecast`, `offer`,
+  `plan`, a propose's `placement`), each as `{id, at, data}`, from every message since the day began, so facts
+  sent early survive the recent messages' window (the last 40) until the slots.
+- A `propose` with `start` is refused as malformed ("data.start is not taken in this run"): a slot opens when the
+  earlier slots pass. An agreed start after a service's peak would beat every plan the placement baselines
+  measure (docs/PLACEMENT-DESIGN.md, "Review fixes"); the prompt says so, and its rules and its `wait` name no
+  agreed start (guided: "not before its agreed start time (if you gave one)", "when your slot's agreed start
+  comes").
+- The same invalid answer asks the person once: after the runtime's help for three invalid answers in a row (see
+  Agent turns), a later run of three that ends in the same error posts no second help (a guided agent asks again
+  after each answer of the person's, as before). The agent holds as after its help, records one `help_withheld`
+  action (`args.help`, the help's id; `result.error` says the person was not asked again, and why), and is asked
+  again as after a help: on news or after 300 s. A message the channel takes or an act on the machine clears it (a
+  wait or `facts` does not), and another error asks again; a new agent process starts clear (one more help at most).
+- "Your last actions" shows a `list_updates` result in full only in the first prompt after it ran, and the newest
+  one while it is what the next step works from (before the survey, and while the machine is down); otherwise its
+  `packages` (and macOS `names`) become one line ("N names, shown only in the turn after list_updates") beside its
+  `count`, `reboot_required` and other keys. The turn key takes the records whole, so when the model is asked is
+  unchanged. Guided prompts show every listing in full, as before.
+- The prompt drops "do its steps in order", "do not ask about services or room yourself" and "do not tell
+  others which step to take". It says that where services go is the agents' choice, how machines differ in cost
+  (a copy, overload, a dependency down, a colocated service apart) and the aim the analyzer ranks by (the fewest
+  user-minutes lost, then a shorter day, then fewer moves) with the shares lost (down 1, a copy 1/4, colocated
+  apart 1/5, overload (L - cpu) / L) and the load unit (load_per_100 is cpu units per 100 users), that agents
+  share busy times, spare room, load and runtimes in notes before the slots (the shapes below, as JSON with an
+  example note of mock values), that a host may announce a plan or plan a service down (when `open_slot` is its
+  slot and `your_slot_waits_for_services` lists the service), and that the host decides with `move_service`.
+- The `held_move` timeout points to `your_slot_waits_for_services` and `your_targets` and says the order is the
+  host's to choose, without listing machines or services (a list would be in name order).
+
+No text an options-mode agent reads ranks the machines or names one to take; a test renders every prompt and view
+of a scripted day of each placement scenario to check it.
+
+*Placement data* (options mode only; shapes only, checked by the channel and never read by its rules, except that
+a propose's placement is kept on its claim for the approval brief). In a guided run these keys are free data, as
+before the placement milestone: their shapes are not checked and a propose's placement is not kept or shown.
+
+| Where | Shape |
+| --- | --- |
+| note `forecast` | `{service: points}` or `{service: {"users": points, "load_per_100": n}}`: users by time; points are `[["HH:MM", n], ...]` (UTC, n 0 or more, 1 to 200 points), read as straight lines; two points at one time are a step |
+| note `offer` | an object with any of `room` (free environments, integer), `cpu` (units, above 0), `own_load` (points in cpu units), `cpu_free` (`[["HH:MM", "HH:MM", units], ...]`), `runtimes` (distinct names); no other keys |
+| note `plan`, propose `placement` | `{service: machine of the run or "down"}` (1 to 32 services): where each service goes while its home is patched; `down` is a planned down. Not binding |
+
+A note without these keys is free, as before. In options mode the approval brief lists each proposal's placement
+(in slot order).
+
 ## Agent turns
 
 Each turn the agent reads new messages and the state, builds its prompt and asks the model for one
@@ -348,7 +434,8 @@ until something in the prompt (other than the clock) changes, its slot's agreed 
 runs out (the model's seconds, kept between 300 and 1800). A post the hub rejects as malformed becomes an
 action record the model sees next turn. An invalid answer (no JSON, an unknown action, a message the
 agent's own checks refuse) is recorded as an `invalid_answer` action record and the model is asked again;
-after three in a row the agent sends `help`. The retry shows the model its rejected answer and the error.
+after three in a row the agent sends `help` (in options mode only once for the same error: Services, Options
+mode). The retry shows the model its rejected answer and the error.
 The prompt shows one complete, literal post. Repairs with only one reading are made rather than refused,
 counted, and logged as a `repaired_answer` action record with the original answer: `why` (and
 `reasoning`) written inside `args` or `args.message` move to the top level; message fields written beside
@@ -671,6 +758,26 @@ logged per service at its exact boundaries with a cause (host installing, reboot
 `migration-capacity`, vps1 has room for one environment as a spare; in `migration-fails`, env-faas does not
 run on rack-laptop. A run with services ends only when every service is settled at home (or left by the
 person); the result gives, per service, downtime by cause, moves and where it ended.
+
+A scenario may have a workload (`relay/workload.py`, `WORKLOADS`; none of the scenarios above has one, so
+nothing in this paragraph happens in them): synthetic users per service and per machine (piecewise-linear
+profiles by UTC time), each machine's cpu, runtimes and copy factor. It lives in Python, never in the config,
+the logged config text or the referee, so replays are unaffected. With one, a copy to a machine takes
+`copy_minutes` times its copy factor and logs its `source`; a copy to a machine whose runtimes lack the
+service's `kind` starts but fails its check, as with `breaks_service` (rollback, then `move_failed`); each
+agent's own status (`your_machine_now.planning`) shows its machine's cpu, own load forecast and runtimes and the
+users forecast of the services whose home it is (in no message, no `facts` and no other agent's view); and the
+result gains `usage_cost`: user-minutes lost, integrated exactly over the day and a 30-minute tail, by service
+and by cause (`down`, `dependency_down`, `overload`, `copy`, `split`, and `own` for a machine's own users),
+and `key`, a hash of the config text and the workload the day ran under (`relay.workload.workload_key`; the
+analyzer prices, replays and checks a run only in the world that key names). Without a workload `usage_cost` is
+null.
+
+The placement scenarios (`placement-load-a` and `-b`, `placement-pack`, `placement-peaks`, `placement-runtime-a`
+and `-b`, `placement-spare`; see docs/PLACEMENT-DESIGN.md) each have a workload next to their config in
+`relay/simrun.py` (an a/b pair shares its config and differs only in private facts), and set
+`[rules] service_guidance = "options"`: the agents' view leaves the choice of target and order to them (see
+Services, Options mode). The default, `"guided"`, names each step as described above.
 
 ## Replay
 

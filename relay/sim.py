@@ -97,6 +97,9 @@ class SimService:
     up: bool = True
     cause: str = ""
     intervals: List[Dict[str, Any]] = field(default_factory=list)  # down intervals: start, end, cause, host
+    kind: str = ""  # what it runs on (config); a machine whose workload runtimes lack it cannot run it
+    depends_on: List[str] = field(default_factory=list)  # (config) for the usage cost only
+    colocate: bool = False
 
 
 @dataclass
@@ -111,12 +114,15 @@ class Fault:
 
 class SimWorld:
     def __init__(self, machines: List[SimMachine], clock: Clock, faults: Optional[List[Fault]] = None,
-                 jobs: Optional[List[Job]] = None) -> None:
+                 jobs: Optional[List[Job]] = None, workload: Any = None) -> None:
         self.machines = {m.name: m for m in machines}
+        # The scenario's synthetic usage (relay.workload.Workload), or None: then nothing below depends on it.
+        self.workload = workload
         self.clock = clock
         self.faults = list(faults or [])
         self.jobs = list(jobs or [])
         self.day_start = clock() - clock() % 86400
+        self.started = clock()  # the planning forecasts start here, so they do not change as the day goes on
         self.events: List[Dict[str, Any]] = []
         self.services: Dict[str, SimService] = {}
         self._at: Optional[float] = None  # the boundary being processed, when it is earlier than the clock
@@ -182,6 +188,8 @@ class SimWorld:
 
     def _broken(self, svc: SimService, host: str) -> bool:
         inst = svc.instances.get(host)
+        if self.workload is not None and not self.workload.runs(host, svc.kind):
+            return True  # the host lacks the service's runtime: the copy starts but never works
         return any(f.active and f.kind == "breaks_service" and f.machine == host and f.detail.get("service") == svc.name
                    and (not f.detail.get("new_only") or (inst is not None and inst.moved))
                    for f in self.faults)
@@ -245,14 +253,21 @@ class SimWorld:
         if self.usage(name) + svc.size > m.capacity:
             return {"ok": False, "error": f"{name} has no room: {self.usage(name)} of {m.capacity} environments in use"}
         copy_s = svc.copy_s if svc.data == "local" else 0.0
+        source = None
         if svc.data == "local":
             sources = [h for h in svc.instances if self._instance_state(svc, h) in ("ready", "broken")]
             if not sources:
                 return {"ok": False, "error": f"no running copy of {service} to copy its data from"}
+            source = svc.active if svc.active in sources else sorted(sources)[0]
+        extra: Dict[str, Any] = {}
+        if self.workload is not None:
+            copy_s *= self.workload.copy_factor(name)  # a remote machine copies slower
+            if source is not None:
+                extra["source"] = source  # the instance the copy reads from: the usage cost charges it
         now = self.clock()
         svc.instances[name] = SimInstance(ready_at=now + copy_s, moved=True)
         m.copying_until = max(m.copying_until, now + copy_s)
-        self._log(name, "service_started", service=service, copy_s=copy_s)
+        self._log(name, "service_started", service=service, copy_s=copy_s, **extra)
         self._eval_services()
         return {"ok": True, "service": service, "copying_s": copy_s, "running": True}
 
@@ -444,6 +459,14 @@ class SimWorld:
                 for j in self.jobs if j.runs_on == name]} if any(j.runs_on == name for j in self.jobs) else {}),
         }
 
+    def planning(self, name: str) -> Dict[str, Any]:
+        """The machine's private planning facts from the workload (its cpu, own load, runtimes, and its own
+        services' users), for its own agent's status only: never in facts(), which any agent can read."""
+        if self.workload is None:
+            return {}
+        homes = [s.name for s in self.services.values() if s.home == name]
+        return self.workload.planning(name, homes, self.started)
+
     def job_state(self, j: Job) -> str:
         """What the job's own log would say today: not run yet, running, ok, or missed and why."""
         if j.result == "missed":
@@ -533,7 +556,19 @@ class SimDriver:
         return self.world.rollback(self.machine)
 
     def status(self) -> Dict[str, Any]:
-        return self.world.status(self.machine)
+        st = self.world.status(self.machine)
+        planning = self.world.planning(self.machine)
+        if planning:
+            st["planning"] = planning  # only this machine's agent sees it (your_machine_now.planning)
+        return st
+
+    def copy_factors(self) -> Dict[str, float]:
+        """How much longer a copy to each machine takes than a service's copy_minutes, where it is not 1: public
+        (any agent knows which machines are remote), so the options view shows copy minutes per target."""
+        wl = self.world.workload
+        if wl is None:
+            return {}
+        return {m: wl.copy_factor(m) for m in self.world.machines if wl.copy_factor(m) != 1.0}
 
     def done(self) -> Dict[str, Any]:
         return {"ok": True}
@@ -578,6 +613,8 @@ def _hhmm(t: float) -> str:
 def scenario_faults(name: str) -> List[Fault]:
     if name in ("clean", "slot-clash", "stubborn", "backup-window", "service-migration", "migration-capacity"):
         return []
+    if name in PLACEMENT_SCENARIOS:  # their faults come from the workload (a missing runtime breaks a copy)
+        return []
     if name == "migration-fails":  # env-faas does not run on rack-laptop (say, its environment kind is missing)
         return [Fault("breaks_service", "rack-laptop", {"service": "env-faas"})]
     if name == "rsync-break":
@@ -591,9 +628,35 @@ def scenario_faults(name: str) -> List[Fault]:
     raise ValueError(f"unknown scenario {name}")
 
 
+# The placement milestone (docs/PLACEMENT-DESIGN.md): services with synthetic usage and real choices of where and
+# when they move. Each has a workload (relay.simrun, next to its config); a and b are mirrors.
+PLACEMENT_SCENARIOS = ("placement-load-a", "placement-load-b", "placement-pack", "placement-peaks", "placement-runtime-a",
+                       "placement-runtime-b", "placement-spare")
 SCENARIOS = ("clean", "backup-window", "rsync-break", "slot-clash", "stale-status", "crash-mid-reboot", "stubborn",
-             "lost-machine", "service-migration", "migration-capacity", "migration-fails")
-SERVICE_SCENARIOS = ("service-migration", "migration-capacity", "migration-fails")
+             "lost-machine", "service-migration", "migration-capacity", "migration-fails") + PLACEMENT_SCENARIOS
+SERVICE_SCENARIOS = ("service-migration", "migration-capacity", "migration-fails") + PLACEMENT_SCENARIOS
+# The mirror pairs: one config, two workloads whose best targets differ (bench/plan_search.py checks it).
+MIRRORS = (("placement-load-a", "placement-load-b"), ("placement-runtime-a", "placement-runtime-b"))
+
+
+def mirror_base(scenario: str) -> str:
+    """A mirror variant's pair name without the variant ("placement-load" for placement-load-a and -b); any other
+    scenario as it is."""
+    for a, b in MIRRORS:
+        if scenario in (a, b):
+            return a[:-2]
+    return scenario
+
+
+def rotation_key(seed: Optional[int], run: str, scenario: str) -> str:
+    """The key of the seeded rotation an options-mode view lists machines and services in: the seed, else the run's
+    name with a mirror variant's name made the pair's, so runs a and b of one index (sim-placement-load-a-llm-1 and
+    sim-placement-load-b-llm-1) show the same lists: a list-position follower is then right in at most one variant.
+    run_sim and bench/analyze_sim.py both call it, so the analyzer rebuilds the lists the agents saw."""
+    if seed is not None:
+        return str(seed)
+    base = mirror_base(scenario)
+    return run.replace(scenario, base) if base != scenario else run
 
 
 def touched(world: SimWorld) -> Set[str]:

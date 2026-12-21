@@ -155,6 +155,12 @@ class Store:
             row = self._db.execute("SELECT config FROM runs WHERE run = ?", (run,)).fetchone()
             return row["config"] if row else config_text
 
+    def run_config(self, run: str) -> Optional[str]:
+        """The config text the run was started with, or None (no such run)."""
+        with self._lock:
+            row = self._db.execute("SELECT config FROM runs WHERE run = ?", (run,)).fetchone()
+        return row["config"] if row else None
+
     def set_alive(self, run: str, ts: float) -> None:
         """Record that the hub serving `run` was running at `ts` (its heartbeat)."""
         with self._lock:

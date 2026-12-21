@@ -17,7 +17,8 @@ from .channel import Channel, ConfigMismatch, new_run_name
 from .client import HubClient, HubError
 from .config import ConfigError, expand, load
 from .hub import Hub, Tokens
-from .rules import ALLOW_FILE, allow_file_text, guests_text as rules_guests_text
+from .rules import ALLOW_FILE, DECISION_HELPS, allow_file_text, guests_text as rules_guests_text
+from .services import SERVICE_HELPS
 from .store import Store
 
 
@@ -102,6 +103,12 @@ def cmd_tokens(args: argparse.Namespace) -> int:
     return 0
 
 
+def decision_choices(reason: str) -> str:
+    """The decisions a help of this reason takes, as relay answer --decision lists them (down only for services
+    that hold a machine up)."""
+    return "|".join(SERVICE_HELPS.get(reason, ("wait", "skip")))
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     st = _client(args, "person").state()
     if args.json:
@@ -115,8 +122,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     for m in unscheduled:
         print(f"  no slot: {m:<12} {st['phases'][m]}")
     for h in st.get("helps") or [{"id": x} for x in st["help_open"]]:
-        if h.get("reason") in ("overdue", "timeout", "no_checker"):
-            print(f"  help {h['id']} ({h['reason']}, {h.get('machine')}): relay answer {h['id']} \"...\" --decision wait|skip")
+        if h.get("reason") in DECISION_HELPS:
+            print(f"  help {h['id']} ({h['reason']}, {h.get('machine')}): relay answer {h['id']} \"...\" "
+                  f"--decision {decision_choices(h['reason'])}")
         else:
             print(f"  help {h['id']}" + (f" ({h['reason']})" if h.get("reason") else "") + f": relay answer {h['id']} \"...\"")
     if st.get("allow_reboot"):
@@ -646,8 +654,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     s = sub.add_parser("answer", help="answer a help message")
     s.add_argument("help_id", type=int)
     s.add_argument("text", nargs="?", help=f'the answer (with --allow-reboot it may be left out: "{ANSWER_ALLOW_TEXT}")')
-    s.add_argument("--decision", choices=["wait", "skip"],
-                   help="for a machine that is late or did not act in time: wait longer, or skip it for today")
+    s.add_argument("--decision", choices=["wait", "skip", "down"],
+                   help="for a machine that is late or did not act in time: wait longer, or skip it for today; for "
+                        "a machine's services that hold it up in its slot (services_held, also the machine's own "
+                        "planned down): down lets them go down with it")
     s.add_argument("--allow-reboot", action="store_true",
                    help="answering a machine agent's help: allow that machine to reboot while its containers or "
                         "VMs run (the way to allow it after approval; in a real run with the guests kept running it "

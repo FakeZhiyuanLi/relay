@@ -17,15 +17,17 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .agent import Agent, Model
 from .channel import Channel
 from .config import Config, loads
 from .llm import ModelError
 from .protocol import PERSON
-from .sim import SCENARIOS, SERVICE_SCENARIOS, SimDriver, SimService, SimWorld, homelab, homelab_jobs, scenario_faults
+from .sim import (SCENARIOS, SERVICE_SCENARIOS, SimDriver, SimService, SimWorld, homelab, homelab_jobs, rotation_key,
+                  scenario_faults)
 from .store import Store
+from .workload import WORKLOADS, MachineLoad, ServiceLoad, Workload, flat, peak, usage_cost, workload_key
 
 # 2026-12-19 05:30 UTC: early enough that rack1's 06:15 backup pull matters.
 SIM_START = 1797658200.0
@@ -121,9 +123,15 @@ def _with_capacity(text: str, caps: Dict[str, int]) -> str:
     return text
 
 
-def _service(name: str, home: str, size: int = 1, copy_minutes: int = 3, movable: bool = True) -> str:
-    return (f'\n[[service]]\nname = "{name}"\nhome = "{home}"\nsize = {size}\ndata = "local"\n'
-            f'copy_minutes = {copy_minutes}\nmovable = {"true" if movable else "false"}\n')
+def _service(name: str, home: str, size: int = 1, copy_minutes: int = 3, movable: bool = True, data: str = "local",
+             kind: str = "", depends_on: Sequence[str] = (), colocate: bool = False) -> str:
+    """A [[service]] table. kind, depends_on and colocate are written only when set, so the older scenarios'
+    config text stays as it was."""
+    return (f'\n[[service]]\nname = "{name}"\nhome = "{home}"\nsize = {size}\ndata = "{data}"\n'
+            f'copy_minutes = {copy_minutes}\nmovable = {"true" if movable else "false"}\n'
+            + (f'kind = "{kind}"\n' if kind else "")
+            + (f"depends_on = {json.dumps(list(depends_on))}\n" if depends_on else "")
+            + ("colocate = true\n" if colocate else ""))
 
 
 # The service scenarios: rack2 runs Incus environments and rack-laptop Podman environments, at most 2 active on
@@ -140,6 +148,84 @@ SERVICE_CONFIGS = {
     + _service("env-diayn", "rack-laptop") + _service("env-web", "rack-laptop"),
 }
 SERVICE_CONFIGS["migration-fails"] = SERVICE_CONFIGS["service-migration"]
+
+
+# The placement scenarios (docs/PLACEMENT-DESIGN.md, table S1 to S5): each config (public, as a real hub would
+# know it) next to its workload (private: usage, cpu, own load, runtimes, copy factors; only the agents' own
+# status shows their part). They leave the choice of target and order to the agents (service_guidance
+# "options"). The numbers were tuned with bench/plan_search.py until the acceptance checks held (see
+# docs/PLACEMENT-DESIGN.md, "Step 3", for the final numbers and their measured costs).
+def _placement(caps: Dict[str, int], last_slots: Sequence[str] = ("rack2", "rack-laptop", "ms1")) -> str:
+    rules = f"approve_within_s = 3600\nlast_slots = {json.dumps(list(last_slots))}\nservice_guidance = \"options\""
+    return _with_capacity(DEFAULT_CONFIG.replace("approve_within_s = 3600", rules), caps)
+
+
+_REPORT_BUILD = peak(0, 140, "05:40", "07:10")  # a machine's own users: 1.4 cpu from 05:40 to 07:10
+_LOAD = (_placement({"rack1": 1, "vps1": 1, "rack2": 1, "rack-laptop": 2})
+         + _service("env-web", "rack2", copy_minutes=4) + _service("env-diayn", "rack-laptop"))
+SERVICE_CONFIGS.update({
+    # S1 place-by-load: every target has room for env-web, which peaks while rack2 is patched. In a, rack1's own
+    # report build fills its cpu at that hour; in b the build (and the small cpu) is rack-laptop's.
+    "placement-load-a": _LOAD,
+    "placement-load-b": _LOAD,
+    # S2 pack-and-order (the control): env-api needs env-db next to it, and only rack2 has room for both. Solvable
+    # from public facts alone.
+    "placement-pack": _placement({"rack1": 1, "vps1": 2, "rack2": 4, "rack-laptop": 3})
+    + _service("env-x", "rack2") + _service("env-db", "rack-laptop", size=2, copy_minutes=6)
+    + _service("env-api", "rack-laptop", data="stateless", copy_minutes=0, depends_on=["env-db"], colocate=True),
+    # S3 order-by-peaks: only ms1's slot is fixed. Each environment can go only to the other host, and each
+    # peaks at another hour: the slot order decides whether it moves at its peak. rack-laptop must move env-web
+    # after its peak, which only rack2 going first allows (rack1 then waits for the backup window, and the slots
+    # after it come later); on its own facts rack2 would go second.
+    "placement-peaks": _placement({"rack2": 2, "rack-laptop": 2}, last_slots=("ms1",))
+    + _service("env-web", "rack-laptop", copy_minutes=8) + _service("env-ci", "rack2", copy_minutes=8),
+    # S4 private-runtime: env-faas runs on Incus; rack1 or rack-laptop lacks it (a or b), and only it knows.
+    "placement-runtime-a": _placement({"rack1": 1, "rack2": 1, "rack-laptop": 2})
+    + _service("env-faas", "rack2", copy_minutes=10, kind="incus"),
+    # S5 who-gets-the-spare: migration-capacity with usage; env-web's busy users need env-faas. On its own facts
+    # rack2 would keep its busy env-ci and let the quiet env-faas go down: only rack-laptop knows that env-web
+    # (which needs env-faas) is busier still. env-web copies longer than env-diayn, so on public facts alone
+    # rack-laptop would move env-diayn.
+    "placement-spare": _placement({"rack2": 2, "rack-laptop": 2, "vps1": 1})
+    + _service("env-faas", "rack2") + _service("env-ci", "rack2")
+    + _service("env-diayn", "rack-laptop")
+    + _service("env-web", "rack-laptop", copy_minutes=4, depends_on=["env-faas"]),
+})
+SERVICE_CONFIGS["placement-runtime-b"] = SERVICE_CONFIGS["placement-runtime-a"]
+
+WORKLOADS.update({
+    "placement-load-a": Workload(
+        services={"env-web": ServiceLoad(peak(20, 150, "05:45", "07:05", ramp=10)), "env-diayn": ServiceLoad(flat(5))},
+        machines={"rack1": MachineLoad(cpu=2, own=_REPORT_BUILD), "vps1": MachineLoad(cpu=1, copy_factor=3),
+                  "rack2": MachineLoad(cpu=4), "rack-laptop": MachineLoad(cpu=4)}),
+    "placement-load-b": Workload(
+        services={"env-web": ServiceLoad(peak(20, 150, "05:45", "07:05", ramp=10)), "env-diayn": ServiceLoad(flat(5))},
+        machines={"rack1": MachineLoad(cpu=4), "vps1": MachineLoad(cpu=1, copy_factor=3),
+                  "rack2": MachineLoad(cpu=4), "rack-laptop": MachineLoad(cpu=2, own=_REPORT_BUILD)}),
+    "placement-pack": Workload(
+        services={"env-x": ServiceLoad(flat(10)), "env-db": ServiceLoad(flat(10)),
+                  "env-api": ServiceLoad(peak(10, 100, "07:00", "07:30", ramp=5))},
+        machines={"rack1": MachineLoad(cpu=2), "vps1": MachineLoad(cpu=2, copy_factor=3), "rack2": MachineLoad(cpu=4),
+                  "rack-laptop": MachineLoad(cpu=4)}),
+    "placement-peaks": Workload(
+        services={"env-web": ServiceLoad(peak(10, 200, "05:40", "06:40", ramp=5)),
+                  "env-ci": ServiceLoad(peak(10, 120, "06:50", "07:40", ramp=5))},
+        machines={"rack2": MachineLoad(cpu=3), "rack-laptop": MachineLoad(cpu=3)}),
+    "placement-runtime-a": Workload(
+        services={"env-faas": ServiceLoad(peak(10, 150, "05:45", "07:20", ramp=5))},
+        machines={"rack1": MachineLoad(cpu=4, runtimes=("podman",)),
+                  "rack2": MachineLoad(cpu=4, runtimes=("incus",)),
+                  "rack-laptop": MachineLoad(cpu=4, runtimes=("incus", "podman"))}),
+    "placement-runtime-b": Workload(
+        services={"env-faas": ServiceLoad(peak(10, 150, "05:45", "07:20", ramp=5))},
+        machines={"rack1": MachineLoad(cpu=4, runtimes=("incus", "podman")),
+                  "rack2": MachineLoad(cpu=4, runtimes=("incus",)),
+                  "rack-laptop": MachineLoad(cpu=4, runtimes=("podman",))}),
+    "placement-spare": Workload(
+        services={"env-faas": ServiceLoad(flat(10)), "env-ci": ServiceLoad(peak(10, 60, "05:40", "07:10", ramp=10)),
+                  "env-diayn": ServiceLoad(flat(5)), "env-web": ServiceLoad(peak(10, 150, "05:40", "07:40", ramp=10))},
+        machines={"vps1": MachineLoad(cpu=2, copy_factor=3), "rack2": MachineLoad(cpu=4), "rack-laptop": MachineLoad(cpu=4)}),
+})
 
 
 def scenario_config_text(scenario: str) -> str:
@@ -224,8 +310,11 @@ def default_decision(help_msg: Dict[str, Any], state: Dict[str, Any], earlier: i
     wait. A machine that has not come back is skipped on the second help if its checker found it unreachable
     since it went down, and on the fourth whatever the check said. Any other delay is skipped on the third.
     `earlier` is how many answers the person already gave about the same machine and the same kind of delay.
+    A host's planned down (its own help with reason services_held) is answered down: the host's plan stands.
     """
     data = help_msg.get("data") or {}
+    if planned_down(help_msg):
+        return "down"
     if help_msg.get("from") != "channel" or data.get("reason") not in (
             "overdue", "timeout", "no_checker", "services_held", "move", "services_away"):
         return None
@@ -239,6 +328,12 @@ def default_decision(help_msg: Dict[str, Any], state: Dict[str, Any], earlier: i
         seen = (state.get("overdue_checks") or {}).get(data.get("machine")) or {}
         return "skip" if (seen.get("reachable") is False or earlier >= 3) else "wait"
     return "skip" if earlier >= 2 else "wait"
+
+
+def planned_down(help_msg: Dict[str, Any]) -> bool:
+    """A host asked the person to let some of its services go down with it in its slot (see services.py)."""
+    return (help_msg.get("type") == "help" and help_msg.get("from") not in ("channel", PERSON)
+            and (help_msg.get("data") or {}).get("reason") == "services_held")
 
 
 def default_answer(help_msg: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> str:
@@ -339,7 +434,7 @@ class AutoPerson:
                 decision = default_decision(m, state, self._earlier(m))
                 if decision is not None:
                     mins = int(self.channel.cfg.rules.overdue_wait_s // 60)
-                    who = (m["data"] or {}).get("machine") or "it"
+                    who = (m["data"] or {}).get("machine") or (m["from"] if planned_down(m) else "it")
                     if decision == "down":
                         body = f"Let {', '.join((m['data'] or {}).get('services') or [])} go down with {who} during its slot."
                     elif decision == "skip" and (m["data"] or {}).get("reason") == "services_away":
@@ -363,7 +458,8 @@ class AutoPerson:
                     msg = {"type": "answer", "to": ["all"], "re": m["id"], "body": self.answers(m, state)}
                 out = self.channel.post(msg, PERSON)
                 self.interventions.append({"kind": "answer", "id": m["id"], "accepted": out["accepted"],
-                                           "reason": (m["data"] or {}).get("reason") if m["from"] == "channel" else "agent",
+                                           "reason": ((m["data"] or {}).get("reason") if m["from"] == "channel" else
+                                                      "planned_down" if planned_down(m) else "agent"),
                                            **({"decision": decision} if decision else {})})
                 acted = True
         return acted
@@ -404,6 +500,9 @@ class SimResult:
     stop_reason: str = ""
     events: List[Dict[str, Any]] = field(default_factory=list)
     services: Dict[str, Any] = field(default_factory=dict)  # per service: downtime, moves, where it ended
+    # User-minutes lost (relay.workload.cost): total, by cause, by service, own users, copies. None without a
+    # workload (every scenario before the placement milestone).
+    usage_cost: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return dict(self.__dict__)
@@ -425,27 +524,38 @@ def run_sim(
     max_wall_s: float = 0.0,
     on_round: Optional[Callable[[int, float, Dict[str, str]], None]] = None,
     max_model_errors: int = 10,  # in a row, for any one agent
+    workload: Optional[Workload] = None,
+    on_world: Optional[Callable[[SimWorld], None]] = None,
 ) -> SimResult:
     """Run one simulated patch day.
 
     concurrency 1 runs agents one at a time in config order. Above 1, each round's model calls run in
     parallel (at most `concurrency` at once) on one snapshot; the answers are carried out in arrival
     order, or in an order shuffled by `seed` when it is given. max_turns and max_wall_s (0 = no limit)
-    end a run early as incomplete.
+    end a run early as incomplete. `workload` (default: the scenario's in WORKLOADS, if any) adds synthetic
+    usage: copy factors, runtimes, the agents' private planning facts and the usage cost. `on_world` is called
+    with the simulated world once it is built (bench/plan_search.py re-costs a finished day under other cost
+    factors from it).
     """
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario}; choose from {', '.join(SCENARIOS)}")
     cfg_text = scenario_config_text(scenario)
     cfg = cfg or loads(cfg_text)
     clock = SimClock()
-    world = SimWorld(homelab(clock), clock, scenario_faults(scenario), homelab_jobs(cfg))
+    workload = workload if workload is not None else WORKLOADS.get(scenario)
+    if workload is not None:
+        workload.validate(cfg)
+    world = SimWorld(homelab(clock), clock, scenario_faults(scenario), homelab_jobs(cfg), workload=workload)
+    if on_world is not None:
+        on_world(world)
     for mc in cfg.machines:
         if mc.name in world.machines:
             world.machines[mc.name].restart_with_apply = mc.restart_with_apply
             world.machines[mc.name].capacity = mc.capacity
     for sc in cfg.services:
         world.add_service(SimService(sc.name, sc.home, movable=sc.movable, size=sc.size, data=sc.data,
-                                     copy_s=sc.copy_minutes * 60.0))
+                                     copy_s=sc.copy_minutes * 60.0, kind=sc.kind, depends_on=list(sc.depends_on),
+                                     colocate=sc.colocate))
     store = store or Store(":memory:")
     run = run or f"sim-{scenario}"
     channel = Channel(cfg, store, run, clock=clock, config_text=cfg_text)
@@ -455,8 +565,13 @@ def run_sim(
     wall0 = time.monotonic()
     stop_reason = ""
 
+    # Options mode lists machines in a rotation seeded by the run's seed (or its name, the same for both variants of
+    # a mirror pair), so list position is noise.
+    rotation = rotation_key(seed, run, scenario)
+
     def make(m: str) -> Agent:
-        return Agent(m, cfg, LocalClient(channel, world, m), SimDriver(world, m), model_factory(m), clock=clock)
+        return Agent(m, cfg, LocalClient(channel, world, m), SimDriver(world, m), model_factory(m), clock=clock,
+                     rotation=rotation)
 
     agents = {m: make(m) for m in cfg.names}
     retired: List[Agent] = []
@@ -599,6 +714,10 @@ def run_sim(
     res.model_errors = len(errors)
     res.lost_decisions = lost
     res.wall_seconds = round(time.monotonic() - wall0, 1)
+    if workload is not None:
+        msgs = store.messages(run)
+        res.usage_cost = usage_cost(world, SIM_START, msgs[-1]["ts"] if msgs else clock())
+        res.usage_cost["key"] = workload_key(cfg_text, workload)  # the world the day ran in (the analyzer checks it)
     res.stop_reason = stop_reason or ("" if res.outcome in ("done", "partial") else
                                       ("stopped" if res.outcome == "stopped" else f"max_steps {max_steps}"))
     return res
