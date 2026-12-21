@@ -796,3 +796,63 @@ Add `[rules] service_guidance = "guided" | "options"`. The default `guided` keep
 - **Batch:** 7 variants (S1a, S1b, S2, S3, S4a, S4b, S5) × 3 runs = 21 days, about $65 to $85.
 - **Muted ablation:** S1a and S3 × 3 = 6 days, about $20.
 - **Total:** about $100. Run Qwen locally first, at no cost, to debug the scenarios before spending.
+
+# Opus pilot (2026-12-21)
+
+Opus 5.5 played one options-mode day per scenario at eba47ed (simulation). No reasoning is logged; the evidence is messages, `why` lines and notes.
+
+## What Opus did well
+
+- ULM at the oracle in 5 of 7 days: load-a/b 307.5, runtime-a/b 750, spare 1735.
+- Clean execution: 0 invalid answers in 1384 calls, no errors or rollbacks, 26 of 26 moves.
+- It used disclosed private facts where they decided the placement. Load-a and load-b: env-web went to the machine with free cpu, and flipped with the mirror under the same list order. Runtime-b: env-faas to rack1 for incus (second listed, not roomiest). Spare: rack2 gave vps1's only room to env-faas, not its own busier env-ci, because rack-laptop disclosed env-web's 150-user peak. No planner without notes does that.
+- Forecasts were disclosed truthfully and in time.
+- Pack: plan equal to the oracle, day better (45.8 against 58), because rack-laptop brought env-db home before env-api. The pack oracle is therefore beatable.
+
+## Where it failed and why
+
+Both misses are slot orders. The cause is mostly protocol and view.
+
+**Peaks (1043.9; oracle 80, naive 840).**
+1. Race (protocol). vps1 and rack1 hold no services, so they claimed slots 1 and 2 in the same round that rack-laptop and rack2 posted forecasts. Leases are first come, first served. Best reachable cost rose from 80 to 460 (plan replay).
+2. Projection (view). rack-laptop took slot 3 because it was projected at 06:59, after env-web's 05:40-06:40 peak. The projection gives every slot 30 minutes, which also pulled rack1 into the backup-pull hold. Real slots took 7 and 11 minutes, so slot 3 opened at 05:48, mid-peak. Cost rose from 460 to 1036.6. Under the projection this order was better (about 300 against 520, estimated).
+3. Prompt (protocol). It never says slot order changes ULM, and it tells agents not to reason about job windows.
+4. Model share (small). Agents read projected starts as actual times, although the prompt says slots open when earlier ones pass. Nobody re-proposed. The "may start before its projected time" caveat went only to the person, after the agrees.
+
+**Spare (ULM at the oracle; day 155 min against 107).** rack1 won a same-round race for slot 1 (its call returned 0.8 s sooner). vps1's slot opened at 05:41, one minute past the hidden job-hold cut, and waited until 06:29. Agents cannot see real durations or the 5-minute margin, so no agent could derive the right order.
+
+## What is luck and what is planning
+
+One day per scenario is n = 1. The 12 of 14 (p = 0.0002) overstates it:
+- 4 informed and cited (env-web load-a/b, env-faas runtime-b and spare).
+- 1 probably informed but confounded (runtime-a: the right machine was also first listed and roomiest).
+- 3 from public or own facts; 2 with one target (move or down, peaks); 2 unplanned slot orders (runtime-a/b).
+
+The fair reading is the public-facts test (4 of 4, p = 0.0625) plus spare env-faas. Opus used the disclosed fact wherever it was decisive and visible. vps1-first comes from call latency. Opus did not plan slot order.
+
+## Bugs or harness issues found
+
+- Projections use a 30-minute floor; real durations and the job-hold margin are hidden.
+- Slot leases go to the fastest model call, so order is not reproducible.
+- The brief's caveat and job warnings reach only the person.
+- PlanModel returns services alphabetically.
+- The 900 s move deadline ignores copies queued on the taker: a needless timeout and Help in peaks.
+- `disclosure()` reads only notes; it missed a runtime fact in a runtime-a survey.
+- The analyzer's null treats "down" as an equal choice and counts slot races as decisions. Its missed-objection check fired when the holder's view showed no conflict.
+- The 25 "lost answers" are expected `wait` answers from the round ms1 took the hub down. No decision changed.
+- `bench/dump_run.py` opens the database read-write.
+
+## Recommended changes before a 3-day batch
+
+1. Bind no lease until every machine has posted its note, or add a re-propose round. Removes the peaks race. Gate on options mode: guided unchanged.
+2. Project slots with per-machine minutes and show the job-hold cut. Fixes peaks' slot 3 and spare's order. Changes guided too (shared rules code); rerun one guided day.
+3. Options prompt: say slot order sets ULM and day length; drop the job-window ban. Guided unchanged.
+4. PlanModel: dependencies home first; recompute optima.json so pack joins the totals. Agents unchanged.
+5. Move deadline from copy time plus queued copies. Removes false Helps. Changes guided too.
+6. Analyzer: disclosure in any body, targets-only null, slot orders scored separately, objections judged on the holder's view, spare day length apart from judgement. Agents unchanged.
+7. Require a `why` naming the facts used (options prompt only), or log reasoning summaries (needs thinking, which changes cost and maybe behaviour).
+8. Seed arrival order; rotate lists so first listed and roomiest are not the answer. No mode change.
+
+## Cost
+
+$34.06 for 7 days, $4.87 a day ($3.48-$5.93): above the design's $3-4, inside the toml's $4-7. Calls averaged 8,489 prompt tokens against 5,151 estimated. Uncached input is 86% of spend, mostly the Recent messages window. A 21-day batch costs about $100 ($73-125), inside the $12/day cap. A cache-friendly layout could save 40-50%, but it changes the prompt in both modes; keep the prompt for comparability.
