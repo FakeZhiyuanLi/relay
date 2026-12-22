@@ -78,6 +78,12 @@ class Rules:
     # How the agents' view words the service moves: "guided" names each step (move X to one of the targets);
     # "options" (the placement scenarios) leaves the choice of target and order to the agents.
     service_guidance: str = "guided"
+    # Options mode only (docs/PLACEMENT-DESIGN.md, "Round 2"): the channel takes no propose until every machine has
+    # posted a note, or until this long after the run's first message (a silent agent cannot hold the day).
+    notes_within_s: int = 120
+    # Options mode only: when the last note closes that window, proposals open this long after it, so every agent
+    # has read the closing note before a propose is taken (an answer decided before it is refused, not accepted).
+    notes_grace_s: int = 5
 
     @property
     def placement_data(self) -> bool:
@@ -311,9 +317,11 @@ def validate(cfg: Config) -> None:
         home = sum(s.size for s in cfg.services if s.home == m.name and s.movable)
         if home > m.capacity:
             raise ConfigError(f"{m.name}: its movable services need {home} environments, more than its capacity {m.capacity}")
-    for k in ("overdue_wait_s",):
+    for k in ("overdue_wait_s", "notes_within_s"):
         if getattr(r, k) < 5:
             raise ConfigError(f"[rules] {k} must be at least 5 seconds")
+    if not 1 <= r.notes_grace_s <= 300:
+        raise ConfigError("[rules] notes_grace_s must be 1 to 300 seconds")
     for k, lo, hi in (("check_retries", 0, 5), ("check_retry_s", 5, 300)):
         v = getattr(r, k)
         if not isinstance(v, int) or isinstance(v, bool) or not (lo <= v <= hi):

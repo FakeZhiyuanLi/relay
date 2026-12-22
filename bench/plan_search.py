@@ -5,9 +5,9 @@
     python3 bench/plan_search.py --check               # recompute and compare with bench/optima.json
 
 A plan (relay/planner.py) is the order of the free slots, a machine or "down" for each movable service, and each
-host's move order. The search enumerates every plan the fixed slots allow: every order of the free machines, every
-machine with capacity for the service (and "down") for each service, and every move order of the services a host
-moves. Each plan runs once through run_sim (concurrency 1, the scripted PlanModel); a plan whose step the channel
+host's move order and return order. The search enumerates every plan the fixed slots allow: every order of the free
+machines, every machine with capacity for the service (and "down") for each service, and every order in which a host
+moves two or more services out and takes them back (the return order since Round 2, step 3). Each plan runs once through run_sim (concurrency 1, the scripted PlanModel); a plan whose step the channel
 refuses, or whose day does not end done, is infeasible. Plans are ranked lexicographically: user-minutes lost (ULM),
 then day length, then moves.
 

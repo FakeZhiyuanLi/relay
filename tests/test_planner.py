@@ -39,6 +39,11 @@ class Plans(unittest.TestCase):
         self.assertEqual(p.downs(), ["env-x"])
         self.assertEqual(p.describe(), "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>down; "
                                        "rack-laptop: env-db,env-api")
+        self.assertNotIn("return_order", p.to_dict())  # as before Round 2 when it has none
+        q = Plan(p.order, p.placement, p.move_order, {"rack-laptop": ("env-db", "env-api")})
+        self.assertEqual(Plan.from_dict(json.loads(json.dumps(q.to_dict()))), q)
+        self.assertEqual(q.describe(), p.describe() + "; back rack-laptop: env-db,env-api")
+        self.assertEqual(Plan.parse(q.describe()), q)
 
     def test_the_plan_space_leaves_out_only_machines_that_never_have_room(self):
         cfg = loads(SERVICE_CONFIGS["placement-pack"])
@@ -53,17 +58,23 @@ class Plans(unittest.TestCase):
         # A move order only where a host moves two services.
         self.assertTrue(all(set(p.move_order) <= {"rack-laptop"} for p in plans))
         self.assertTrue(all(len(p.move_order.get("rack-laptop", ())) in (0, 2) for p in plans))
+        # And a return order (Round 2) exactly where there is a move order: both orders of the two services.
+        self.assertTrue(all(set(p.return_order) == set(p.move_order) for p in plans))
+        both = [p for p in plans if p.move_order]
+        self.assertEqual({p.return_order["rack-laptop"] for p in both}, {("env-db", "env-api"), ("env-api", "env-db")})
 
 
 class PlanModels(unittest.TestCase):
     def test_it_follows_the_slot_order_targets_and_move_order_and_the_log_gives_the_plan_back(self):
         plan = Plan(("vps1", "rack1"), {"env-x": "vps1", "env-db": "rack2", "env-api": "rack2"},
-                    {"rack-laptop": ("env-db", "env-api")})
+                    {"rack-laptop": ("env-db", "env-api")}, {"rack-laptop": ("env-db", "env-api")})
         store, decisions = Store(":memory:"), []
         res = day("placement-pack", plan, store, decisions)
         self.assertEqual(res.outcome, "done")
         self.assertEqual(res.order[:2], ["vps1", "rack1"])
         self.assertEqual(realised_plan(store.messages("r"), loads(SERVICE_CONFIGS["placement-pack"])), plan)
+        backs = [m["data"]["service"] for m in store.messages("r") if m["type"] == "move_back" and m["from"] == "rack-laptop"]
+        self.assertEqual(backs, ["env-db", "env-api"])  # the plan's return order, not name order
         self.assertEqual([(d["service"], d["chose"]) for d in decisions],
                          [("env-x", "vps1"), ("env-db", "rack2"), ("env-api", "rack2")])
         self.assertEqual(decisions[0]["targets"], ["rack1", "vps1"])  # what the channel listed then

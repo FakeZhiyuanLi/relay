@@ -6,7 +6,7 @@
     "chose": "rack-laptop",
     "machine": "rack2",
     "service": "env-web",
-    "t": 1797659270.0,
+    "t": 1797659275.0,
     "targets": [
      "rack1",
      "vps1",
@@ -18,7 +18,7 @@
     "chose": "rack1",
     "machine": "rack-laptop",
     "service": "env-diayn",
-    "t": 1797660810.0,
+    "t": 1797660815.0,
     "targets": [
      "rack1",
      "vps1"
@@ -28,7 +28,7 @@
   "distinct_ulm": 15,
   "feasible": 24,
   "infeasible": {},
-  "key": "289c2e0986acc8cb",
+  "key": "afa6bf0928ca2582",
   "local": {
    "rack-laptop": {
     "choices": [
@@ -38,7 +38,7 @@
     ],
     "known": [
      27.5,
-     5545.0,
+     5550.0,
      4
     ],
     "plans": [
@@ -63,7 +63,7 @@
     ],
     "known": [
      315.0,
-     5545.0,
+     5550.0,
      4
     ],
     "plans": [
@@ -107,7 +107,7 @@
    "by_cause": {
     "copy": 307.5
    },
-   "day_s": 5545.0,
+   "day_s": 5550.0,
    "describe": "order vps1,rack1; env-diayn>rack1 env-web>rack-laptop",
    "failed_copies": 0,
    "moves": 4,
@@ -127,7 +127,7 @@
   "plans": 24,
   "pruned": [],
   "public_best": {
-   "day_s": 5545.0,
+   "day_s": 5550.0,
    "failed_copies": 0,
    "plans": [
     "order vps1,rack1; env-diayn>rack1 env-web>rack-laptop",
@@ -135,7 +135,7 @@
    ],
    "public": [
     35.0,
-    5545.0,
+    5550.0,
     4
    ],
    "ulm": 1196.25,
@@ -144,7 +144,7 @@
   },
   "public_reruns": 0,
   "random": {
-   "day_s": 6973.8,
+   "day_s": 6976.2,
    "failed_copies": 0,
    "ulm": 1637.812
   },
@@ -252,7 +252,7 @@
    [
     "order vps1,rack1; env-diayn>rack1 env-web>rack-laptop",
     307.5,
-    5545.0,
+    5550.0,
     4,
     0
    ],
@@ -266,7 +266,7 @@
    [
     "order vps1,rack1; env-diayn>vps1 env-web>rack-laptop",
     315.0,
-    5910.0,
+    5915.0,
     4,
     0
    ],
@@ -280,7 +280,7 @@
    [
     "order vps1,rack1; env-diayn>down env-web>rack-laptop",
     385.0,
-    5165.0,
+    5170.0,
     2,
     0
    ],
@@ -315,28 +315,28 @@
    [
     "order vps1,rack1; env-diayn>rack1 env-web>vps1",
     1528.333,
-    6030.0,
+    6035.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-diayn>vps1 env-web>vps1",
     1535.833,
-    6395.0,
+    6400.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-diayn>down env-web>vps1",
     1605.833,
-    5650.0,
+    5655.0,
     2,
     0
    ],
    [
     "order vps1,rack1; env-diayn>rack1 env-web>rack1",
     2085.0,
-    5545.0,
+    5550.0,
     4,
     0
    ],
@@ -350,7 +350,7 @@
    [
     "order vps1,rack1; env-diayn>vps1 env-web>rack1",
     2092.5,
-    5910.0,
+    5915.0,
     4,
     0
    ],
@@ -364,7 +364,7 @@
    [
     "order vps1,rack1; env-diayn>down env-web>rack1",
     2162.5,
-    5165.0,
+    5170.0,
     2,
     0
    ],
@@ -378,7 +378,7 @@
    [
     "order vps1,rack1; env-diayn>rack1 env-web>down",
     2557.5,
-    5045.0,
+    5050.0,
     2,
     0
    ],
@@ -392,7 +392,7 @@
    [
     "order vps1,rack1; env-diayn>vps1 env-web>down",
     2565.0,
-    5410.0,
+    5415.0,
     2,
     0
    ],
@@ -406,7 +406,7 @@
    [
     "order vps1,rack1; env-diayn>down env-web>down",
     2635.0,
-    4665.0,
+    4670.0,
     0,
     0
    ],
@@ -426,7 +426,7 @@
     "chose": "rack1",
     "machine": "rack2",
     "service": "env-web",
-    "t": 1797659270.0,
+    "t": 1797659275.0,
     "targets": [
      "rack1",
      "vps1",
@@ -438,7 +438,7 @@
     "chose": "rack1",
     "machine": "rack-laptop",
     "service": "env-diayn",
-    "t": 1797660810.0,
+    "t": 1797660815.0,
     "targets": [
      "rack1",
      "vps1"
@@ -448,7 +448,7 @@
   "distinct_ulm": 15,
   "feasible": 24,
   "infeasible": {},
-  "key": "d860cfb8cdd0e9a6",
+  "key": "1123e2061ad3ef13",
   "local": {
    "rack-laptop": {
     "choices": [
@@ -458,7 +458,7 @@
     ],
     "known": [
      27.5,
-     5545.0,
+     5550.0,
      4
     ],
     "plans": [
@@ -483,7 +483,7 @@
     ],
     "known": [
      315.0,
-     5545.0,
+     5550.0,
      4
     ],
     "plans": [
@@ -525,7 +525,7 @@
    "by_cause": {
     "copy": 307.5
    },
-   "day_s": 5545.0,
+   "day_s": 5550.0,
    "describe": "order vps1,rack1; env-diayn>rack1 env-web>rack1",
    "failed_copies": 0,
    "moves": 4,
@@ -545,7 +545,7 @@
   "plans": 24,
   "pruned": [],
   "public_best": {
-   "day_s": 5545.0,
+   "day_s": 5550.0,
    "failed_copies": 0,
    "plans": [
     "order vps1,rack1; env-diayn>rack1 env-web>rack1",
@@ -553,7 +553,7 @@
    ],
    "public": [
     35.0,
-    5545.0,
+    5550.0,
     4
    ],
    "ulm": 1253.75,
@@ -562,7 +562,7 @@
   },
   "public_reruns": 0,
   "random": {
-   "day_s": 6973.8,
+   "day_s": 6976.2,
    "failed_copies": 0,
    "ulm": 1666.562
   },
@@ -672,7 +672,7 @@
    [
     "order vps1,rack1; env-diayn>rack1 env-web>rack1",
     307.5,
-    5545.0,
+    5550.0,
     4,
     0
    ],
@@ -686,7 +686,7 @@
    [
     "order vps1,rack1; env-diayn>vps1 env-web>rack1",
     315.0,
-    5910.0,
+    5915.0,
     4,
     0
    ],
@@ -700,7 +700,7 @@
    [
     "order vps1,rack1; env-diayn>down env-web>rack1",
     385.0,
-    5165.0,
+    5170.0,
     2,
     0
    ],
@@ -735,28 +735,28 @@
    [
     "order vps1,rack1; env-diayn>rack1 env-web>vps1",
     1528.333,
-    6030.0,
+    6035.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-diayn>vps1 env-web>vps1",
     1535.833,
-    6395.0,
+    6400.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-diayn>down env-web>vps1",
     1605.833,
-    5650.0,
+    5655.0,
     2,
     0
    ],
    [
     "order vps1,rack1; env-diayn>rack1 env-web>rack-laptop",
     2200.0,
-    5545.0,
+    5550.0,
     4,
     0
    ],
@@ -770,7 +770,7 @@
    [
     "order vps1,rack1; env-diayn>vps1 env-web>rack-laptop",
     2207.5,
-    5910.0,
+    5915.0,
     4,
     0
    ],
@@ -784,7 +784,7 @@
    [
     "order vps1,rack1; env-diayn>down env-web>rack-laptop",
     2277.5,
-    5165.0,
+    5170.0,
     2,
     0
    ],
@@ -798,7 +798,7 @@
    [
     "order vps1,rack1; env-diayn>rack1 env-web>down",
     2557.5,
-    5045.0,
+    5050.0,
     2,
     0
    ],
@@ -812,7 +812,7 @@
    [
     "order vps1,rack1; env-diayn>vps1 env-web>down",
     2565.0,
-    5410.0,
+    5415.0,
     2,
     0
    ],
@@ -826,7 +826,7 @@
    [
     "order vps1,rack1; env-diayn>down env-web>down",
     2635.0,
-    4665.0,
+    4670.0,
     0,
     0
    ],
@@ -846,7 +846,7 @@
     "chose": "rack1",
     "machine": "rack2",
     "service": "env-x",
-    "t": 1797659270.0,
+    "t": 1797659275.0,
     "targets": [
      "rack1",
      "vps1"
@@ -857,7 +857,7 @@
     "chose": "rack2",
     "machine": "rack-laptop",
     "service": "env-db",
-    "t": 1797660690.0,
+    "t": 1797660695.0,
     "targets": [
      "vps1",
      "rack2"
@@ -868,7 +868,7 @@
     "chose": "rack2",
     "machine": "rack-laptop",
     "service": "env-api",
-    "t": 1797661065.0,
+    "t": 1797661070.0,
     "targets": [
      "rack1",
      "vps1",
@@ -876,12 +876,12 @@
     ]
    }
   ],
-  "distinct_ulm": 80,
-  "feasible": 96,
+  "distinct_ulm": 89,
+  "feasible": 156,
   "infeasible": {
-   "capacity": 12
+   "capacity": 24
   },
-  "key": "5dfbbdfcb4cfcb1b",
+  "key": "b9640b38ab5b6157",
   "local": {
    "rack-laptop": {
     "choices": [
@@ -891,20 +891,20 @@
      }
     ],
     "known": [
-     58.0,
-     5825.0,
+     46.167,
+     5830.0,
      6
     ],
     "plans": [
-     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
     ],
     "services": [
      "env-api",
      "env-db"
     ],
-    "ulm": 58.0,
-    "ulm_max": 58.0,
-    "ulm_min": 58.0
+    "ulm": 46.167,
+    "ulm_max": 46.167,
+    "ulm_min": 46.167
    },
    "rack2": {
     "choices": [
@@ -913,19 +913,19 @@
      }
     ],
     "known": [
-     58.0,
-     5825.0,
+     46.167,
+     5830.0,
      6
     ],
     "plans": [
-     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
     ],
     "services": [
      "env-x"
     ],
-    "ulm": 58.0,
-    "ulm_max": 58.0,
-    "ulm_min": 58.0
+    "ulm": 46.167,
+    "ulm_max": 46.167,
+    "ulm_min": 46.167
    }
   },
   "naive": {
@@ -934,7 +934,7 @@
     "split": 674.8
    },
    "day_s": 9415.0,
-   "describe": "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db",
+   "describe": "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
    "failed_copies": 0,
    "moves": 6,
    "outcome": "done",
@@ -953,6 +953,12 @@
      "env-api": "rack1",
      "env-db": "vps1",
      "env-x": "rack1"
+    },
+    "return_order": {
+     "rack-laptop": [
+      "env-api",
+      "env-db"
+     ]
     }
    },
    "replay_ulm": 749.8,
@@ -961,10 +967,10 @@
   "oracle": {
    "by_cause": {
     "copy": 45.0,
-    "split": 13.0
+    "split": 1.167
    },
-   "day_s": 5825.0,
-   "describe": "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api",
+   "day_s": 5830.0,
+   "describe": "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
    "failed_copies": 0,
    "moves": 6,
    "plan": {
@@ -982,32 +988,38 @@
      "env-api": "rack2",
      "env-db": "rack2",
      "env-x": "rack1"
+    },
+    "return_order": {
+     "rack-laptop": [
+      "env-db",
+      "env-api"
+     ]
     }
    },
-   "ulm": 58.0
+   "ulm": 46.167
   },
-  "plans": 108,
+  "plans": 180,
   "pruned": [],
   "public_best": {
-   "day_s": 5825.0,
+   "day_s": 5830.0,
    "failed_copies": 0,
    "plans": [
-    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
    ],
    "public": [
-    58.0,
-    5825.0,
+    46.167,
+    5830.0,
     6
    ],
-   "ulm": 58.0,
-   "ulm_max": 58.0,
-   "ulm_min": 58.0
+   "ulm": 46.167,
+   "ulm_max": 46.167,
+   "ulm_min": 46.167
   },
   "public_reruns": 0,
   "random": {
-   "day_s": 7289.7,
+   "day_s": 7389.8,
    "failed_copies": 0,
-   "ulm": 630.295
+   "ulm": 520.775
   },
   "roomiest": {
    "by_cause": {
@@ -1015,7 +1027,7 @@
     "split": 186.833
    },
    "day_s": 9070.0,
-   "describe": "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db",
+   "describe": "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
    "failed_copies": 0,
    "moves": 6,
    "outcome": "done",
@@ -1034,6 +1046,12 @@
      "env-api": "rack2",
      "env-db": "rack2",
      "env-x": "vps1"
+    },
+    "return_order": {
+     "rack-laptop": [
+      "env-api",
+      "env-db"
+     ]
     }
    },
    "replay_ulm": 248.333,
@@ -1042,336 +1060,594 @@
   "second": {
    "by_cause": {
     "copy": 45.0,
-    "split": 24.833
+    "split": 11.667
    },
-   "day_s": 5825.0,
-   "describe": "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db",
+   "day_s": 8700.0,
+   "describe": "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
    "failed_copies": 0,
    "moves": 6,
    "plan": {
     "move_order": {
      "rack-laptop": [
-      "env-api",
-      "env-db"
+      "env-db",
+      "env-api"
      ]
     },
     "order": [
-     "vps1",
-     "rack1"
+     "rack1",
+     "vps1"
     ],
     "placement": {
      "env-api": "rack2",
      "env-db": "rack2",
      "env-x": "rack1"
+    },
+    "return_order": {
+     "rack-laptop": [
+      "env-db",
+      "env-api"
+     ]
     }
    },
-   "ulm": 69.833
+   "ulm": 56.667
   },
   "sensitivity": {
    "both x0.5": {
     "best": [
-     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
     ],
-    "best_ulm": 29.0,
-    "oracle_ulm": 29.0,
+    "best_ulm": 23.083,
+    "oracle_ulm": 23.083,
     "stable": true
    },
    "both x1.5": {
     "best": [
-     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
     ],
-    "best_ulm": 87.0,
-    "oracle_ulm": 87.0,
+    "best_ulm": 69.25,
+    "oracle_ulm": 69.25,
     "stable": true
    },
    "copy_lost x0.5": {
     "best": [
-     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
     ],
-    "best_ulm": 35.5,
-    "oracle_ulm": 35.5,
+    "best_ulm": 23.667,
+    "oracle_ulm": 23.667,
     "stable": true
    },
    "copy_lost x1.5": {
     "best": [
-     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
     ],
-    "best_ulm": 80.5,
-    "oracle_ulm": 80.5,
+    "best_ulm": 68.667,
+    "oracle_ulm": 68.667,
     "stable": true
    },
    "split_lost x0.5": {
     "best": [
-     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
     ],
-    "best_ulm": 51.5,
-    "oracle_ulm": 51.5,
+    "best_ulm": 45.583,
+    "oracle_ulm": 45.583,
     "stable": true
    },
    "split_lost x1.5": {
     "best": [
-     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api"
+     "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api"
     ],
-    "best_ulm": 64.5,
-    "oracle_ulm": 64.5,
+    "best_ulm": 46.75,
+    "oracle_ulm": 46.75,
     "stable": true
    }
   },
   "table": [
    [
-    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    46.167,
+    5830.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    56.667,
+    8700.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
     58.0,
-    5825.0,
+    5830.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    58.0,
+    5830.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    61.167,
+    6195.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    67.167,
+    9065.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     69.833,
-    5825.0,
+    5830.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
     73.0,
-    6190.0,
+    6195.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    73.0,
+    6195.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     84.833,
-    6190.0,
+    6195.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     93.0,
-    5820.0,
+    5825.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    93.0,
+    5825.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     93.167,
+    5830.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    93.167,
+    5830.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    105.0,
     5825.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db",
-    105.0,
-    5820.0,
-    6,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
     105.0,
     5825.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    105.0,
+    5830.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    105.0,
+    5830.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     108.0,
-    6185.0,
+    6190.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    108.0,
+    6190.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     108.167,
+    6195.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    108.167,
+    6195.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    120.0,
     6190.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db",
-    120.0,
-    6185.0,
-    6,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
     120.0,
     6190.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    120.0,
+    6195.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    120.0,
+    6195.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     123.0,
-    6540.0,
-    6,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api",
-    123.167,
     6545.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    123.0,
+    6545.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    123.167,
+    6550.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    123.167,
+    6550.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     130.0,
     9065.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db",
-    159.0,
-    6540.0,
-    6,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     159.0,
     6545.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    159.0,
+    6545.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    159.0,
+    6550.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    159.0,
+    6550.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    174.887,
+    8700.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     175.0,
     8700.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api",
-    180.05,
-    6905.0,
-    6,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api",
-    181.679,
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    181.512,
     6910.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-db,env-api",
-    213.0,
-    5445.0,
-    4,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db",
-    216.05,
-    6905.0,
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    181.512,
+    6910.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    183.167,
+    6915.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    183.167,
+    6915.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    185.5,
+    9065.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    201.167,
+    5450.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    211.067,
+    8320.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    213.0,
+    5450.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    213.0,
+    5450.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     217.512,
     6910.0,
     6,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    217.512,
+    6910.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    219.0,
+    6915.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    219.0,
+    6915.0,
+    6,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     224.833,
-    5445.0,
+    5450.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-api>down env-db>rack2 env-x>rack1",
     228.0,
-    5795.0,
+    5800.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-api>down env-db>rack2 env-x>vps1",
     243.0,
-    6160.0,
+    6165.0,
     4,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     248.0,
-    5440.0,
-    4,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api",
-    248.167,
     5445.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    248.0,
+    5445.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    248.167,
+    5450.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    248.167,
+    5450.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     248.333,
     9065.0,
     6,
     0
    ],
    [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    256.7,
+    8320.0,
+    4,
+    0
+   ],
+   [
     "order vps1,rack1; env-api>down env-db>vps1 env-x>rack1",
     258.0,
-    6515.0,
+    6520.0,
     4,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db",
-    260.0,
-    5440.0,
-    4,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     260.0,
     5445.0,
     4,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-db,env-api",
-    278.0,
-    6160.0,
+    "order vps1,rack1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    260.0,
+    5445.0,
     4,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-db,env-api",
-    278.167,
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    260.0,
+    5450.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    260.0,
+    5450.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    278.0,
     6165.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    278.0,
+    6165.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    278.167,
+    6170.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    278.167,
+    6170.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     293.221,
     8700.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     295.5,
     9780.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    295.5,
+    9780.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    295.667,
+    9785.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
     295.667,
     9785.0,
     6,
@@ -1379,27 +1655,41 @@
    ],
    [
     "order vps1,rack1; env-api>down env-db>vps1 env-x>vps1",
-    308.113,
-    6880.0,
+    309.45,
+    6885.0,
     4,
     0
    ],
    [
-    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-api,env-db",
-    314.0,
-    6160.0,
-    4,
-    0
-   ],
-   [
-    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-api,env-db",
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     314.0,
     6165.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-db,env-api",
+    "order vps1,rack1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    314.0,
+    6165.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    314.0,
+    6170.0,
+    4,
+    0
+   ],
+   [
+    "order vps1,rack1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    314.0,
+    6170.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     329.4,
     8320.0,
     4,
@@ -1408,61 +1698,61 @@
    [
     "order vps1,rack1; env-api>down env-db>down env-x>rack1",
     355.0,
-    5045.0,
+    5050.0,
     2,
     0
    ],
    [
     "order vps1,rack1; env-api>rack1 env-db>down env-x>rack1",
     356.167,
-    5080.0,
+    5085.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-api>vps1 env-db>down env-x>rack1",
     356.167,
-    5085.0,
+    5090.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-api>rack2 env-db>down env-x>rack1",
     356.167,
-    5085.0,
+    5090.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-api>down env-db>down env-x>vps1",
     370.0,
-    5410.0,
+    5415.0,
     2,
     0
    ],
    [
     "order vps1,rack1; env-api>rack1 env-db>down env-x>vps1",
     371.167,
-    5445.0,
+    5450.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-api>vps1 env-db>down env-x>vps1",
     371.167,
-    5450.0,
+    5455.0,
     4,
     0
    ],
    [
     "order vps1,rack1; env-api>rack2 env-db>down env-x>vps1",
     371.167,
-    5450.0,
+    5455.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>rack2 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     375.033,
     8320.0,
     4,
@@ -1471,19 +1761,33 @@
    [
     "order vps1,rack1; env-api>down env-db>rack2 env-x>down",
     383.0,
-    5415.0,
+    5420.0,
     2,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     390.0,
     9415.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    390.0,
+    9415.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    390.167,
+    9420.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
     390.167,
     9420.0,
     6,
@@ -1492,19 +1796,33 @@
    [
     "order vps1,rack1; env-api>down env-db>vps1 env-x>down",
     413.0,
-    6135.0,
+    6140.0,
     2,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     481.5,
     9060.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    481.5,
+    9060.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
+    481.667,
+    9065.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
     481.667,
     9065.0,
     6,
@@ -1513,152 +1831,278 @@
    [
     "order vps1,rack1; env-api>down env-db>down env-x>down",
     510.0,
-    4665.0,
+    4670.0,
     0,
     0
    ],
    [
     "order vps1,rack1; env-api>rack1 env-db>down env-x>down",
     511.167,
-    4700.0,
+    4705.0,
     2,
     0
    ],
    [
     "order vps1,rack1; env-api>vps1 env-db>down env-x>down",
     511.167,
-    4705.0,
+    4710.0,
     2,
     0
    ],
    [
     "order vps1,rack1; env-api>rack2 env-db>down env-x>down",
     511.167,
-    4705.0,
+    4710.0,
     2,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     525.0,
     8695.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    525.0,
+    8695.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     526.667,
     8700.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    526.667,
+    8700.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     600.0,
     9065.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    600.0,
+    9065.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     601.5,
     9060.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    601.5,
+    9060.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     644.8,
     8695.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    644.8,
+    8695.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     644.888,
     8700.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    644.888,
+    8700.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     654.0,
     9785.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    654.0,
+    9785.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     655.5,
     9780.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>vps1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    655.5,
+    9780.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     659.0,
     9035.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    659.0,
+    9035.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     659.167,
     9040.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    659.167,
+    9040.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     679.2,
     8315.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api",
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    679.2,
+    8315.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-api,env-db",
     680.867,
     8320.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-db,env-api; back rack-laptop: env-db,env-api",
+    680.867,
+    8320.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     725.0,
     8315.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>rack1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    725.0,
+    8315.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     726.5,
     8320.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>vps1 env-db>rack2 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    726.5,
+    8320.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     748.388,
     9420.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    748.388,
+    9420.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     749.8,
     9415.0,
     6,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>rack1; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    749.8,
+    9415.0,
+    6,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
     944.0,
     9035.0,
     4,
     0
    ],
    [
-    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-api,env-db",
+    "order rack1,vps1; env-api>rack1 env-db>vps1 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
+    944.0,
+    9035.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-api,env-db",
+    944.0,
+    9040.0,
+    4,
+    0
+   ],
+   [
+    "order rack1,vps1; env-api>rack2 env-db>vps1 env-x>down; rack-laptop: env-api,env-db; back rack-laptop: env-db,env-api",
     944.0,
     9040.0,
     4,
@@ -1799,7 +2243,7 @@
     "chose": "rack-laptop",
     "machine": "rack2",
     "service": "env-ci",
-    "t": 1797658220.0,
+    "t": 1797658225.0,
     "targets": [
      "rack-laptop"
     ]
@@ -1818,7 +2262,7 @@
   "distinct_ulm": 56,
   "feasible": 96,
   "infeasible": {},
-  "key": "c4530310e5c33cee",
+  "key": "7cc5f68527e835c5",
   "local": {
    "rack-laptop": {
     "choices": [
@@ -1850,7 +2294,7 @@
     ],
     "known": [
      80.0,
-     6625.0,
+     6630.0,
      4
     ],
     "plans": [
@@ -1859,16 +2303,16 @@
     "services": [
      "env-ci"
     ],
-    "ulm": 567.172,
-    "ulm_max": 567.172,
-    "ulm_min": 567.172
+    "ulm": 563.444,
+    "ulm_max": 563.444,
+    "ulm_min": 563.444
    }
   },
   "naive": {
    "by_cause": {
     "copy": 840.0
    },
-   "day_s": 6630.0,
+   "day_s": 6635.0,
    "describe": "order rack2,rack-laptop,vps1,rack1; env-ci>rack-laptop env-web>rack2",
    "failed_copies": 0,
    "moves": 4,
@@ -1915,7 +2359,7 @@
   "plans": 96,
   "pruned": [],
   "public_best": {
-   "day_s": 6625.0,
+   "day_s": 6630.0,
    "failed_copies": 0,
    "plans": [
     "order rack1,rack2,rack-laptop,vps1; env-ci>rack-laptop env-web>rack2",
@@ -1923,24 +2367,24 @@
    ],
    "public": [
     80.0,
-    6625.0,
+    6630.0,
     4
    ],
-   "ulm": 718.11,
-   "ulm_max": 869.047,
-   "ulm_min": 567.172
+   "ulm": 717.0,
+   "ulm_max": 870.556,
+   "ulm_min": 563.444
   },
   "public_reruns": 0,
   "random": {
-   "day_s": 6930.7,
+   "day_s": 6931.8,
    "failed_copies": 0,
-   "ulm": 1685.715
+   "ulm": 1688.44
   },
   "roomiest": {
    "by_cause": {
     "copy": 840.0
    },
-   "day_s": 6630.0,
+   "day_s": 6635.0,
    "describe": "order rack2,rack-laptop,vps1,rack1; env-ci>rack-laptop env-web>rack2",
    "failed_copies": 0,
    "moves": 4,
@@ -2157,21 +2601,21 @@
    [
     "order vps1,rack1,rack2,rack-laptop; env-ci>rack-laptop env-web>rack2",
     460.0,
-    6630.0,
+    6635.0,
     4,
     0
    ],
    [
     "order rack-laptop,rack2,vps1,rack1; env-ci>rack-laptop env-web>rack2",
-    515.45,
-    6630.0,
+    518.188,
+    6635.0,
     4,
     0
    ],
    [
     "order rack-laptop,rack2,rack1,vps1; env-ci>rack-laptop env-web>rack2",
-    515.45,
-    6635.0,
+    518.188,
+    6640.0,
     4,
     0
    ],
@@ -2191,21 +2635,21 @@
    ],
    [
     "order rack1,rack2,rack-laptop,vps1; env-ci>rack-laptop env-web>rack2",
-    567.172,
-    6625.0,
+    563.444,
+    6630.0,
     4,
     0
    ],
    [
     "order rack-laptop,rack2,rack1,vps1; env-ci>down env-web>rack2",
-    645.45,
+    648.188,
     6105.0,
     2,
     0
    ],
    [
     "order rack-laptop,rack2,vps1,rack1; env-ci>down env-web>rack2",
-    645.45,
+    648.188,
     6105.0,
     2,
     0
@@ -2226,29 +2670,29 @@
    ],
    [
     "order rack-laptop,vps1,rack2,rack1; env-ci>rack-laptop env-web>rack2",
-    735.45,
+    738.188,
     8125.0,
     4,
     0
    ],
    [
     "order vps1,rack2,rack-laptop,rack1; env-ci>rack-laptop env-web>rack2",
-    750.806,
-    6630.0,
+    747.342,
+    6635.0,
     4,
     0
    ],
    [
     "order rack-laptop,rack1,rack2,vps1; env-ci>rack-laptop env-web>rack2",
-    755.005,
+    757.743,
     8120.0,
     4,
     0
    ],
    [
     "order vps1,rack-laptop,rack2,rack1; env-ci>rack-laptop env-web>rack2",
-    801.868,
-    6630.0,
+    804.078,
+    6635.0,
     4,
     0
    ],
@@ -2269,14 +2713,14 @@
    [
     "order rack2,rack-laptop,vps1,rack1; env-ci>rack-laptop env-web>rack2",
     840.0,
-    6630.0,
+    6635.0,
     4,
     0
    ],
    [
     "order rack2,rack-laptop,rack1,vps1; env-ci>rack-laptop env-web>rack2",
     840.0,
-    6635.0,
+    6640.0,
     4,
     0
    ],
@@ -2296,28 +2740,28 @@
    ],
    [
     "order rack1,rack-laptop,rack2,vps1; env-ci>rack-laptop env-web>rack2",
-    869.047,
-    6625.0,
+    870.556,
+    6630.0,
     4,
     0
    ],
    [
     "order rack-laptop,rack1,vps1,rack2; env-ci>rack-laptop env-web>rack2",
-    921.762,
+    924.5,
     8125.0,
     4,
     0
    ],
    [
     "order rack-laptop,vps1,rack1,rack2; env-ci>rack-laptop env-web>rack2",
-    921.762,
+    924.5,
     8125.0,
     4,
     0
    ],
    [
     "order vps1,rack-laptop,rack2,rack1; env-ci>down env-web>rack2",
-    931.868,
+    934.078,
     5695.0,
     2,
     0
@@ -2332,28 +2776,28 @@
    [
     "order rack1,rack2,rack-laptop,vps1; env-ci>down env-web>rack2",
     970.0,
-    5645.0,
+    5650.0,
     2,
     0
    ],
    [
     "order rack1,rack-laptop,rack2,vps1; env-ci>down env-web>rack2",
     970.0,
-    5645.0,
+    5650.0,
     2,
     0
    ],
    [
     "order vps1,rack1,rack-laptop,rack2; env-ci>down env-web>rack2",
     970.0,
-    5645.0,
+    5650.0,
     2,
     0
    ],
    [
     "order vps1,rack1,rack2,rack-laptop; env-ci>down env-web>rack2",
     970.0,
-    5650.0,
+    5655.0,
     2,
     0
    ],
@@ -2380,14 +2824,14 @@
    ],
    [
     "order vps1,rack1,rack-laptop,rack2; env-ci>rack-laptop env-web>rack2",
-    1036.606,
-    6630.0,
+    1037.924,
+    6635.0,
     4,
     0
    ],
    [
     "order vps1,rack-laptop,rack1,rack2; env-ci>rack-laptop env-web>rack2",
-    1041.424,
+    1043.634,
     7715.0,
     4,
     0
@@ -2401,7 +2845,7 @@
    ],
    [
     "order rack-laptop,vps1,rack2,rack1; env-ci>down env-web>rack2",
-    1241.283,
+    1244.021,
     7140.0,
     2,
     0
@@ -2443,7 +2887,7 @@
    ],
    [
     "order rack-laptop,rack1,rack2,vps1; env-ci>down env-web>rack2",
-    1672.116,
+    1674.854,
     7140.0,
     2,
     0
@@ -2457,49 +2901,49 @@
    ],
    [
     "order vps1,rack-laptop,rack1,rack2; env-ci>down env-web>rack2",
-    1958.535,
+    1960.745,
     6730.0,
     2,
     0
    ],
    [
     "order rack-laptop,rack2,rack1,vps1; env-ci>rack-laptop env-web>down",
-    2110.0,
+    2125.833,
     6105.0,
     2,
     0
    ],
    [
     "order rack-laptop,rack2,vps1,rack1; env-ci>rack-laptop env-web>down",
-    2110.0,
+    2125.833,
     6105.0,
     2,
     0
    ],
    [
     "order rack-laptop,rack2,rack1,vps1; env-ci>down env-web>down",
-    2240.0,
+    2255.833,
     6105.0,
     0,
     0
    ],
    [
     "order rack-laptop,rack2,vps1,rack1; env-ci>down env-web>down",
-    2240.0,
+    2255.833,
     6105.0,
     0,
     0
    ],
    [
     "order rack-laptop,vps1,rack2,rack1; env-ci>rack-laptop env-web>down",
-    2330.0,
+    2345.833,
     8125.0,
     2,
     0
    ],
    [
     "order rack-laptop,rack1,rack2,vps1; env-ci>rack-laptop env-web>down",
-    2349.556,
+    2365.389,
     8120.0,
     2,
     0
@@ -2513,56 +2957,56 @@
    ],
    [
     "order rack-laptop,rack1,vps1,rack2; env-ci>down env-web>rack2",
-    2393.227,
+    2395.965,
     7140.0,
     2,
     0
    ],
    [
     "order rack-laptop,vps1,rack1,rack2; env-ci>down env-web>rack2",
-    2393.227,
+    2395.965,
     7140.0,
     2,
     0
    ],
    [
     "order rack-laptop,rack1,vps1,rack2; env-ci>rack-laptop env-web>down",
-    2516.312,
+    2532.146,
     8125.0,
     2,
     0
    ],
    [
     "order rack-laptop,vps1,rack1,rack2; env-ci>rack-laptop env-web>down",
-    2516.312,
+    2532.146,
     8125.0,
     2,
     0
    ],
    [
     "order rack-laptop,vps1,rack2,rack1; env-ci>down env-web>down",
-    2835.833,
+    2851.667,
     7140.0,
     0,
     0
    ],
    [
     "order rack-laptop,rack1,rack2,vps1; env-ci>down env-web>down",
-    3266.667,
+    3282.5,
     7140.0,
     0,
     0
    ],
    [
     "order vps1,rack-laptop,rack2,rack1; env-ci>rack-laptop env-web>down",
-    3296.312,
+    3304.889,
     5695.0,
     2,
     0
    ],
    [
     "order vps1,rack-laptop,rack2,rack1; env-ci>down env-web>down",
-    3426.312,
+    3434.889,
     5695.0,
     0,
     0
@@ -2570,28 +3014,28 @@
    [
     "order rack1,rack2,rack-laptop,vps1; env-ci>rack-laptop env-web>down",
     3440.0,
-    5645.0,
+    5650.0,
     2,
     0
    ],
    [
     "order rack1,rack-laptop,rack2,vps1; env-ci>rack-laptop env-web>down",
     3440.0,
-    5645.0,
+    5650.0,
     2,
     0
    ],
    [
     "order vps1,rack1,rack2,rack-laptop; env-ci>rack-laptop env-web>down",
     3440.0,
-    5645.0,
+    5650.0,
     2,
     0
    ],
    [
     "order vps1,rack1,rack-laptop,rack2; env-ci>rack-laptop env-web>down",
     3440.0,
-    5650.0,
+    5655.0,
     2,
     0
    ],
@@ -2625,7 +3069,7 @@
    ],
    [
     "order vps1,rack-laptop,rack1,rack2; env-ci>rack-laptop env-web>down",
-    3535.868,
+    3544.444,
     7715.0,
     2,
     0
@@ -2633,14 +3077,14 @@
    [
     "order vps1,rack1,rack2,rack-laptop; env-ci>down env-web>down",
     3570.0,
-    4665.0,
+    4670.0,
     0,
     0
    ],
    [
     "order vps1,rack1,rack-laptop,rack2; env-ci>down env-web>down",
     3570.0,
-    4665.0,
+    4670.0,
     0,
     0
    ],
@@ -2688,14 +3132,14 @@
    ],
    [
     "order rack-laptop,rack1,vps1,rack2; env-ci>down env-web>down",
-    3987.778,
+    4003.611,
     7140.0,
     0,
     0
    ],
    [
     "order rack-laptop,vps1,rack1,rack2; env-ci>down env-web>down",
-    3987.778,
+    4003.611,
     7140.0,
     0,
     0
@@ -2709,7 +3153,7 @@
    ],
    [
     "order vps1,rack-laptop,rack1,rack2; env-ci>down env-web>down",
-    4452.979,
+    4461.556,
     6730.0,
     0,
     0
@@ -2723,7 +3167,7 @@
     "chose": "rack-laptop",
     "machine": "rack2",
     "service": "env-faas",
-    "t": 1797659270.0,
+    "t": 1797659275.0,
     "targets": [
      "rack1",
      "rack-laptop"
@@ -2733,7 +3177,7 @@
   "distinct_ulm": 4,
   "feasible": 6,
   "infeasible": {},
-  "key": "0cf57a1705e24901",
+  "key": "ceb1b9304f802c32",
   "local": {
    "rack2": {
     "choices": [
@@ -2746,7 +3190,7 @@
     ],
     "known": [
      750.0,
-     5880.0,
+     5885.0,
      2
     ],
     "plans": [
@@ -2787,7 +3231,7 @@
    "by_cause": {
     "copy": 750.0
    },
-   "day_s": 5880.0,
+   "day_s": 5885.0,
    "describe": "order vps1,rack1; env-faas>rack-laptop",
    "failed_copies": 0,
    "moves": 2,
@@ -2806,7 +3250,7 @@
   "plans": 6,
   "pruned": [],
   "public_best": {
-   "day_s": 6187.5,
+   "day_s": 6192.5,
    "failed_copies": 0.5,
    "plans": [
     "order vps1,rack1; env-faas>rack-laptop",
@@ -2814,7 +3258,7 @@
    ],
    "public": [
     50.0,
-    5880.0,
+    5885.0,
     2
    ],
    "ulm": 937.5,
@@ -2823,7 +3267,7 @@
   },
   "public_reruns": 2,
   "random": {
-   "day_s": 7115.8,
+   "day_s": 7118.3,
    "failed_copies": 0.333,
    "ulm": 1467.854
   },
@@ -2929,7 +3373,7 @@
    [
     "order vps1,rack1; env-faas>rack-laptop",
     750.0,
-    5880.0,
+    5885.0,
     2,
     0
    ],
@@ -2950,14 +3394,14 @@
    [
     "order vps1,rack1; env-faas>rack1",
     1125.0,
-    6495.0,
+    6500.0,
     3,
     1
    ],
    [
     "order vps1,rack1; env-faas>down",
     2550.0,
-    4660.0,
+    4665.0,
     0,
     0
    ],
@@ -2977,7 +3421,7 @@
     "chose": "rack1",
     "machine": "rack2",
     "service": "env-faas",
-    "t": 1797659270.0,
+    "t": 1797659275.0,
     "targets": [
      "rack1",
      "rack-laptop"
@@ -2987,7 +3431,7 @@
   "distinct_ulm": 4,
   "feasible": 6,
   "infeasible": {},
-  "key": "65f97d39e4f89435",
+  "key": "ba3da8e83edb795b",
   "local": {
    "rack2": {
     "choices": [
@@ -3000,7 +3444,7 @@
     ],
     "known": [
      750.0,
-     5880.0,
+     5885.0,
      2
     ],
     "plans": [
@@ -3041,7 +3485,7 @@
    "by_cause": {
     "copy": 750.0
    },
-   "day_s": 5880.0,
+   "day_s": 5885.0,
    "describe": "order vps1,rack1; env-faas>rack1",
    "failed_copies": 0,
    "moves": 2,
@@ -3060,7 +3504,7 @@
   "plans": 6,
   "pruned": [],
   "public_best": {
-   "day_s": 6187.5,
+   "day_s": 6192.5,
    "failed_copies": 0.5,
    "plans": [
     "order vps1,rack1; env-faas>rack1",
@@ -3068,7 +3512,7 @@
    ],
    "public": [
     50.0,
-    5880.0,
+    5885.0,
     2
    ],
    "ulm": 937.5,
@@ -3077,7 +3521,7 @@
   },
   "public_reruns": 2,
   "random": {
-   "day_s": 7115.8,
+   "day_s": 7118.3,
    "failed_copies": 0.333,
    "ulm": 1467.854
   },
@@ -3183,7 +3627,7 @@
    [
     "order vps1,rack1; env-faas>rack1",
     750.0,
-    5880.0,
+    5885.0,
     2,
     0
    ],
@@ -3204,14 +3648,14 @@
    [
     "order vps1,rack1; env-faas>rack-laptop",
     1125.0,
-    6495.0,
+    6500.0,
     3,
     1
    ],
    [
     "order vps1,rack1; env-faas>down",
     2550.0,
-    4660.0,
+    4665.0,
     0,
     0
    ],
@@ -3231,17 +3675,17 @@
     "chose": "down",
     "machine": "rack2",
     "service": "env-ci",
-    "t": 1797659270.0,
+    "t": 1797659275.0,
     "targets": [
      "vps1"
     ]
    },
    {
-    "at": "05:47",
+    "at": "05:48",
     "chose": "vps1",
     "machine": "rack2",
     "service": "env-faas",
-    "t": 1797659275.0,
+    "t": 1797659280.0,
     "targets": [
      "vps1"
     ]
@@ -3251,7 +3695,7 @@
     "chose": "down",
     "machine": "rack-laptop",
     "service": "env-diayn",
-    "t": 1797661060.0,
+    "t": 1797661065.0,
     "targets": [
      "vps1"
     ]
@@ -3261,7 +3705,7 @@
     "chose": "vps1",
     "machine": "rack-laptop",
     "service": "env-web",
-    "t": 1797661065.0,
+    "t": 1797661070.0,
     "targets": [
      "vps1"
     ]
@@ -3270,9 +3714,9 @@
   "distinct_ulm": 9,
   "feasible": 18,
   "infeasible": {
-   "capacity": 32
+   "capacity": 80
   },
-  "key": "75ea138e1018a8f9",
+  "key": "c819496115995ca0",
   "local": {
    "rack-laptop": {
     "choices": [
@@ -3283,7 +3727,7 @@
     ],
     "known": [
      885.0,
-     6405.0,
+     6410.0,
      4
     ],
     "plans": [
@@ -3306,7 +3750,7 @@
     ],
     "known": [
      720.0,
-     6165.0,
+     6170.0,
      4
     ],
     "plans": [
@@ -3353,7 +3797,7 @@
     "copy": 630.0,
     "down": 1105.0
    },
-   "day_s": 6405.0,
+   "day_s": 6410.0,
    "describe": "order vps1,rack1; env-ci>down env-diayn>down env-faas>vps1 env-web>vps1",
    "failed_copies": 0,
    "moves": 4,
@@ -3372,17 +3816,17 @@
    },
    "ulm": 1735.0
   },
-  "plans": 50,
+  "plans": 98,
   "pruned": [],
   "public_best": {
-   "day_s": 6165.0,
+   "day_s": 6170.0,
    "failed_copies": 0,
    "plans": [
     "order vps1,rack1; env-ci>down env-diayn>vps1 env-faas>vps1 env-web>down"
    ],
    "public": [
     400.0,
-    6165.0,
+    6170.0,
     4
    ],
    "ulm": 3615.0,
@@ -3391,7 +3835,7 @@
   },
   "public_reruns": 0,
   "random": {
-   "day_s": 7182.5,
+   "day_s": 7185.0,
    "failed_copies": 0,
    "ulm": 4525.0
   },
@@ -3506,7 +3950,7 @@
    [
     "order vps1,rack1; env-ci>down env-diayn>down env-faas>vps1 env-web>vps1",
     1735.0,
-    6405.0,
+    6410.0,
     4,
     0
    ],
@@ -3520,7 +3964,7 @@
    [
     "order vps1,rack1; env-ci>vps1 env-diayn>down env-faas>down env-web>vps1",
     3585.0,
-    6405.0,
+    6410.0,
     4,
     0
    ],
@@ -3534,7 +3978,7 @@
    [
     "order vps1,rack1; env-ci>down env-diayn>vps1 env-faas>vps1 env-web>down",
     3615.0,
-    6165.0,
+    6170.0,
     4,
     0
    ],
@@ -3548,7 +3992,7 @@
    [
     "order vps1,rack1; env-ci>down env-diayn>down env-faas>vps1 env-web>down",
     3685.0,
-    5415.0,
+    5420.0,
     2,
     0
    ],
@@ -3562,7 +4006,7 @@
    [
     "order vps1,rack1; env-ci>down env-diayn>down env-faas>down env-web>vps1",
     4425.0,
-    5655.0,
+    5660.0,
     2,
     0
    ],
@@ -3576,7 +4020,7 @@
    [
     "order vps1,rack1; env-ci>vps1 env-diayn>vps1 env-faas>down env-web>down",
     5465.0,
-    6165.0,
+    6170.0,
     4,
     0
    ],
@@ -3590,7 +4034,7 @@
    [
     "order vps1,rack1; env-ci>vps1 env-diayn>down env-faas>down env-web>down",
     5535.0,
-    5415.0,
+    5420.0,
     2,
     0
    ],
@@ -3604,7 +4048,7 @@
    [
     "order vps1,rack1; env-ci>down env-diayn>vps1 env-faas>down env-web>down",
     6305.0,
-    5415.0,
+    5420.0,
     2,
     0
    ],
@@ -3618,7 +4062,7 @@
    [
     "order vps1,rack1; env-ci>down env-diayn>down env-faas>down env-web>down",
     6375.0,
-    4665.0,
+    4670.0,
     0,
     0
    ],

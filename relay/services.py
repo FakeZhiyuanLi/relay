@@ -20,6 +20,7 @@ referee, comes from a logged message, so a replay reaches the same state.
 
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .protocol import InvalidMessage
@@ -251,7 +252,10 @@ class ServiceRules:
                          "stray": v["stray"], "left": v["left"], "failed_on": self.not_again(name),
                          "returning": name in ret, "stuck": name in stuck, "waiting_for_room": name in waiting,
                          "move": None if mv is None else {"id": mv["id"], "kind": mv["kind"], "from": mv["from"],
-                                                          "to": mv["to"], "moved": mv["moved_id"] is not None},
+                                                          "to": mv["to"], "moved": mv["moved_id"] is not None,
+                                                          # Options mode: when service_moved is due, after the copies
+                                                          # queued before it on the taker (Round 2 step 2).
+                                                          **(self.move_due(mv) if self.cfg.rules.placement_data else {})},
                          **self._service_traits(name)}
         return out
 
@@ -502,6 +506,27 @@ class ServiceRules:
         return [n for n in names if n in s.svc and s.svc[n]["host"] == m and not s.svc[n]["move"]
                 and not s.svc[n]["stray"] and n not in s.waivers.get(m, [])]
 
+    def _copy_s(self, name: str) -> float:
+        """A service's copy time from the config (copy_minutes; 0 for a stateless one): the referee knows no copy
+        factor, so a remote taker's copy takes longer than this."""
+        sc = next((x for x in self.cfg.services if x.name == name), None)
+        return float(sc.copy_minutes * 60) if sc is not None and sc.data == "local" else 0.0
+
+    def _queued_on(self, to: str, before: Optional[int]) -> List[Dict[str, Any]]:
+        """Options mode: the open moves to `to` whose copy is not reported yet (service_moved), asked before message
+        `before` (all of them when None), oldest first: the copies queued on that taker."""
+        return [mv for mid, mv in sorted(self.state.moves.items())
+                if mv["open"] and mv["to"] == to and mv["moved_id"] is None and mv["kind"] in ("push", "back")
+                and (before is None or mid < before)]
+
+    def move_due(self, mv: Dict[str, Any]) -> Dict[str, Any]:
+        """Options mode: when an open move's service_moved is due (its deadline), and the copies queued before it on
+        the taker. Facts of the move, the same for every agent; nothing about other machines."""
+        e = self.state.expectations.get((mv["id"], "move"))
+        due = (time.strftime("%H:%M:%S UTC", time.gmtime(e.deadline))
+               if e is not None and not e.closed and mv["moved_id"] is None else None)
+        return {"due": due, "queued_after": [q["service"] for q in self._queued_on(mv["to"], mv["id"])]}
+
     def asked_down(self, m: str) -> List[str]:
         """The services an open planned down of m names: the person is deciding whether they go down with m, so
         the channel does not tell m to move them meanwhile."""
@@ -543,12 +568,25 @@ class ServiceRules:
                             "result": None, "asked_ts": msg["ts"], "by": msg["from"]}
             v["move"] = mid
             self._moot_away_helps(v["home"])
-            self._expect(msg, "move", {to}, ("service_moved",), self.cfg.rules.check_within_s, name, loose=False)
+            within = self.cfg.rules.check_within_s
+            if self.cfg.rules.placement_data:
+                # Options mode (Round 2 step 2): the taker copies one service at a time, so the copies already
+                # queued on it come first: their copy minutes (the config's) are added to this move's deadline.
+                within += sum(self._copy_s(q["service"]) for q in self._queued_on(to, mid))
+            self._expect(msg, "move", {to}, ("service_moved",), within, name, loose=False)
         elif mtype == "service_moved":
             v = s.svc[name]
             mv = s.moves[v["move"]]
             mv["moved_id"] = mid
             self._close(lambda e, k=mv["id"]: e.key == (k, "move"))
+            if self.cfg.rules.placement_data:
+                # The taker has finished this copy: each move still queued on it gets check_within_s from now at
+                # least (exact whatever its copy factor, which the referee does not know).
+                for q in self._queued_on(mv["to"], None):
+                    for e in s.expectations.values():
+                        if not e.closed and e.key == (q["id"], "move") and e.deadline < msg["ts"] + self.cfg.rules.check_within_s:
+                            e.deadline = msg["ts"] + self.cfg.rules.check_within_s
+                            e.anchor = msg["ts"]
             self._close_helps(name, ("move",), f"{mv['to']} reported {name} running")
         elif mtype == "check_request":
             s.service_checks[mid] = {"machine": data["machine"], "service": name, "checker": msg["to"][0] if msg["to"] else "",

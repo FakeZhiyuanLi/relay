@@ -397,6 +397,14 @@ OFFER = {"room": 1, "cpu": 4, "own_load": [["05:30", 0], ["06:00", 1.4]], "cpu_f
          "runtimes": ["incus", "podman"]}
 
 
+def all_noted(ch):
+    """Every machine posts a note: in options mode the channel takes no propose before, nor in the grace after the
+    last note (notes_first, Round 2)."""
+    for m in NAMES:
+        assert ch.post({"type": "note", "to": ["all"], "body": "nothing to add"}, m)["accepted"]
+    ch.clock.advance(ch.cfg.rules.notes_grace_s)
+
+
 def note(data, mtype="note", placement_data=True):
     return normalize({"type": mtype, "to": ["all"], "body": "x", "data": data}, "rack2", NAMES, placement_data)
 
@@ -473,6 +481,7 @@ class Shapes(unittest.TestCase):
         options = Channel(loads(scenario_config_text("placement-load-a")), Store(":memory:"), "r", clock=SimClock())
         with self.assertRaises(InvalidMessage):
             options.post(text, "rack1")
+        all_noted(options)
         self.assertTrue(options.post(prop, "rack1")["accepted"])
         self.assertEqual(options.referee.state.claims["rack1"]["placement"], {"env-faas": "rack-laptop"})
 
@@ -488,6 +497,7 @@ class Shapes(unittest.TestCase):
                 ch = Channel(loads(scenario_config_text(sc)), Store(":memory:"), "r", clock=SimClock())
                 with self.assertRaisesRegex(InvalidMessage, "start is not taken"):
                     ch.post(late, "rack2")
+                all_noted(ch)
                 self.assertTrue(ch.post({**late, "data": {"slot": 3}}, "rack2")["accepted"])
         guided = Channel(loads(scenario_config_text("service-migration")), Store(":memory:"), "r", clock=SimClock())
         self.assertTrue(guided.post({**late, "data": {"slot": 1, "start": "07:15"}}, "rack1")["accepted"])

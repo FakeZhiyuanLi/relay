@@ -175,6 +175,10 @@ def _hhmm(t: float) -> str:
     return time.strftime("%H:%M", time.gmtime(t))
 
 
+def _hhmmss(t: float) -> str:
+    return time.strftime("%H:%M:%S", time.gmtime(t))
+
+
 def _system_pending(facts: Dict[str, Any]) -> Optional[int]:
     """A macOS survey's system_pending (its softwareupdate labels), or None: not macOS, or not known."""
     v = facts.get("system_pending")
@@ -277,7 +281,7 @@ def slot_fits(cfg: Config, machine: str, minutes: int, now: float) -> bool:
 
 # Refusals for these rules are never part of a disagreement, so they do not count as rounds.
 _NOT_A_ROUND = {"budget", "stopped", "round_limit", "sender", "help_open", "too_early", "job_window", "slot_move",
-                "fixed_slot", "stale_check", "needs_lost"} | SERVICE_RULES
+                "fixed_slot", "stale_check", "needs_lost", "notes_first"} | SERVICE_RULES
 
 # Rules whose outcome other agents' messages can change, so a refusal can come from a race between agents
 # that acted on the same snapshot. A rule that reads only the sender's own state (bad_phase, help_open,
@@ -379,6 +383,11 @@ class State:
         # The newest approve_request's data.reboot_blocked (None before one carried it): `relay status` shows it.
         self.reboot_blocked: Optional[List[str]] = None
         self.resumed: List[float] = []  # hub times of the channel's `resumed` messages (the hub served the run again)
+        # Options mode: the expectation of a note from every machine, opened by the run's first message (notes_first).
+        self.notes_key: Optional[Tuple[int, str]] = None
+        # When the last note closed that window: proposals open at this time (the note's ts + rules.notes_grace_s),
+        # so that no propose decided before the closing note is taken. None while open, or if a timeout closed it.
+        self.notes_open_at: Optional[float] = None
         init_service_state(self, cfg)
         self.stopped = False
         self.first_ts = 0.0
@@ -447,52 +456,112 @@ class Referee(ServiceRules):
         return "patch_minutes" if patch >= guard else "guard"
 
     def projected_minutes(self, machine: str) -> int:
-        """For the projection only: the owner's later estimate wins, longer or shorter."""
-        return self.state.estimates.get(machine) or self.expected_minutes(machine)
+        """For the projection only: the owner's later estimate wins, longer or shorter. Options mode (the
+        placement scenarios, Round 2 step 2) projects a slot with the machine's own patch_minutes (what its slot
+        takes, moves included), not with the job guard: the guard is a floor for job windows, and slots of 7 to 25
+        minutes projected at 30 misled the agents about when later slots open. An agent's agreed minutes count
+        only where the config has no patch_minutes. The job guard still decides every job hold (expected_minutes)."""
+        est = self.state.estimates.get(machine)
+        if est:
+            return est
+        if self.cfg.rules.placement_data:
+            agreed = (self.state.claims.get(machine) or {}).get("minutes") or 0
+            mins = self.cfg.machine(machine).patch_minutes or agreed or self.cfg.rules.job_guard_minutes
+            return min(mins, MAX_HOLD_MINUTES)
+        return self.expected_minutes(machine)
 
     def projection(self) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
         """When each slot is likely to run, from the state alone (no clock): done slots from their real times,
         a slot that is down from its going_down, later slots one after another, each after its agreed start
         and after any job window that would hold it. Before approval it starts at the current version's time."""
+        return {m: (p["start"], p["end"]) for m, p in self.projection_detail().items()}
+
+    def projection_detail(self) -> Dict[str, Dict[str, Any]]:
+        """The projection with how each slot got its times: `opens` (when the earlier slots are projected to pass,
+        or its agreed or pinned start), `start` and `end`, and `hold`: the job window that holds a pending slot
+        projected to open at `opens` ((job, window start, until), the referee's own job_hold with the job guard
+        minutes), or None. A slot that is down or done has no hold and its real start.
+
+        Options mode: patch_minutes is what a slot takes from its opening (moves out included), so a slot that went
+        down (first attempt) keeps its end at its opening plus those minutes (after any job hold there), at least a
+        minute after its going_down; measuring from the going_down would count the moves out twice. A rollback
+        restarts the work, so a rolled-back slot ends its minutes after its latest going_down or rollback, as in
+        guided mode, which always does that."""
         s = self.state
         base = s.approved_ts if s.approved_ts is not None else s.version_ts.get(s.version, s.last_ts)
-        out: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        out: Dict[str, Dict[str, Any]] = {}
         prev_end = base
         for _, m in sorted(s.leases.items()):
             mins = self.projected_minutes(m)
             phase = s.phase[m]
             if phase == SKIPPED:
-                out[m] = (None, None)
+                out[m] = {"opens": None, "start": None, "end": None, "hold": None}
                 continue
+            hold = None
             if phase != PENDING and m in s.down_ts:
-                start = s.down_ts[m]
-                end = s.done_ts[m] if phase == DONE and m in s.done_ts else start + mins * 60
+                start = opens = s.down_ts[m]
+                if phase == DONE and m in s.done_ts:
+                    end = s.done_ts[m]
+                elif self.cfg.rules.placement_data and not s.rollbacks.get(m):
+                    opened, held = self._projected_opening(m, prev_end, base)
+                    end = max((held[2] if held is not None else opened) + mins * 60, start + 60)
+                else:
+                    end = start + mins * 60
             else:
-                start = prev_end
-                agreed = (s.claims.get(m) or {}).get("start")
-                if agreed:
-                    start = max(start, resolve_start(agreed, base))
-                elif m in s.pinned_starts:
-                    start = max(start, s.pinned_starts[m])
-                hold = job_hold(self.cfg, m, self.expected_minutes(m), start)
-                if hold is not None:
-                    start = hold[2]
+                opens, hold = self._projected_opening(m, prev_end, base)
+                start = hold[2] if hold is not None else opens
                 end = start + mins * 60
-            out[m] = (start, end)
+            out[m] = {"opens": opens, "start": start, "end": end, "hold": hold}
             prev_end = max(prev_end, end)
+        return out
+
+    def _projected_opening(self, m: str, prev_end: float, base: float) -> Tuple[float, Any]:
+        """Where the projection opens `m`'s slot (after the earlier slots, its agreed or pinned start), and the job
+        hold there (job_hold with the job guard minutes), or None. With a hold, the slot may start at its end."""
+        s = self.state
+        opens = prev_end
+        agreed = (s.claims.get(m) or {}).get("start")
+        if agreed:
+            opens = max(opens, resolve_start(agreed, base))
+        elif m in s.pinned_starts:
+            opens = max(opens, s.pinned_starts[m])
+        return opens, job_hold(self.cfg, m, self.expected_minutes(m), opens)
+
+    def job_guards(self, machine: str, around: float) -> List[Dict[str, Any]]:
+        """Options mode: each job window `machine` must stay up for, next after `around`, with the times between
+        which a slot that opens waits for it (job_hold with the job guard minutes: a slot of expected_minutes plus
+        JOB_MARGIN_S may not reach the window, and may start JOB_MARGIN_S after it ends). Facts, not advice."""
+        out = []
+        dur = min(max(1, self.expected_minutes(machine)), MAX_HOLD_MINUTES) * 60 + JOB_MARGIN_S
+        for job in self.cfg.jobs:
+            if machine not in job.machines:
+                continue
+            w0, w1 = min((w for w in job_windows(job, around) if w[1] + JOB_MARGIN_S > around), key=lambda w: w[0])
+            out.append({"job": job.name, "window": f"{_hhmm(w0)}-{_hhmm(w1)} UTC",
+                        "held_if_opens_after": f"{_hhmm(w0 - dur)} UTC", "waits_until": f"{_hhmm(w1 + JOB_MARGIN_S)} UTC"})
         return out
 
     def schedule(self) -> List[Dict[str, Any]]:
         out = []
-        proj = self.projection()
+        detail = self.projection_detail()
+        options = self.cfg.rules.placement_data
         for slot, m in sorted(self.state.leases.items()):
             c = self.state.claims[m]
-            p0, p1 = proj.get(m, (None, None))
+            d = detail.get(m) or {}
+            p0, p1 = d.get("start"), d.get("end")
             pin = self.state.pinned_starts.get(m)
-            out.append({"slot": slot, "machine": m, "start": c.get("start"), "minutes": c.get("minutes"),
-                        "projected_start": _hhmm(p0) if p0 is not None else None,
-                        "projected_end": _hhmm(p1) if p1 is not None else None,
-                        "pinned_start": _hhmm(pin) if pin is not None else None})
+            row = {"slot": slot, "machine": m, "start": c.get("start"), "minutes": c.get("minutes"),
+                   "projected_start": _hhmm(p0) if p0 is not None else None,
+                   "projected_end": _hhmm(p1) if p1 is not None else None,
+                   "pinned_start": _hhmm(pin) if pin is not None else None}
+            if options:
+                # Options mode (Round 2 step 2): the minutes the projection used, and whether a job window holds the
+                # slot where it is projected to open (it opens at `opens`, and its going_down waits until `until`).
+                hold = d.get("hold")
+                row["projected_minutes"] = self.projected_minutes(m)
+                row["job_hold"] = ({"job": hold[0], "opens": _hhmm(d["opens"]), "until": _hhmm(hold[2])}
+                                   if hold is not None else None)
+            out.append(row)
         return out
 
     def warnings(self) -> List[str]:
@@ -635,9 +704,15 @@ class Referee(ServiceRules):
                 "job_overlaps": self.job_overlaps(m, (p0, p1)),
             }
             rows[m] = row
+            length = (f"{row['expected_minutes']} min "
+                      f"({_MINUTES_FROM.get(row['minutes_from'], row['minutes_from'])})")
+            if self.cfg.rules.placement_data:
+                # Options mode projects with the machine's own minutes; the job guard still decides job holds.
+                row["projected_minutes"] = self.projected_minutes(m)
+                length = (f"{row['projected_minutes']} min projected, {row['expected_minutes']} min for job windows "
+                          f"({_MINUTES_FROM.get(row['minutes_from'], row['minutes_from'])})")
             text = (f"Slot {slot} {m}{' (production)' if row['production'] else ''}: "
-                    f"{row['projected'] + ' UTC' if row['projected'] else 'no projection'}, {row['expected_minutes']} min "
-                    f"({_MINUTES_FROM.get(row['minutes_from'], row['minutes_from'])}); opens {opens}.")
+                    f"{row['projected'] + ' UTC' if row['projected'] else 'no projection'}, {length}; opens {opens}.")
             if not f:
                 text += " No survey: updates, reboot and guests unknown."
             else:
@@ -901,10 +976,43 @@ class Referee(ServiceRules):
         first = len(self.names) - len(fixed) + 1
         return {m: first + i for i, m in enumerate(fixed)}
 
+    def notes_window(self, now: Optional[float] = None) -> Optional[Tuple[List[str], Optional[float]]]:
+        """Options mode, while the channel takes no propose: (the machines whose note is missing, when proposals open
+        at the latest). The run's first message opens the window, so before it every machine is missing and the time
+        is not set (None). After the last note, ([], its ts + notes_grace_s) until `now` (default: the log's last
+        message time) reaches that time: an answer decided before the closing note comes in the same instant, or
+        within the grace, and is refused. None once proposals are open, and always in guided mode."""
+        s = self.state
+        if not self.cfg.rules.placement_data:
+            return None
+        if s.last_id == 0:
+            return sorted(self.names), None
+        e = s.expectations.get(s.notes_key) if s.notes_key is not None else None
+        if e is not None and not e.closed:
+            return sorted(e.waiting), e.deadline
+        if s.notes_open_at is not None and (s.last_ts if now is None else now) < s.notes_open_at:
+            return [], s.notes_open_at
+        return None
+
     def _check_propose(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         s = self.state
         if s.approved is not None:
             return Refusal("locked", f"schedule version {s.approved} is approved; it no longer changes", msg["re"])
+        notes = self.notes_window(self._now)
+        if notes is not None:
+            # The slot order changes the cost: it is decided after the facts are shared, not by the first claim. A
+            # propose that is the run's first message opens the window with its refusal (logged now).
+            until = notes[1] if notes[1] is not None else (self._now or 0.0) + self.cfg.rules.notes_within_s
+            if notes[0]:
+                why = ("in this run slots are claimed only after every machine has posted a note (its facts, or that "
+                       f"it has nothing to share); no note yet from {', '.join(notes[0])}; proposals open at "
+                       f"{_hhmmss(until)} UTC at the latest")
+            else:
+                why = ("in this run slots are claimed only after every machine has posted a note and every agent "
+                       "could read the last one; every machine has posted its note; proposals open at "
+                       f"{_hhmmss(until)} UTC")
+            return Refusal("notes_first", why + "; send the propose again once claims_wait_for_notes is null",
+                           msg["re"])
         slot = msg["data"]["slot"]
         me = msg["from"]
         fixed = self.fixed_slots()
@@ -1085,6 +1193,10 @@ class Referee(ServiceRules):
             raise ValueError(f"message {mid} applied out of order")
         if s.last_id == 0:
             s.first_ts = msg["ts"]
+            if self.cfg.rules.placement_data:
+                # notes_first: no propose until every machine has posted a note, or until the deadline (a timeout).
+                self._expect(msg, "notes", set(self.names), ("note",), self.cfg.rules.notes_within_s, None)
+                s.notes_key = (mid, "notes")
         s.last_id = mid
         s.last_ts = max(s.last_ts, msg["ts"])
         s.types[mid] = mtype
@@ -1131,7 +1243,13 @@ class Referee(ServiceRules):
         if counts and not t.escalated:
             t.rounds += 1
 
+        notes = s.expectations.get(s.notes_key) if s.notes_key is not None else None
+        notes_open = notes is not None and not notes.closed
         self._satisfy(msg)
+        if notes_open and notes.closed:
+            # notes_first: this note was the last one missing. Proposals open a grace after it, so a propose decided
+            # before it (the same round of a simulated day, or a model call in flight) is refused, not accepted.
+            s.notes_open_at = msg["ts"] + self.cfg.rules.notes_grace_s
 
         if mtype == "propose":
             old = s.claims.get(sender)
@@ -1809,6 +1927,9 @@ class Referee(ServiceRules):
                 continue
             missing = sorted(e.waiting)
             special = self.service_timeout_draft(e) if self.state.svc else None
+            if self.state.notes_key == e.key:
+                special = ([ALL], f"No note from {', '.join(missing)} by {_hhmm(e.deadline)} UTC: slots may be "
+                                  "claimed now (propose).")
             out.append(
                 draft(
                     "timeout",
@@ -1848,7 +1969,9 @@ class Referee(ServiceRules):
 
     # ------------------------------------------------------------------- views
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """The state as the agents see it. `now` (the channel's clock) only decides whether the grace after the last
+        note has passed (notes_window, options mode); without it the log's last message time stands in."""
         s = self.state
         return {
             "version": s.version,
@@ -1893,6 +2016,10 @@ class Referee(ServiceRules):
                 if not e.closed
             ],
             "stopped": s.stopped,
+            # Options mode: who has not posted a note yet, and when proposals open at the latest (None once open).
+            **({"notes_window": ({"waiting_for": nw[0], "until": nw[1]}
+                                 if (nw := self.notes_window(now)) is not None else None)}
+               if self.cfg.rules.placement_data else {}),
             **({"services": self.services_summary(),
                 "service_checks": [{"id": rid, "machine": r["machine"], "service": r["service"], "checker": r["checker"]}
                                    for rid, r in sorted(s.service_checks.items()) if r["open"]],
@@ -1915,6 +2042,13 @@ class Referee(ServiceRules):
             "down_since": dict(s.down_ts),
             "down_msg": dict(s.down_id),
             "expected_minutes": {m: self.expected_minutes(m) for m in self.names},
+            # Options mode (Round 2 step 2): the minutes each machine's slot is projected to take, and the job windows
+            # that would hold its slot (between which times a slot that opens waits, and until when).
+            **({"slot_minutes": {m: self.projected_minutes(m) for m in self.names},
+                # From the run's first message, not the clock: the state (and so the agents' turn key) never
+                # changes just because time passes.
+                "job_guards": {m: g for m in self.names if s.last_id and (g := self.job_guards(m, s.first_ts))}}
+               if self.cfg.rules.placement_data else {}),
         }
 
 

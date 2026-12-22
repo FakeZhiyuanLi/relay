@@ -354,15 +354,18 @@ class ScriptedDays(unittest.TestCase):
         x, _ = scripted_day(LOAD_A, lambda m: ScriptedModel(LOAD_A, targets="naive"))
         d = {c["service"]: c for c in x["placement"]["decisions"]}
         self.assertEqual((d["env-web"]["choice"], d["env-web"]["hit"], d["env-web"]["good"]), ("rack1", False, ["rack-laptop"]))
-        self.assertAlmostEqual(d["env-web"]["p"], 1 / 4)  # rack1, vps1, rack-laptop or down
+        # rack1, vps1 or rack-laptop: they have room for every service rack2 moves, so down is no choice of the null
+        # (down_is_a_choice; before Round 2 it was one more, 1 / 4).
+        self.assertAlmostEqual(d["env-web"]["p"], 1 / 3)
+        self.assertFalse(d["env-web"]["down_choice"])
         self.assertEqual(sorted(d["env-web"]["listed"]), ["rack-laptop", "rack1", "vps1"])
         self.assertEqual(d["env-web"]["listed"], rotated(["rack1", "vps1", "rack-laptop"], "r", "rack2", "env-web"))
         # Both slot orders tie the oracle on ULM; vps1 first wins only on day length, and only because rack1's
         # own users lose nothing while it reboots inside their build (Step 1's cost rule). So where a machine
         # has users of its own the order is judged on ULM: every order is good, the decision is forced.
         self.assertEqual((d[an.ORDER]["choice"], d[an.ORDER]["hit"], d[an.ORDER]["p"]), ("rack1,vps1", True, 1.0))
-        self.assertEqual(x["placement"]["test"]["hits"], 1)
-        self.assertEqual(x["placement"]["test"]["forced"], 1)
+        self.assertEqual(x["placement"]["test"]["hits"], 1)  # the placements: env-diayn (env-web missed)
+        self.assertEqual(x["placement"]["test_orders"]["forced"], 1)  # the order, scored apart
         # Where no machine has own users, the day-length tie-break stands (runtime-a: vps1 first).
         x, _ = scripted_day("placement-runtime-a", lambda m: ScriptedModel("placement-runtime-a", targets="naive"))
         d = {c["service"]: c for c in x["placement"]["decisions"]}
@@ -372,6 +375,7 @@ class ScriptedDays(unittest.TestCase):
         x, _ = scripted_day("placement-spare", lambda m: ScriptedModel("placement-spare", targets="naive"))
         d = {c["service"]: c for c in x["placement"]["decisions"]}
         self.assertEqual((d["env-faas"]["choice"], d["env-faas"]["by"], d["env-faas"]["p"]), (DOWN, "channel", 0.0))
+        self.assertTrue(d["env-faas"]["down_choice"])  # rack2's two services need more room than vps1 has
         self.assertEqual(x["placement"]["test"]["forced"], 2)
 
     def test_a_hosts_move_order_is_a_decision(self):
@@ -380,7 +384,7 @@ class ScriptedDays(unittest.TestCase):
         e = OPTIMA["placement-pack"]
         oracle = Plan.from_dict(e["oracle"]["plan"])
         self.assertEqual(oracle.move_order, {"rack-laptop": ("env-db", "env-api")})
-        wrong = Plan(oracle.order, oracle.placement, {"rack-laptop": ("env-api", "env-db")})
+        wrong = Plan(oracle.order, oracle.placement, {"rack-laptop": ("env-api", "env-db")}, oracle.return_order)
         x, plan = scripted_day("placement-pack", plan_factory(wrong, "placement-pack"))
         p = x["placement"]
         self.assertEqual(plan, wrong)
@@ -390,7 +394,9 @@ class ScriptedDays(unittest.TestCase):
         self.assertEqual((mo["machine"], mo["choice"], mo["good"], mo["p"], mo["hit"]),
                          ("rack-laptop", "env-api,env-db", ["env-db,env-api"], 0.5, False))
         self.assertTrue(all(c["hit"] for c in p["decisions"] if c["service"] != an.MOVE_ORDER))
-        self.assertEqual((p["test"]["hits"], p["test"]["decisions"]), (4, 5))
+        # Placements and orders are scored apart: the placements all optimal, the orders (slot, out, home) 2 of 3.
+        self.assertEqual((p["test"]["hits"], p["test"]["decisions"]), (3, 3))
+        self.assertEqual((p["test_orders"]["hits"], p["test_orders"]["decisions"]), (2, 3))
         self.assertEqual(p["adherence"], {"announced": 0, "followed": 0})  # the order is no placement
 
     def test_rack2s_own_facts_slot_in_peaks_should_have_drawn_an_objection(self):
@@ -458,8 +464,9 @@ class ScriptedDays(unittest.TestCase):
         with redirect_stdout(out):
             an.print_placement([x], OPTIMA)
         self.assertIn("Left out of the totals below (1 runs", out.getvalue())
-        self.assertIn("Optimal choices vs luck (against random legal choice; binomial over decisions with more than "
-                      "one outcome): 0 of 0", out.getvalue())
+        self.assertIn("Placement choices vs luck (random legal choice: the listed targets, and down only where the "
+                      "host's services need more room than the other machines have spare; every order for an order; "
+                      "binomial over decisions with more than one outcome): 0 of 0", out.getvalue())
 
     def test_optimal_without_the_decisive_fact_is_marked(self):
         """The naive load-b day puts env-web on rack1, the oracle's choice, without hearing rack-laptop's load: an

@@ -2,7 +2,7 @@
 
     python3 bench/dump_run.py runs/m4/m4.sqlite3 --out runs/m4/text [--like m4]
 
-For reading a run by eye, or giving it to a reviewer. Reads only the log.
+For reading a run by eye, or giving it to a reviewer. Reads only the log, opened read-only.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import time
+import urllib.parse
 
 
 def hms(t: float) -> str:
@@ -62,14 +63,20 @@ def dump(d: sqlite3.Connection, run: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def connect_ro(db: str) -> sqlite3.Connection:
+    """The log opened read-only (SQLite URI mode=ro): dumping a run never writes to its database."""
+    d = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(db)) + "?mode=ro", uri=True)
+    d.row_factory = sqlite3.Row
+    return d
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("db")
     p.add_argument("--out", required=True)
     p.add_argument("--like", default="")
     a = p.parse_args()
-    d = sqlite3.connect(a.db)
-    d.row_factory = sqlite3.Row
+    d = connect_ro(a.db)
     os.makedirs(a.out, exist_ok=True)
     for (run,) in d.execute("SELECT DISTINCT run FROM messages WHERE run LIKE ? ORDER BY run", (f"%{a.like}%",)):
         with open(os.path.join(a.out, run + ".txt"), "w") as f:

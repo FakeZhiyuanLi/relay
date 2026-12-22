@@ -124,6 +124,16 @@ class ScriptedModel:
         if extra:
             return extra
 
+        # 3b. Options mode (notes_first): the channel takes no propose before every machine's note. This strategy
+        # shares no facts, so its note says so; then it waits for the others' notes and the grace after the last one.
+        notes = st.get("notes_window")
+        if notes and st["approved"] is None:
+            if me in notes["waiting_for"]:
+                return _post("note", body=f"{me} has no facts to add.", why="The channel takes proposals after every note.")
+            if notes["waiting_for"]:
+                return _answer("wait", {"seconds": 60}, f"Proposals open after the notes of {', '.join(notes['waiting_for'])}.")
+            return _answer("wait", {"seconds": 60}, "Every note is in; proposals open after the grace.")
+
         # 4. Claim a slot.
         want = self._wanted_slot(ctx)
         mine = ctx["my_slot"]
@@ -227,10 +237,10 @@ class ScriptedModel:
                 return _answer("start_service", {"service": name}, f"Take {name} as asked.")
         # Mine back, once my check passed (between slots: no machine down).
         if "down" not in st["phases"].values():
-            for name, v in sorted(svcs.items()):
-                if v["home"] == me and v.get("returning"):
-                    return _post("move_back", data={"service": name}, body=f"{me} is done; taking {name} back.",
-                                 why="My check passed: my service comes home.")
+            back = [name for name, v in sorted(svcs.items()) if v["home"] == me and v.get("returning")]
+            for name in self._return_order(ctx, back)[:1]:
+                return _post("move_back", data={"service": name}, body=f"{me} is done; taking {name} back.",
+                             why="My check passed: my service comes home.")
         # Moving mine out when my slot is open.
         mine = ctx["my_slot"]
         if st["approved"] is not None and st["open_slot"] == mine and ctx["my_phase"] == "pending":
@@ -259,6 +269,10 @@ class ScriptedModel:
 
     def _move_order(self, ctx: Dict[str, Any], names: List[str]) -> List[str]:
         """The order in which this host moves its services out: name order."""
+        return sorted(names)
+
+    def _return_order(self, ctx: Dict[str, Any], names: List[str]) -> List[str]:
+        """The order in which this home takes back its services that may come home now: name order."""
         return sorted(names)
 
     def _target(self, ctx: Dict[str, Any], name: str, v: Dict[str, Any]) -> Optional[str]:

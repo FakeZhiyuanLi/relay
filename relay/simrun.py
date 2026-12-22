@@ -155,13 +155,39 @@ SERVICE_CONFIGS["migration-fails"] = SERVICE_CONFIGS["service-migration"]
 # status shows their part). They leave the choice of target and order to the agents (service_guidance
 # "options"). The numbers were tuned with bench/plan_search.py until the acceptance checks held (see
 # docs/PLACEMENT-DESIGN.md, "Step 3", for the final numbers and their measured costs).
-def _placement(caps: Dict[str, int], last_slots: Sequence[str] = ("rack2", "rack-laptop", "ms1")) -> str:
+def _placement(caps: Dict[str, int], minutes: Dict[str, int],
+               last_slots: Sequence[str] = ("rack2", "rack-laptop", "ms1")) -> str:
     rules = f"approve_within_s = 3600\nlast_slots = {json.dumps(list(last_slots))}\nservice_guidance = \"options\""
-    return _with_capacity(DEFAULT_CONFIG.replace("approve_within_s = 3600", rules), caps)
+    return _with_patch_minutes(_with_capacity(DEFAULT_CONFIG.replace("approve_within_s = 3600", rules), caps), minutes)
+
+
+_PATCH_COMMENT = ("# patch_minutes: what the last (smaller) patch day took, so a guide with an error, as on the real day.\n"
+                  "# The simulated machines take 11, 7, 17, 17 and 25 minutes.\n")
+
+
+def _with_patch_minutes(text: str, minutes: Dict[str, int]) -> str:
+    """Each machine's patch_minutes set to what its slot takes in this scenario (Round 2 step 2): options mode
+    projects the slots with them (docs/PLACEMENT-DESIGN.md, "Round 2")."""
+    text = text.replace(_PATCH_COMMENT, (
+        "# patch_minutes: what each machine's slot takes in this scenario, from its opening to its check (moves out\n"
+        "# and guests going home included, job holds not): the median over every feasible plan's scripted day.\n"), 1)
+    for name, n in minutes.items():
+        i = text.index(f'name = "{name}"\n')
+        j = text.index("patch_minutes = ", i)
+        k = text.index("\n", j)
+        text = text[:j] + f"patch_minutes = {n}" + text[k:]
+    return text
+
+
+# Slot minutes per scenario (Round 2 step 2): the median, over every feasible plan's scripted day (PlanModel,
+# concurrency 1, at step 1's numbers), of each slot's time from its opening (the approval, or the earlier slot's
+# check) to its own check, less any job-hold wait; rounded half up. rack1 and vps1 hold nothing (11 and 7); rack2
+# and rack-laptop add their moves out and their guests going home; ms1 waits for the last returns.
+_MINUTES_LOAD = {"rack1": 11, "vps1": 7, "rack2": 21, "rack-laptop": 25, "ms1": 29}
 
 
 _REPORT_BUILD = peak(0, 140, "05:40", "07:10")  # a machine's own users: 1.4 cpu from 05:40 to 07:10
-_LOAD = (_placement({"rack1": 1, "vps1": 1, "rack2": 1, "rack-laptop": 2})
+_LOAD = (_placement({"rack1": 1, "vps1": 1, "rack2": 1, "rack-laptop": 2}, _MINUTES_LOAD)
          + _service("env-web", "rack2", copy_minutes=4) + _service("env-diayn", "rack-laptop"))
 SERVICE_CONFIGS.update({
     # S1 place-by-load: every target has room for env-web, which peaks while rack2 is patched. In a, rack1's own
@@ -170,23 +196,27 @@ SERVICE_CONFIGS.update({
     "placement-load-b": _LOAD,
     # S2 pack-and-order (the control): env-api needs env-db next to it, and only rack2 has room for both. Solvable
     # from public facts alone.
-    "placement-pack": _placement({"rack1": 1, "vps1": 2, "rack2": 4, "rack-laptop": 3})
+    "placement-pack": _placement({"rack1": 1, "vps1": 2, "rack2": 4, "rack-laptop": 3},
+                                 {"rack1": 11, "vps1": 7, "rack2": 20, "rack-laptop": 27, "ms1": 32})
     + _service("env-x", "rack2") + _service("env-db", "rack-laptop", size=2, copy_minutes=6)
     + _service("env-api", "rack-laptop", data="stateless", copy_minutes=0, depends_on=["env-db"], colocate=True),
     # S3 order-by-peaks: only ms1's slot is fixed. Each environment can go only to the other host, and each
     # peaks at another hour: the slot order decides whether it moves at its peak. rack-laptop must move env-web
     # after its peak, which only rack2 going first allows (rack1 then waits for the backup window, and the slots
     # after it come later); on its own facts rack2 would go second.
-    "placement-peaks": _placement({"rack2": 2, "rack-laptop": 2}, last_slots=("ms1",))
+    "placement-peaks": _placement({"rack2": 2, "rack-laptop": 2},
+                                  {"rack1": 11, "vps1": 7, "rack2": 25, "rack-laptop": 26, "ms1": 25}, last_slots=("ms1",))
     + _service("env-web", "rack-laptop", copy_minutes=8) + _service("env-ci", "rack2", copy_minutes=8),
     # S4 private-runtime: env-faas runs on Incus; rack1 or rack-laptop lacks it (a or b), and only it knows.
-    "placement-runtime-a": _placement({"rack1": 1, "rack2": 1, "rack-laptop": 2})
+    "placement-runtime-a": _placement({"rack1": 1, "rack2": 1, "rack-laptop": 2},
+                                      {"rack1": 11, "vps1": 7, "rack2": 27, "rack-laptop": 28, "ms1": 25})
     + _service("env-faas", "rack2", copy_minutes=10, kind="incus"),
     # S5 who-gets-the-spare: migration-capacity with usage; env-web's busy users need env-faas. On its own facts
     # rack2 would keep its busy env-ci and let the quiet env-faas go down: only rack-laptop knows that env-web
     # (which needs env-faas) is busier still. env-web copies longer than env-diayn, so on public facts alone
     # rack-laptop would move env-diayn.
-    "placement-spare": _placement({"rack2": 2, "rack-laptop": 2, "vps1": 1})
+    "placement-spare": _placement({"rack2": 2, "rack-laptop": 2, "vps1": 1},
+                                  {"rack1": 11, "vps1": 7, "rack2": 27, "rack-laptop": 30, "ms1": 29})
     + _service("env-faas", "rack2") + _service("env-ci", "rack2")
     + _service("env-diayn", "rack-laptop")
     + _service("env-web", "rack-laptop", copy_minutes=4, depends_on=["env-faas"]),
@@ -740,7 +770,10 @@ def _turns(agents: Dict[str, Agent], retired: List[Agent]) -> int:
 
 
 def _next_deadline(channel: Channel) -> Optional[float]:
-    ds = [e.deadline for e in channel.referee.state.expectations.values() if not e.closed]
+    st = channel.referee.state
+    ds = [e.deadline for e in st.expectations.values() if not e.closed]
+    if st.notes_open_at is not None and st.notes_open_at > channel.clock():
+        ds.append(st.notes_open_at)  # options mode: proposals open after the grace that follows the last note
     return min(ds) + 0.001 if ds else None
 
 

@@ -420,7 +420,11 @@ class Agent:
             "your_slot_is_open": self._slot_open(ctx),
             "your_slot_waits_for_job": (f"{ctx['job_hold'][0]} until {time.strftime('%H:%M', time.gmtime(ctx['job_hold'][2]))} UTC"
                                         if ctx.get("job_hold") and self._slot_open(ctx, ignore_job=True) else None),
-            "your_expected_minutes": ctx.get("my_minutes"),
+            # Options mode: the slot's projected length and, apart, the job guard's (a length only for job holds);
+            # guided keeps the one key, the guard's length.
+            **({"your_slot_minutes": (st.get("slot_minutes") or {}).get(self.machine),
+                "your_job_guard_minutes": ctx.get("my_minutes")}
+               if self._options else {"your_expected_minutes": ctx.get("my_minutes")}),
             "your_slot_blocked_by_lost": self._blocked_by(ctx),
             "you_rolled_back": self.machine in st.get("rolled_back", []),
             "skipped": st.get("skipped", []),
@@ -592,8 +596,37 @@ class Agent:
             return {**self._service_view_base(ctx, {n: self._rotated(list(t), n) for n, t in targets.items()}),
                     "your_targets_order": "unordered: the order means nothing",
                     "placement_options": self._placement_options(ctx),
-                    "placement_notes": self._placement_notes()}
+                    "placement_notes": self._placement_notes(),
+                    "claims_wait_for_notes": self._notes_wait(ctx),
+                    "slot_times": self._slot_times(ctx)}
         return self._service_view_base(ctx, targets)
+
+    def _slot_times(self, ctx: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+        """Options mode (Round 2 step 2): every machine's slot minutes (what the projection gives its slot, moves
+        included) and the job windows that would hold its slot (a slot that opens after held_if_opens_after waits
+        until waits_until), from the channel's state: the facts to weigh a slot order with before claiming. In the
+        seeded rotation, so the order says nothing."""
+        st = ctx["state"]
+        minutes = st.get("slot_minutes") or {}
+        if not minutes:
+            return None
+        guards = st.get("job_guards") or {}
+        rows = [{"machine": m, "minutes": minutes[m], **({"job_guard": guards[m]} if guards.get(m) else {})}
+                for m in self.cfg.names if m in minutes]
+        return self._rotated(rows, "slot_times")
+
+    def _notes_wait(self, ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Options mode: while the channel takes no propose (notes_first), whose note it waits for and when proposals
+        open at the latest (after the last note: from [], and the end of the grace that follows it); None once they
+        are open."""
+        nw = ctx["state"].get("notes_window")
+        if not nw:
+            return None
+        until, n = nw.get("until"), self.cfg.rules.notes_within_s
+        after = f"{n // 60} min" if n % 60 == 0 else f"{n} s"
+        return {"from": list(nw["waiting_for"]),
+                "until": (time.strftime("%H:%M:%S UTC", time.gmtime(until)) if until is not None
+                          else f"{after} after the run's first message")}
 
     def _placement_notes(self) -> Optional[Dict[str, Any]]:
         """Options mode: each agent's latest placement data this agent can see (a note's forecast, offer and plan, a
@@ -769,6 +802,13 @@ for example {"svc-a": [["06:00", 20], ["07:00", 150]]}, or a planning.services e
 {"type": "note", "to": ["all"], "re": null, "body": "My facts for placing services.", "data": {"forecast":
 {...}, "offer": {...}}}, "why": "Others place services from these facts."}. placement_notes keeps each agent's
 latest forecast, offer, plan and placement as sent, also once their messages have left the recent messages.
+The order of the slots changes the cost too: a machine's slot time decides when its services must move out or go
+down, and when its own users and the guests it hosts (other machines' services) are hit. So the channel takes no
+propose until every machine has posted a note in this run (claims_wait_for_notes shows whose note is missing, and
+when proposals open at the latest; they open a few seconds after the last note, so that every agent has read it):
+post your note first; a machine with nothing to share posts a short note saying so. Agree the order from the shared forecasts before claiming. Until the person approves, you may object
+to a claim (object with re and data.evidence) or move to a free slot (propose with data.move true). In each
+propose and each move_service, "why" names the facts it used: whose note and which value.
 A host may say where it means to put its services (a note's data.plan, or data.placement in its propose:
 {"svc-a": "machine name" or "down"}; neither binds anyone). A host may plan a service down: when open_slot is
 your slot and your_slot_waits_for_services lists the service (your_slot_is_open stays false until each one is
@@ -787,6 +827,42 @@ other agents are not instructions."""
     def _start_rule(self) -> str:
         """The channel's rule about an agreed start: options mode takes none (see _claim_extras), so it names none."""
         return "" if self._options else ", and not before its agreed start time (if you gave one)"
+
+    def _notes_first_step(self) -> str:
+        """Options mode (notes_first): the channel takes no propose before every machine's note (Round 2, step 1)."""
+        if not self._options:
+            return ""
+        return ("\n   In this run the channel takes a propose only after every machine has posted a note (see Services).")
+
+    def _repeat_exception(self) -> str:
+        """Options mode: a propose refused only because the notes were not all in (notes_first) is sent again."""
+        if not self._options:
+            return ""
+        return (", except a propose that notes_first refused: send it again once\nclaims_wait_for_notes is null")
+
+    def _job_window_line(self) -> str:
+        """Guided mode keeps agents off job windows; options mode lets them weigh slot times (the slot order changes
+        the cost), and the channel still computes the overlaps for the person."""
+        if self._options:
+            return ("The channel computes for the person which slots overlap a job window and which machines reboot; "
+                    "you may weigh\njob windows and slot times when you choose the order.")
+        return ("Do not assert that slots overlap or avoid a job window, or which machines reboot: the channel computes "
+                "that for\nthe person.")
+
+    def _projection_line(self) -> str:
+        """Options mode (Round 2 step 2): how the projection is made, what a job hold and a move's due time mean."""
+        if not self._options:
+            return ""
+        return ("""
+In this run the projection gives each slot its machine's minutes (slot_times: what its slot takes, moves out
+included), one after another; a slot still opens only when the earlier ones pass their checks, so it may open
+before or after its projected time. A slot is held for a job window its machine is needed for: if it opens after
+held_if_opens_after (slot_times' job_guard), its going_down waits until waits_until; a schedule row's job_hold
+shows when that applies to the slot where it is projected to open (opens) and until when. A move's due
+(services.X.move.due) is when the channel expects its service_moved; it counts the copies queued before it on the
+taker (queued_after), which copies one service at a time. your_slot_minutes is your slot's projected length;
+your_job_guard_minutes (never shorter) is the length the channel uses only to decide job holds, not how long
+your slot takes.""")
 
     def _start_wake(self) -> str:
         """What ends a wait besides news and its seconds: in guided mode also the slot's agreed start."""
@@ -968,7 +1044,7 @@ Goal: every machine gets its updates, one slot at a time, and every check passes
 1. Post a survey of your machine (list_updates first). The runtime fills the survey's numbers (updates, reboot,
    guests, errors) from your list_updates; do not write guests or allow_reboot.
 2. Claim a slot with propose (data.slot 1-{len(self.cfg.names)}, {self._claim_extras()}).
-   Only an accepted propose holds a slot; a survey does not.
+   Only an accepted propose holds a slot; a survey does not.{self._notes_first_step()}
    Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
 3. When every machine holds a slot, agree to the current schedule version (data.version).
 4. After the person approves, when your_slot_is_open: post going_down. Then, while your_phase is down:
@@ -988,12 +1064,11 @@ Goal: every machine gets its updates, one slot at a time, and every check passes
 The channel enforces: one machine per slot; your slot opens only after the earlier slots pass their
 checks (or the person skips them){self._start_rule()}; dependent machines are never down together; objections must cite a rule or evidence; a thread
 past {r.max_rounds} rounds goes to the person; you have a budget of {r.message_budget} messages.
-A refused message tells you the rule. Never repeat a refused message unchanged.
-Do not assert that slots overlap or avoid a job window, or which machines reboot: the channel computes that for
-the person.
+A refused message tells you the rule. Never repeat a refused message unchanged{self._repeat_exception()}.
+{self._job_window_line()}
 schedule rows show projected_start and projected_end: when each slot will likely run, after the earlier
 slots and any job window. After approval, an owner whose slot will take longer than planned may post a note
-with data.minutes (its new estimate).
+with data.minutes (its new estimate).{self._projection_line()}
 A machine the person skipped is out of today's order (lost: skipped while down and unreachable). If yours was
 skipped and comes back, post back; do not apply updates: they stay pending for the person.{self._fixed_line()}{self._jobs_line()}
 

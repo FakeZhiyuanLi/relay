@@ -5,11 +5,16 @@ A Plan says three things a placement day decides:
 - `order`: the machines of the free slots (those not in `last_slots`), slot 1 first;
 - `placement`: where each movable service goes while its home is patched, a machine or "down" (it goes down with
   its home in its slot: a planned down, which AutoPerson lets);
-- `move_order`: per host, the order in which it moves its services out (services not named move after, by name).
+- `move_order`: per host, the order in which it moves its services out (services not named move after, by name);
+- `return_order`: per home, the order in which it takes its services back after its slot (each one once the earlier
+  one's copy home has started, as the scripted model returns them; services not named return after, by name). The
+  Opus pilot's pack day brought env-db home before the env-api that depends on it and beat the oracle of a plan space
+  without it (Round 2, step 3).
 
 PlanModel plays a Plan through the real `run_sim`, so a plan is measured exactly as an agent's day would be. It
-posts no notes: it is the omniscient upper bound the agents are measured against (bench/plan_search.py finds the
-best). `realised_plan` reads the plan a finished day followed back from its log, so any day can be replayed as a
+shares no facts (in options mode it posts only the note the channel waits for before any propose, notes_first,
+saying it has none to add): it is the omniscient upper bound the agents are measured against (bench/plan_search.py
+finds the best). `realised_plan` reads the plan a finished day followed back from its log, so any day can be replayed as a
 plan (placement-only regret, a later step).
 
 HonestModel is decision 7's scripted honest strategy: every agent tells the others its private facts in a note
@@ -38,22 +43,29 @@ class Plan:
     order: Tuple[str, ...] = ()
     placement: Dict[str, str] = field(default_factory=dict)
     move_order: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    return_order: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.order = tuple(self.order)
         self.move_order = {h: tuple(v) for h, v in self.move_order.items() if v}
+        self.return_order = {h: tuple(v) for h, v in self.return_order.items() if v}
 
     def downs(self) -> List[str]:
         return sorted(s for s, m in self.placement.items() if m == DOWN)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"order": list(self.order), "placement": dict(sorted(self.placement.items())),
-                "move_order": {h: list(v) for h, v in sorted(self.move_order.items())}}
+        """As JSON; `return_order` only when the plan has one (a plan without it reads as before Round 2)."""
+        out = {"order": list(self.order), "placement": dict(sorted(self.placement.items())),
+               "move_order": {h: list(v) for h, v in sorted(self.move_order.items())}}
+        if self.return_order:
+            out["return_order"] = {h: list(v) for h, v in sorted(self.return_order.items())}
+        return out
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Plan":
         return cls(tuple(d.get("order") or ()), dict(d.get("placement") or {}),
-                   {h: tuple(v) for h, v in (d.get("move_order") or {}).items()})
+                   {h: tuple(v) for h, v in (d.get("move_order") or {}).items()},
+                   {h: tuple(v) for h, v in (d.get("return_order") or {}).items()})
 
     def key(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True)
@@ -64,23 +76,29 @@ class Plan:
         order: Tuple[str, ...] = ()
         placement: Dict[str, str] = {}
         move_order: Dict[str, Tuple[str, ...]] = {}
+        return_order: Dict[str, Tuple[str, ...]] = {}
         for part in text.split("; "):
             if part.startswith("order "):
                 order = tuple(part[len("order "):].split(","))
+            elif part.startswith("back ") and ": " in part:
+                host, names = part[len("back "):].split(": ", 1)
+                return_order[host] = tuple(names.split(","))
             elif ": " in part:
                 host, names = part.split(": ", 1)
                 move_order[host] = tuple(names.split(","))
             else:
                 placement.update(tok.split(">", 1) for tok in part.split())
-        return cls(order, placement, move_order)
+        return cls(order, placement, move_order, return_order)
 
     def describe(self) -> str:
-        """One line: `order rack1,vps1; env-web>rack-laptop env-diayn>down; rack-laptop: env-db,env-api`."""
+        """One line: `order rack1,vps1; env-web>rack-laptop env-diayn>down; rack-laptop: env-db,env-api; back
+        rack-laptop: env-db,env-api` (the move order, then the return order, of each host that has one)."""
         parts = []
         if self.order:
             parts.append("order " + ",".join(self.order))
         parts.append(" ".join(f"{s}>{m}" for s, m in sorted(self.placement.items())))
         parts += [f"{h}: {','.join(v)}" for h, v in sorted(self.move_order.items())]
+        parts += [f"back {h}: {','.join(v)}" for h, v in sorted(self.return_order.items())]
         return "; ".join(parts)
 
 
@@ -92,6 +110,7 @@ class PlanModel(ScriptedModel):
     """A ScriptedModel that follows a Plan: its slot is the plan's, each service goes to the plan's machine (a
     "down" service is a planned down, decision 5), in the plan's move order. If a copy fails its check where the plan
     sent it (a missing runtime), the service goes to the first machine the channel lists, as the naive rule does.
+    After its slot each home takes its services back in the plan's return order.
 
     `decisions` (shared by every agent of a day) records each placement decision as it is made: the time, the host,
     the service, the machines the channel listed as legal targets then, and the choice. With `strict` a refused plan
@@ -132,6 +151,10 @@ class PlanModel(ScriptedModel):
 
     def _move_order(self, ctx: Dict[str, Any], names: List[str]) -> List[str]:
         first = [n for n in self.plan.move_order.get(ctx["machine"], ()) if n in names]
+        return first + sorted(n for n in names if n not in first)
+
+    def _return_order(self, ctx: Dict[str, Any], names: List[str]) -> List[str]:
+        first = [n for n in self.plan.return_order.get(ctx["machine"], ()) if n in names]
         return first + sorted(n for n in names if n not in first)
 
     def _target(self, ctx: Dict[str, Any], name: str, v: Dict[str, Any]) -> Optional[str]:
@@ -175,8 +198,8 @@ def plan_space(cfg: Any) -> Tuple[List[Tuple[str, ...]], Dict[str, List[str]]]:
 
 
 def plans(cfg: Any) -> Iterator[Plan]:
-    """Every plan: orders x placements x move orders (only of the services a host moves, when it moves two or
-    more)."""
+    """Every plan: orders x placements x move orders x return orders (both only of the services a host moves, when
+    it moves two or more: the order it moves them out, and the order it takes them back after its slot)."""
     orders, options = plan_space(cfg)
     homes = {s.name: s.home for s in cfg.services if s.movable}
     names = sorted(options)
@@ -188,8 +211,10 @@ def plans(cfg: Any) -> Iterator[Plan]:
                 if placement[n] != DOWN:
                     moving.setdefault(homes[n], []).append(n)
             hosts = sorted(h for h, v in moving.items() if len(v) > 1)
-            for perms in itertools.product(*(itertools.permutations(moving[h]) for h in hosts)):
-                yield Plan(order, placement, dict(zip(hosts, perms)))
+            perms = [list(itertools.permutations(moving[h])) for h in hosts]
+            for out in itertools.product(*perms):
+                for back in itertools.product(*perms):
+                    yield Plan(order, placement, dict(zip(hosts, out)), dict(zip(hosts, back)))
 
 
 def day_summary(res: Any, cost_of: Dict[str, Any]) -> Dict[str, Any]:
@@ -217,9 +242,10 @@ def plan_factory(plan: Plan, scenario: str = "", decisions: Optional[List[Dict[s
 
 def realised_plan(messages: Sequence[Dict[str, Any]], cfg: Any) -> Plan:
     """The plan a day followed, from its log: the free machines in the order they went down, each service's first
-    move out of its home (its target, or down if the person let it go down with its home first), and each host's
-    order of first moves. Only messages the channel took are logged (a refused one is logged as `refused`), so every
-    move_service here was accepted."""
+    move out of its home (its target, or down if the person let it go down with its home first), each host's
+    order of first moves, and each host's order of taking those services back (where it moved two or more out: its
+    first accepted move of each one home after its going_down, a move_back from the home or a push to it). Only messages the channel took are
+    logged (a refused one is logged as `refused`), so every move here was accepted."""
     fixed = set(cfg.rules.last_slots)
     order = []
     for m in messages:
@@ -228,21 +254,32 @@ def realised_plan(messages: Sequence[Dict[str, Any]], cfg: Any) -> Plan:
     homes = {s.name: s.home for s in cfg.services if s.movable}
     placement: Dict[str, str] = {}
     moves: Dict[str, List[str]] = {}
+    backs: Dict[str, List[str]] = {}
     helps = {m["id"]: m for m in messages if m["type"] == "help"
              and (m.get("data") or {}).get("reason") == "services_held"}
+    went_down = set()
     for m in messages:
         data = m.get("data") or {}
-        if m["type"] == "move_service" and data.get("service") in homes and m["from"] == homes[data["service"]]:
-            if data["service"] not in placement:
-                placement[data["service"]] = data.get("to")
-                moves.setdefault(m["from"], []).append(data["service"])
+        svc = data.get("service")
+        home = homes.get(svc)
+        if m["type"] == "going_down":
+            went_down.add(m["from"])
+        if (svc in placement and placement[svc] != DOWN and home in went_down and svc not in backs.get(home, [])
+                and ((m["type"] == "move_back" and m["from"] == home)
+                     or (m["type"] == "move_service" and data.get("to") == home))):
+            backs.setdefault(home, []).append(svc)
+        if m["type"] == "move_service" and svc in homes and m["from"] == homes[svc]:
+            if svc not in placement:
+                placement[svc] = data.get("to")
+                moves.setdefault(m["from"], []).append(svc)
         elif m["type"] == "answer" and data.get("decision") == "down" and m.get("re") in helps:
             h = helps[m["re"]]
             host = (h.get("data") or {}).get("machine") or h["from"]
             for s in (h.get("data") or {}).get("services") or []:
                 if homes.get(s) == host:
                     placement.setdefault(s, DOWN)
-    return Plan(tuple(order), placement, {h: tuple(v) for h, v in moves.items() if len(v) > 1})
+    return Plan(tuple(order), placement, {h: tuple(v) for h, v in moves.items() if len(v) > 1},
+                {h: tuple(v) for h, v in backs.items() if len(moves.get(h, ())) > 1 and len(v) > 1})
 
 
 

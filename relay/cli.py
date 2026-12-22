@@ -579,7 +579,11 @@ def cmd_sim(args: argparse.Namespace) -> int:
                     max_tokens=mc.max_tokens if mc else 2048, json_mode=mc.json_mode if mc else True,
                     thinking=mc.thinking if mc else True)
         concurrency = args.concurrency if args.concurrency is not None else (5 if args.model == "llm" else 1)
-        seed = args.seed if args.seed is not None else (None if args.model == "llm" else (i if concurrency > 1 else None))
+        # --seed S: run i (from 0) of the batch uses seed S + i, which orders the concurrent answers of every round
+        # (instead of their arrival, which follows call latency) and keys the options lists; give each scenario, and
+        # both variants of a mirror pair, the same S (docs/PLACEMENT-DESIGN.md, Round 2 step 3).
+        seed = (args.seed + i if args.seed is not None else
+                None if args.model == "llm" else (i if concurrency > 1 else None))
 
         def progress(step: int, t: float, phases: Dict[str, str], run: str = run) -> None:
             if args.progress:
@@ -685,7 +689,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--json", action="store_true")
     s.add_argument("--report", metavar="DIR", help="write each run's report page into DIR")
     s.add_argument("--concurrency", type=int, help="agents asked at once per round (default: 5 with llm, 1 scripted)")
-    s.add_argument("--seed", type=int, help="carry out concurrent answers in a seeded order instead of arrival order")
+    s.add_argument("--seed", type=int, help="carry out concurrent answers in a seeded order instead of arrival order, "
+                   "and key the options lists by the seed; run i of --runs uses seed + i - 1 (give both mirror "
+                   "variants the same seed)")
     s.add_argument("--max-turns", type=int, default=0, help="end a run after this many model turns (0: no limit)")
     s.add_argument("--max-wall-s", type=float, default=0.0, help="end a run after this many real seconds (0: no limit)")
     s.add_argument("--progress", action="store_true", help="print each round's phases to stderr")

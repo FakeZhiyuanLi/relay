@@ -107,6 +107,7 @@ Each rule has a name; a `refused` message carries it in `data.rule`.
 | `job_window` | `going_down` by a machine a scheduled job needs when its slot (its expected minutes: the longest of its agreed minutes, its `patch_minutes` and `job_guard_minutes`, a floor; a later estimate only if longer; plus 5 minutes) would reach a job's window, or the 5 minutes after it (jobs run over too). When no slot that long fits between the windows at all, only a window that is running holds it, and the approval request warns that a job will be missed. The refusal says from when no window is reached (after one window, the next may hold it too), and the slot's deadline counts from then. A `rollback` is never held: a broken machine is fixed first. Not a round |
 | `needs_lost` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on is lost. Not a round |
 | `slot_move` | A `propose` for another slot by a machine that holds one, without `data.move: true`. Not a round |
+| `notes_first` | Options mode only: a `propose` before every machine has posted a `note` in the run, until `notes_within_s` (default 120 s) after the run's first message (then the channel's `timeout` of kind `notes` opens the proposals), and in the `notes_grace_s` (default 5 s) after the last note. See Services, Options mode. Not a round |
 | `fixed_slot` | With `last_slots` set by the person, a `propose` that puts a listed machine anywhere but its fixed slot, or another machine in one. Not a round |
 | `too_early` | `going_down` more than a minute before the slot's agreed start (`data.start`, "HH:MM" UTC), or, for a machine in `pin_starts` with no agreed start, before its pinned start (see Plans). The start is the occurrence nearest the approval, 12 hours either way. Not a round |
 | `one_machine_down` | `going_down`, or `rollback` from a machine that is up, while a machine it depends on, or that depends on it, is down |
@@ -134,7 +135,7 @@ log (they go to the rejects table), so a looping agent cannot grow the log or hi
 `object` from an agent that already proposed or objected in the thread, or a `refused` for an agent already
 refused for the same rule in it (the first `stale_version` per agent and version is a race, the first other
 refusal a slip). Refusals for `budget`, `stopped`, `round_limit`, `sender`, `help_open`, `too_early`,
-`job_window`, `slot_move`, `fixed_slot` and `stale_check` never count. A refusal of a message without `re`
+`job_window`, `slot_move`, `fixed_slot`, `stale_check`, `needs_lost`, `notes_first` and the service rules never count. A refusal of a message without `re`
 joins the thread of the sender's last refusal by the same rule, so repeating a refused message counts. When a thread passes `max_rounds`
 (default 3), the channel sends `help`; the thread's parties are refused until the person answers that
 `help`, which resets the count. A `propose` for a slot whose clash is waiting for the person is refused
@@ -172,7 +173,8 @@ With `last_slots`, the person fixes which machines go last.
 `job_guard_minutes` is a floor, so an agent's short guess never shortens the slot the job rule and the projection
 use. The owner's later estimate (a `note` with `minutes` after approval) lengthens it only; the projection uses
 it either way. The value is capped at 12 hours, so a hold always ends. `minutes_from` says which input set it
-(`guard`, `patch_minutes`, `agreed` or `estimate`).
+(`guard`, `patch_minutes`, `agreed` or `estimate`). In options mode the projection (only) uses the machine's own
+`patch_minutes` instead (Services, Options mode, "Slot times"); the job rule keeps the expected minutes.
 
 *Pinned starts.* A slot with no agreed start opens as soon as the slot before it passes its check, which can be
 well before the time the person approved. For machines in `rules.pin_starts` (the example config pins ms1,
@@ -304,7 +306,8 @@ machine again that day.
 
 Every state that is not settled has a deadline or a Help, so a day never stops in silence:
 
-- An open move: the target reports within `check_within_s`; its check is asked of a third machine and, if
+- An open move: the target reports within `check_within_s` (in options mode plus the copies queued before it on
+  the target: Services, Options mode, "Move deadlines"); its check is asked of a third machine and, if
   nobody answers, of another one, at most three more times. Then the person decides (`move`: `wait` asks
   again, `skip` drops the move and stops the copy). A service does not move again today to a machine where the
   person dropped a move of it, as for a machine where it failed its check; a dropped move home leaves the
@@ -361,8 +364,56 @@ optional `service`, and a check result for a service is filled from a check of t
 
 *Options mode* (`[rules] service_guidance = "options"`, which needs `[[service]]` entries: config validation
 refuses it without them; the default `"guided"` is everything above, byte for byte). The channel's rules are the
-same but one (a propose takes no `start`, below); what the agents read changes, so that nothing hands out the
-answer:
+same but two (a propose takes no `start`, and no propose before the notes, below); what the agents read changes,
+so that nothing hands out the answer:
+
+- **Notes first** (rule `notes_first`; docs/PLACEMENT-DESIGN.md, "Round 2"). The slot order changes the cost, so
+  it is decided after the facts are shared, not by the first claim: the channel refuses every `propose` until each
+  machine has posted at least one `note` in the run (to anyone; any body: a machine with nothing to share says
+  so). The run's first message opens the window: the channel logs nothing for it, but keeps an expectation
+  (`expecting`, kind `notes`, from the machines whose note is missing, types `note`) with the deadline
+  `[rules] notes_within_s` (default 120 s) later. When every machine has posted a note it closes, and proposals
+  open `[rules] notes_grace_s` (default 5 s) after that last note (`State.notes_open_at`, the note's ts plus the
+  grace): a propose decided before the closing note was read arrives in the same instant (a simulated round) or
+  within the grace, and is refused, not taken. At the deadline the channel posts a `timeout` of kind `notes` to all
+  ("No note from X by HH:MM UTC: slots may be claimed now") and proposals open at once (the timeout brings no
+  facts), so a silent agent holds the day for at most that long. A propose that is the run's first message is
+  refused too (its refusal opens the window). The refusal names the missing machines (or says every note is in),
+  the time proposals open ("HH:MM:SS UTC"), and ends "send the propose again once claims_wait_for_notes is null";
+  the options prompt says a propose refused by notes_first is the one refusal to send again unchanged. The state
+  carries `notes_window`: `{"waiting_for": [machines], "until": deadline or null (before the first message)}` while
+  it is open, `{"waiting_for": [], "until": the end of the grace}` in the grace, null after, and absent in guided
+  mode; the agent's view shows it as `claims_wait_for_notes` (`{"from": [...], "until": "HH:MM:SS UTC"}`, or null).
+  Every other message goes through as before, and the window never reopens (a note after the timeout starts no
+  grace). Nothing is replayed differently: the window follows from the logged messages (the first message's time,
+  the notes, the timeout) and the clock (`Referee.summary(now)` and the check compare the grace's end with the
+  channel's time; without a time, the log's last message time), and the resume rule moves its deadline like any
+  other. The simulation's clock jumps to the grace's end when nothing else happens (`_next_deadline`).
+- **Slot times** (docs/PLACEMENT-DESIGN.md, "Round 2", Step 2). The projection gives each pending slot its
+  machine's `patch_minutes` (the placement configs set what each slot takes in that scenario, moves out and guests
+  going home included), else the agreed minutes, else `job_guard_minutes`; an owner's later estimate still wins.
+  The job rule is unchanged: a slot is held for a job window with its expected minutes (the guard is a floor), and
+  the projection applies that hold where the slot is projected to open. Options mode adds to each schedule row
+  `projected_minutes` and `job_hold` (null, or `{"job", "opens": HH:MM, "until": HH:MM}`: projected to open at
+  `opens`, the slot's `going_down` waits until `until`, which is its `projected_start`); to the state
+  `slot_minutes` ({machine: minutes}) and `job_guards` ({machine: [{"job", "window": "HH:MM-HH:MM UTC",
+  "held_if_opens_after": "HH:MM UTC", "waits_until": "HH:MM UTC"}]}, the next window after the run's first
+  message for each machine a job needs; from the log only, so the state does not change as time passes); and to
+  the agent's view `slot_times`, a list of `{"machine", "minutes", "job_guard"}` in a seeded rotation. The approval
+  brief's slot line reads "N min projected, M min for job windows (source)", and its row gains
+  `projected_minutes`. Nothing ranks a slot or a machine. Guided rows, state and brief are as before.
+  Since the review: as `patch_minutes` runs from the slot's opening (moves out included), a slot that went down
+  (first attempt) keeps its projected end at its projected opening plus those minutes (after any job hold there),
+  and at least a minute after its `going_down`; guided mode, and a slot after a rollback, end the minutes after the
+  latest `going_down` or `rollback`. The options view replaces `your_expected_minutes` (the guard's length) with
+  `your_slot_minutes` (the slot's projected length, `slot_minutes`) and `your_job_guard_minutes` (the length only
+  the job rule uses); the options prompt says which is which. Guided keeps `your_expected_minutes`.
+- **Move deadlines.** A taker copies one service at a time, so a move's `service_moved` is due `check_within_s`
+  plus the config copy minutes of the moves still open to the same taker that were asked before it (copies not
+  reported yet); when the taker reports one of them, each move still queued on it is due no earlier than
+  `check_within_s` after that report. The state's `services.X.move` adds `due` ("HH:MM:SS UTC", null once
+  reported) and `queued_after` (the services queued before it on the taker). The referee knows no copy factor, so a
+  single slow remote copy (vps1 copies x3) can still time out: only the queue is counted.
 
 - `service_todo` keeps every forced step (checks, rollbacks, taking a copy asked of you, going home, the person
   deciding), but for the services the slot holder places it has one line that names no machine and no order:
@@ -371,8 +422,8 @@ answer:
   data.services)" (with one service: "place X: choose a machine ..."). The order can change the cost, so the line
   never calls it free; the services come in a seeded rotation (per agent), as do `your_slot_waits_for_services`
   and the services of `placement_options`, so their position says nothing.
-- `your_targets` lists every legal machine, in a seeded rotation (by the simulator's `--seed`, else the run's
-  name with a mirror variant's name made its pair's, so `sim-placement-load-a-llm-1` and
+- `your_targets` lists every legal machine, in a seeded rotation (by the run's seed, `--seed` plus the run's index,
+  else the run's name with a mirror variant's name made its pair's, so `sim-placement-load-a-llm-1` and
   `sim-placement-load-b-llm-1` show the same lists: `relay.sim.rotation_key`; per agent and service), and
   `your_targets_order` says it is unordered.
 - `placement_options` (only while the agent's machine is pending): for each movable service whose home it is,
@@ -407,6 +458,14 @@ answer:
   share busy times, spare room, load and runtimes in notes before the slots (the shapes below, as JSON with an
   example note of mock values), that a host may announce a plan or plan a service down (when `open_slot` is its
   slot and `your_slot_waits_for_services` lists the service), and that the host decides with `move_service`.
+  Round 2 adds: the order of the slots changes the cost (a machine's slot time decides when its services must
+  move out or go down, and when its own users and the guests it hosts are hit); no propose before every machine's
+  note (step 2 of the rules says so too), a machine with nothing to share posts a short note saying so; agree the
+  order from the shared forecasts before claiming; until the approval an agent may object to a claim or move to
+  a free slot (`data.move` true); and each propose's and each `move_service`'s `why` names the facts it used
+  (whose note, which value). It replaces "Do not assert that slots overlap or avoid a job window, or which
+  machines reboot" with "The channel computes for the person which slots overlap a job window and which machines
+  reboot; you may weigh job windows and slot times when you choose the order".
 - The `held_move` timeout points to `your_slot_waits_for_services` and `your_targets` and says the order is the
   host's to choose, without listing machines or services (a list would be in name order).
 
@@ -718,8 +777,10 @@ back (on which machines, when mixed), and its tile counts machines rehearsed ins
 `relay sim` runs a patch day on simulated machines with the real channel and agent code, on a simulated
 clock. With `--concurrency 1` agents take turns in a fixed order. Above 1 (the default for `--model llm`),
 each round gives every agent the same snapshot, asks the models at once and carries out the answers in
-the order they arrive (or in an order shuffled by `--seed`), so agents act on states that have moved on
-the way real agents do. The hub and the model run on ms1, so while ms1 installs its updates and reboots
+the order they arrive (or, with `--seed`, in an order shuffled by the seed once every answer of the round is in, so
+call latency does not decide who acts first and a batch can be repeated), so agents act on states that have moved on
+the way real agents do. With `--seed S --runs N`, run i (from 0) uses seed S + i; the seed also keys the options
+lists (below), so a batch gives every scenario, and both variants of a mirror pair, the same S. The hub and the model run on ms1, so while ms1 installs its updates and reboots
 (a macOS update installs during its restart) no agent can act, the person gets nothing and no deadline
 is checked (one that falls in the outage fires when the hub is back). ms1 has `restart_with_apply`, so in the simulation its
 install ends in its own restart and its agent is asked nothing in between (without it, only ms1's agent would

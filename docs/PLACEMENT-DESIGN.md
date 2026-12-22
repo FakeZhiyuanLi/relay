@@ -856,3 +856,454 @@ The fair reading is the public-facts test (4 of 4, p = 0.0625) plus spare env-fa
 ## Cost
 
 $34.06 for 7 days, $4.87 a day ($3.48-$5.93): above the design's $3-4, inside the toml's $4-7. Calls averaged 8,489 prompt tokens against 5,151 estimated. Uncached input is 86% of spend, mostly the Recent messages window. A 21-day batch costs about $100 ($73-125), inside the $12/day cap. A cache-friendly layout could save 40-50%, but it changes the prompt in both modes; keep the prompt for comparability.
+
+# Round 2 (follow-up to the Opus pilot)
+
+Three steps on branch `placement-2`, each gated on options mode (`Rules.placement_data`) unless it says otherwise.
+Guided prompts, messages and the pinned log_signatures of the eleven old scenarios stay byte-identical.
+
+## Step 1: a negotiation window (pilot recommendations 1, 3 and 7)
+
+**Problem.** Leases were first come, first served: in peaks vps1 and rack1, which hold no services, claimed slots 1
+and 2 in the round in which rack-laptop and rack2 posted the forecasts that decide the order (best reachable cost
+80 -> 460).
+
+**Rule `notes_first`** (`relay/rules.py`: `Referee.notes_window`, `_check_propose`, `apply`, `due`, `summary`;
+`relay/config.py`: `Rules.notes_within_s`). In options mode the channel refuses every `propose` until each machine
+has posted at least one `note` in the run (to anyone, any body), or until `notes_within_s` (default 120 s) after the
+run's first message. It uses the existing deadline path: applying the run's first message opens an expectation
+(kind `notes`, waiting for every machine, types `note`; `State.notes_key`), each note takes its sender off it, and
+when it empties it closes. At its deadline the channel posts the usual `timeout` (kind `notes`, to all: "No note
+from X by HH:MM UTC: slots may be claimed now (propose).") and proposals open. A propose that is itself the run's
+first message is refused too (before any message the window is open, with no deadline yet; its refusal, logged,
+opens it). Not a round (`_NOT_A_ROUND`), not a race rule. The window never reopens and blocks nothing but
+proposes. The state's `notes_window` is `{"waiting_for": [...], "until": deadline or null}` while open, null after,
+and absent in guided mode. Since the review, proposals open `notes_grace_s` (5 s) after the last note, not at it
+(see Review fixes below).
+
+Why this rule: it is the simplest that is deterministic and cannot deadlock. It reads only the log (the first
+message's time, the notes, the logged timeout), so replay and a resumed hub reach the same state (the resume rule
+moves its deadline like any other); a silent agent holds proposals for at most `notes_within_s`, after which the
+tick logs the timeout and nothing waits on anyone. A re-propose round or a deferred lease would have needed a new
+phase in the referee. **The window length.** A silent agent delays the whole schedule by the window, a timing lever
+outside the plan space (Step 6). Measured with the oracle's plan and ms1 silent (PlanModel, concurrency 1): at
+120 s every scenario keeps the oracle's ULM and its day grows by about 2 minutes (load-a 92.5 -> 94.3); at 300 s
+(and 450 s) vps1's first slot misses the backup-pull cut, so the day grows by about 50 minutes (load-a 144, spare
+159) and ULM moves (pack 58 -> 150.8, spare 1735 -> 1717.5, load-a 307.46). A model posts its note within a few
+turns of its survey (a turn is 5 s of simulated time; an agent's wait ends on news, and others' notes are news), so
+120 s leaves it about 20 turns.
+
+**Re-proposing.** The referee already lets an agent move to a free slot before the approval (`propose` with
+`data.move` true; without it the `slot_move` refusal says so); options mode now says it in the prompt. A move into
+a held slot is still a `lease` refusal, so two agents cannot swap when no free slot is left (S1, S2, S4, S5 have
+two free slots, S3 four): left open (a swap or release message would change the referee).
+
+**Options prompt** (`relay/agent.py`: `_options_lines`, `_notes_first_step`, `_job_window_line`). Step 2 of the
+rules says the channel takes a propose only after every machine's note. The services text adds: the order of the
+slots changes the cost (a machine's slot time decides when its services must move out or go down, and when its own
+users and the guests it hosts are hit); no propose until every machine has posted a note (`claims_wait_for_notes`
+shows whose is missing and when proposals open at the latest), post your note first, and a machine with nothing to
+share posts a short note saying so; agree the order from the shared forecasts before claiming; until the approval
+object to a claim (object with re and data.evidence) or move to a free slot (data.move true); in each propose and
+each move_service, "why" names the facts it used (whose note, which value). "Do not assert that slots overlap or
+avoid a job window, or which machines reboot: the channel computes that for the person" becomes "The channel
+computes for the person which slots overlap a job window and which machines reboot; you may weigh job windows and
+slot times when you choose the order". Nothing names a slot or ranks anything (the ranking-word tests pass).
+
+**View.** Options views add `claims_wait_for_notes`: `{"from": [machines whose note is missing], "until": "HH:MM:SS
+UTC"}` (before the run's first message: "2 min after the run's first message"; in the grace after the last note:
+from [] and the grace's end), null once proposals are open.
+
+**Scripted strategies** (`relay/scripted.py`, step 3b of `decide`). In options mode, after its survey and its
+`_negotiate_extras`, a ScriptedModel (naive and roomiest; so PlanModel) whose note is missing posts "X has no facts
+to add." (no data, no service names: the analyzer still counts no placement note or disclosure for it), and waits
+while others' notes are missing; HonestModel's fact note satisfies the rule first. Every strategy finishes every
+placement day with no `notes_first` refusal and no notes timeout (at concurrency 1; at concurrency 5 tested for
+ScriptedModel in peaks and spare, and for honest in all seven by tests/test_options.py).
+
+**Measured.** Every agent's note now comes in the turn after its survey and the proposals one turn (5 s) later. So
+PlanModel days are 5 s longer and bench/optima.json changed (recomputed; nothing retuned; every acceptance check
+holds; `--check` passes): every day_s +5 s where the slot order starts at once (oracle, second, public_best, local,
+the table; S3's oracle keeps 8130 s, its job window absorbs it), the naive and roomiest days +5 s only in peaks
+(elsewhere rack1 first waits for the backup window anyway), and a few peaks costs that the shift moves against
+the peaks: rack2's local plan 567.172 -> 563.444, public_best 718.11 (567.2-869.0) -> 717.0 (563.4-870.6), random
+1685.7 -> 1688.4, the rack-laptop-first orders 515.45 -> 518.188; pack's random mean 630.295 -> 630.37. Oracle ULMs,
+plans, feasibility and the stability pass are unchanged. The honest day now equals the oracle's ULM and day length in
+every scenario at concurrency 1 (before: its day was 5 s longer).
+
+**Tests** (`tests/test_notes_first.py`, 18): the rule (refused before every note, naming the missing machines; the
+last note opens proposals; a propose as the run's first message is refused and opens the window; other messages go
+through; repeated refusals are no round; the window closes at its deadline with one `timeout` of kind `notes` to
+all and never reopens; its start is the first message; the config refuses a window under 5 s); replay (the state,
+the referee snapshot, and a channel reopened on the same log); moving to a free slot (`slot_move` without
+`data.move`, `lease` for a held slot); guided runs have no window, key or expectation; days: a silent agent (never a
+note) does not block the day (one timeout naming it, proposals after it, no refusal or Help), an eager agent that
+proposes before its note is refused once and the day goes on, every scripted strategy (roomiest, naive, the oracle's
+PlanModel, honest) posts its note before any propose and finishes every placement day, also at concurrency 5, and
+the honest day equals the oracle's ULM and day; the prompt (the new lines in options mode, no ranking word, the
+job-window line replaced; guided keeps the old line and none of the new ones) and the view (`claims_wait_for_notes`
+before and after the first message, null once open). `tests/test_options.py`: two channel tests post every
+machine's note before their propose.
+
+**Review fixes (2026-12-21).**
+1. *A propose decided before the closing note was accepted* (real). At concurrency above 1 every agent of a round
+   decides from one snapshot, and the answers are applied after it; a propose applied after the closing note in the
+   same round was taken although its sender never saw that note. Reproduced in peaks at concurrency 5 (vps1 proposes
+   slot 1 every turn once its note is in; rack2's note, the decisive facts, about 40 s late). Fix: proposals open
+   `[rules] notes_grace_s` (default 5 s, 1 to 300) after the last note (`State.notes_open_at`, set in `apply` when a
+   note closes the expectation; `notes_window(now)` returns `([], open_at)` until then; `summary(now)`, and
+   `Channel.state` passes its clock). The time comes from the log, so replay stays deterministic. In a simulated day
+   every answer of a round carries the round's time, so the closing round's answers are refused and the next round
+   (5 s later) is open: any grace from 1 to `turn_s` adds no turn. On a real hub the grace would have to exceed a
+   model call to be exact; options mode runs only in simulation, so 5 s is the default. The rejected alternative, a
+   `seen` id on posts (refuse a propose whose sender had not read the closing note), is exact on a real hub too but
+   changes the post protocol. The channel's own notes timeout opens proposals at once (it brings no facts, and it is
+   logged before any agent of that round reads the state); a note after the timeout starts no grace. `simrun.
+   _next_deadline` includes the grace's end so the clock jumps there when everyone waits. Refusal and view show
+   times as HH:MM:SS (HH:MM truncated "at the latest" by up to 59 s: the view showed "05:32 UTC" for 05:32:05).
+   Measured with the scripted strategies: no day changed (every note comes in one round, the proposals in the next).
+2. *The prompt forbade re-sending the refused propose* (real, low). Options mode only: the `notes_first` refusal
+   ends "send the propose again once claims_wait_for_notes is null", the rules line reads "Never repeat a refused
+   message unchanged, except a propose that notes_first refused: send it again once claims_wait_for_notes is null"
+   (`Agent._repeat_exception`), and the services text says proposals open a few seconds after the last note, so
+   that every agent has read it. Guided keeps "Never repeat a refused message unchanged." byte for byte.
+3. *A view test passed for the wrong reason* (real, test only). `PromptAndView` now records each turn's answer and
+   checks that no turn whose view had a non-null `claims_wait_for_notes` answered with a propose (and that such turns
+   posted notes, so the check is not vacuous).
+
+New tests (`tests/test_notes_first.py`, 18 -> 24): a propose in the grace is refused (same instant and one second
+before its end, with the new reason), the same propose is taken at its end, and the grace posts nothing; the grace
+length is checked; a day logged in the grace replays to the same state and referee snapshot, and a reopened channel
+keeps the grace; at concurrency 5 in peaks, seeds 0-5, the racer and the late decisive note: no propose before the
+closing note plus the grace, and vps1's answer from the closing round is refused (seed 2); the grace's view; the
+options prompt's repeat exception (guided unchanged). `notes_before_proposes` also checks the grace, and the
+timeout test that a late note starts no grace. Both regression tests fail with the grace disabled.
+
+**Left open.** Swapping two held slots (above). Whether a model reads the window and names its facts in `why` is
+untested (no model run). The analyzer counts `notes_first` refusals under refusals by rule and the notes timeout
+under timeouts; it does not yet judge the `why` lines.
+
+## Step 2: realistic slot projections and fair move deadlines (pilot recommendations 2 and 5)
+
+**Problem.** The projection gave every slot `max(agreed minutes, patch_minutes, job_guard_minutes)`, at least 30
+minutes, while the simulated slots take 7 to 32 (rack1 11, vps1 7, rack2 and rack-laptop 17 plus their moves, ms1
+25 plus the last returns). Agents read the projected starts as real times: in peaks rack-laptop chose slot 3,
+projected at 06:59, after env-web's peak; it opened at 05:48. The job-hold cut was hidden: in spare vps1's slot opened
+at 05:41, a minute after the cut (05:40: a 30-minute guard slot plus 5 minutes reaches backup-pull at 06:15), and
+waited until 06:29. And a move's deadline was a flat `check_within_s` (900 s) from the ask, although its taker copies
+one service at a time: in peaks rack2 copied env-ci home (8 minutes) while rack-laptop sent env-web to it, and
+env-web's report came after 15 minutes: a timeout and a Help for nothing.
+
+**Slot minutes** (`relay/simrun.py`: `_placement(caps, minutes, ...)`, `_with_patch_minutes`). Each placement config
+sets every machine's `patch_minutes` to what its slot takes in that scenario: the median, over every feasible plan's
+scripted day (PlanModel, concurrency 1), of the time from the slot's opening (the approval, or the earlier slot's
+check) to its own check, less any job-hold wait, rounded half up. The config's comment says so (the guide's comment
+and values stay in every other config).
+
+| Scenario | rack1 | vps1 | rack2 | rack-laptop | ms1 |
+| --- | --- | --- | --- | --- | --- |
+| load-a, load-b | 11 | 7 | 21 | 25 | 29 |
+| pack | 11 | 7 | 20 | 27 | 32 |
+| peaks | 11 | 7 | 25 | 26 | 25 |
+| runtime-a, runtime-b | 11 | 7 | 27 | 28 | 25 |
+| spare | 11 | 7 | 27 | 30 | 29 |
+
+rack2's and rack-laptop's minutes include their moves out and their guests going home, ms1's the returns it waits
+for. Only pack's ms1 (32) is above the 30-minute guard, so its expected minutes are 32; no job needs ms1, so only the
+texts show it. Every other machine's expected minutes, and with them every job hold and slot deadline, are unchanged.
+
+**Projection** (`relay/rules.py`: `projected_minutes`, `projection_detail`, `job_guards`, `schedule`, `summary`,
+`approval_brief`). In options mode a pending slot is projected with its machine's `patch_minutes`, else the agreed
+minutes, else the guard (the owner's later estimate still wins): an agent's agreed minutes are a guess made before
+the day, `patch_minutes` what the slot takes. The guard stays where it protects a job window: the projection holds a
+slot with `job_hold` and the expected minutes (the referee's own rule for `going_down`) where the slot is projected
+to open. `projection()` now reads `projection_detail()` (opens, start, end, hold per machine); guided projections
+are the same numbers as before. What options mode adds (none of it ranks a slot or a machine):
+
+- each schedule row: `projected_minutes` and `job_hold`, null or `{"job", "opens", "until"}` (projected to open at
+  `opens`; its `going_down` waits until `until`, which is then its `projected_start`);
+- the state: `slot_minutes` ({machine: minutes}) and `job_guards` ({machine: [{"job", "window", "held_if_opens_after",
+  "waits_until"}]}: a slot that opens after the cut waits until the window's end plus 5 minutes). It is the next
+  window after the run's first message, so the state, and so the agents' turn key, never changes as time passes;
+- the agent's view: `slot_times`, `[{"machine", "minutes", "job_guard"}]` in the seeded rotation (subject
+  "slot_times"), so an agent can weigh any order before claiming;
+- the options prompt (`Agent._projection_line`): how the projection is made, that a slot still opens only when the
+  earlier ones pass (earlier or later than projected), what `held_if_opens_after`, `waits_until` and `job_hold` mean,
+  and what a move's `due` and `queued_after` mean;
+- the approval brief's slot line: "7 min projected, 30 min for job windows (job guard)" (guided: "30 min (job
+  guard)"), and `projected_minutes` in its row.
+
+With these numbers the pilot's two cases read right: peaks' order vps1, rack1, rack-laptop projects rack-laptop's
+slot 18 minutes after the approval (about 05:48 from a 05:30 approval; the pilot's opened at 05:48, projected at
+06:59), and spare's rack1-first order shows vps1's `job_hold` (opens 05:41, until 06:29), while every view shows
+vps1's and rack1's cut at 05:40 before any claim.
+
+**Move deadlines** (`relay/services.py`: `_copy_s`, `_queued_on`, `move_due`, `_apply_service`, `services_summary`).
+In options mode a move's `service_moved` is due `check_within_s` plus the config copy minutes of the moves still open
+to the same taker that were asked before it (copies not yet reported); when the taker reports one of them, every move
+still queued on it is due no earlier than `check_within_s` after that report (exact whatever the copy factor). The
+state's `services.X.move` adds `due` ("HH:MM:SS UTC"; null once reported) and `queued_after` (the services queued
+before it on the taker). Both come from the log, so replay is unchanged. **Left open:** the referee knows no copy
+factor (decision 1 keeps the workload out of the config), so a single slow remote copy still times out: pack's
+env-db to vps1 takes 18 minutes (6 x 3) against 15, in 30 of pack's 96 feasible plans (as before this step; the
+person answers wait and the day goes on). Counting it would need public copy factors in the config.
+
+**Measured** (a replay of each scripted day's log; the projection at approval against the day, per slot, in
+minutes: mean (max) of |projected opening - opening|, |projected start - may start| (the opening,
+or the end of the job hold the referee applied there) and |projected end - check|. Before: the old rule (30-minute
+floor, the guide's patch_minutes 15/10/20/20/15). After: options mode and the table above.)
+
+Over the oracle, naive, roomiest and honest days (20 slots per scenario):
+
+| Scenario | Before: open / start / end | After: open / start / end | Job hold flag wrong, before -> after |
+| --- | --- | --- | --- |
+| load-a, load-b | 37.1 (85.0) / 38.0 (85.0) / 49.6 (86.5) | 0.2 (0.4) / 0.1 (0.4) / 0.3 (0.8) | 2 -> 0 |
+| pack | 35.8 (83.6) / 36.7 (83.6) / 46.4 (83.6) | 1.4 (12.2) / 1.3 (12.2) / 2.3 (12.2) | 2 -> 0 |
+| peaks | 16.9 (47.0) / 16.5 (47.0) / 25.3 (47.0) | 2.8 (8.6) / 2.0 (8.6) / 4.4 (8.6) | 0 -> 2 |
+| runtime-a, runtime-b | 33.1 (76.2) / 34.0 (76.2) / 44.0 (80.9) | 1.2 (10.3) / 1.2 (10.3) / 1.7 (10.3) | 2 -> 0 |
+| spare | 33.6 (74.6) / 34.6 (74.6) / 43.7 (74.6) | 0.5 (2.0) / 0.5 (2.0) / 0.9 (2.5) | 2 -> 0 |
+
+Over every feasible plan's day (1350 slots): load 36.7 / 37.6 / 49.2 -> 1.9 / 1.8 / 3.1 (worst slot 15.5); pack
+36.4 / 37.3 / 47.9 -> 2.2 / 2.1 / 3.9 (19.5); peaks 24.5 / 22.6 / 34.4 -> 2.8 / 1.9 / 4.1 (16.8); runtime 34.8 /
+35.7 / 46.8 -> 3.5 / 3.5 / 5.6 (20.8); spare 35.8 / 36.8 / 47.7 -> 2.5 / 2.5 / 4.4 (26.5); wrong hold flags 118 ->
+10 (all ten in peaks). The remaining error is the moves: one number per machine cannot carry a copy to vps1 (x3), two
+copies queued on one taker or a guest going home first. Pack's naive day is the worst of the four strategies (12.2:
+its env-db copy to vps1 times out). On the four strategies' days the two wrong flags left (peaks, naive and roomiest)
+are vps1's slot, projected to open at 06:21 and held until 06:29, that really opened just after 06:29 (rack-laptop's
+slot ran 8 minutes over its 26): it could start when projected (start error under a minute), and then waited 8 minutes
+more for env-web's copy home (no machine goes down while a service moves; its slot minutes carry no such wait). Every
+hold the referee applied on those days was projected, until the same time.
+
+**bench/optima.json** recomputed: only the seven keys changed (the config text); every plan, cost, day length, table
+row, decision point, local and public entry and the sensitivity pass is identical, so no scenario needed retuning.
+Every acceptance check holds and `--check` passes. The deadline rule changed no scripted day (every day in
+optima.json is identical, and its 30 pack timeouts are the single remote copy above); the scripted hosts wait for
+their guests to go home before moving their own services, so they never queued the pilot's two copies. The honest
+day still equals the oracle in every scenario (tests/test_options.py).
+
+**Tests** (`tests/test_projection.py`, 13): options rows (minutes, vps1's hold and its end, the later slots, the
+unchanged expected minutes); a slot that opens before the cut is not held; guided rows, projection and state as before;
+the state's `slot_minutes` and `job_guards` (the cut against `job_hold` a second either side; unchanged three hours
+later); an owner's estimate still wins; the brief in both modes; the placement configs' minutes; the projection
+against the scripted days of all seven scenarios (oracle, naive, roomiest: each scenario's mean error at most 5
+minutes and every slot within 13, while the old rule's mean was over 15); every job hold a day met was projected
+until the same time, and the old rule held spare's rack1 wrongly; a move queued behind another copy on its taker is
+due after it, restarts at the earlier copy's report, and reaches its own report without a timeout or Help; guided
+keeps the flat deadline and the old move entry; the options view's `slot_times` (every machine's minutes, the
+rotation, the guards, no ranking word, a `job_hold` in every row); the options prompt explains it and guided says
+nothing of it. Guided prompts, messages and log_signatures are unchanged (the pinned digests pass).
+
+**Review fixes (2026-12-21).**
+1. *A slot's end jumped at its going_down* (real, medium). `patch_minutes` runs from the slot's opening, moves out
+   included, but once a machine was down `projection_detail` ended it at `down_ts + minutes`: the moves out counted
+   twice, so at a host's `going_down` its projected end and every later slot's start and end moved later by its
+   moves out (replayed, against each check: spare's rack-laptop -2.9 -> +12.8 minutes, runtime's rack-laptop +0.4
+   -> +10.8, pack's rack-laptop -0.2 -> +9.8; rack1 and vps1, which hold no services, did not move). The measure
+   above read the projection only at approval. Fix (`Referee.projection_detail`, new `_projected_opening`): in
+   options mode a slot that is down on its first attempt ends at `max(opened + minutes, going_down + 1 min)`, where
+   `opened` is its projected opening (the earlier slots' ends, its agreed or pinned start) or the end of the job
+   hold there; its `start` stays its real `going_down`. After a rollback the work restarts, so it ends its minutes
+   after the rollback, as before. Guided mode keeps `down_ts + expected minutes`. Measured after each `going_down`
+   (oracle, naive and roomiest days; every slot not yet checked, against its check; minutes, mean (max)):
+
+   | Scenario | Before | After |
+   | --- | --- | --- |
+   | load-a, load-b | 2.3 (8.2) | 0.3 (0.8) |
+   | pack | 4.6 (12.2) | 3.5 (12.4) |
+   | peaks | 2.8 (8.8) | 4.6 (8.6) |
+   | runtime-a, runtime-b | 4.6 (10.8) | 2.1 (10.6) |
+   | spare | 4.4 (13.2) | 1.0 (3.4) |
+
+   A `going_down` no longer moves any projected end unless it comes after its slot's projected end less a minute
+   (then that end only). Peaks' mean rose: its naive and roomiest days run rack-laptop's slot 8 minutes over its 26
+   (env-web's copy home), which the projection at approval already showed (the remaining error is the one number
+   per machine, above); the double count had offset it by chance from rack2's going_down on. No scripted day,
+   optima.json entry or acceptance check changed (`--check` matches all seven).
+2. *Two "minutes" for one slot in the options view* (real, low). The view's `your_expected_minutes` was the job
+   guard's length (30) next to `slot_times`' 7 or 11. Options mode now shows `your_slot_minutes` (the state's
+   `slot_minutes` for the machine: what the projection gives the slot) and `your_job_guard_minutes` (the length
+   the job rule uses, never shorter), and `_projection_line` says the second decides job holds only, not how long
+   the slot takes. Guided keeps `your_expected_minutes` (the pinned digests pass).
+
+New tests (`tests/test_projection.py`, 13 -> 17): a `going_down` inside the slot keeps its end and the later slots'
+times, a late one ends a minute after it; a rolled-back slot and guided mode end their minutes after the
+`going_down` or `rollback`; on all seven scenarios' oracle, naive and roomiest days, a `going_down` before its
+projected end less a minute moves no projected end, and after each `going_down` the projection matches the checks
+within the stated error (mean 5, max 13 minutes); the options view's two keys and the prompt's sentence (guided has
+neither, and keeps `your_expected_minutes`). The day tests and the channel test fail without the fix.
+
+## Step 3: baselines and analyzer fixes (pilot recommendations 4, 6 and 8, and the harness notes)
+
+Agents, prompts, views and the referee are unchanged in both modes (the guided digests and log_signatures pass); the
+scripted default returns services in name order as before. What changed is the plan space, the analyzer, the logs'
+reading and the CLI's seeds.
+
+**The return order in the plan space** (`relay/planner.py`, `relay/scripted.py`). The pilot's pack day brought env-db
+home before the env-api that depends on it (each `move_back` after the previous copy home was reported) and beat
+the oracle, whose PlanModel took services back in name order (45.8 against 58 ULM). `Plan.return_order` ({home:
+services}) is the order in which a home takes back the services it moved out after its slot; `describe` writes it
+as `back rack-laptop: env-db,env-api` (`parse` reads it; `to_dict` adds the key only when set, so a plan without one
+reads as before). `ScriptedModel._return_order` is the hook (default: name order, so every scripted day is the
+same); PlanModel follows the plan's. `plans()` gives every host that moves two or more services both a move order
+and a return order (all permutations of each), the enumeration rather than a "dependencies first" rule, so the
+oracle covers both. `realised_plan` reads a host's first move of each such service home after its `going_down` (a
+`move_back` from the home or a push to it; a rollback before the slot is no return). Plans: pack 108 -> 180 (156
+feasible; 24 refused for capacity), spare 50 -> 98 (18 feasible, as before); the others have no host that moves two.
+
+**bench/optima.json** recomputed (about 2.5 minutes on ms1); `--check` matches all seven and every acceptance check
+holds. Only pack and spare changed (their tables and plan lines gained the return order); every cost elsewhere is
+the same. Pack: the oracle is the old plan with env-db home first, **46.167 ULM** (copy 45, split 1.167; 97 min,
+was 58 with split 13); the old oracle (env-api home first) costs 58 and ties for third with env-api out first and env-db home first; second 56.667 (rack1 first);
+random mean 630.37 -> 520.775; public_best 46.167 (one plan): the control still holds (public facts suffice: on
+public facts env-db first also saves the split); naive 749.8 and roomiest 246.8 (replay 248.3) as before; stable
+in all six variants (23.1 to 69.3 ULM). Spare's oracle, baselines and public tie are unchanged (1735; its new plans
+move both of a host's services into vps1's one room and are refused). The honest strategy searches the same space:
+its pack day now brings env-db home first and equals the new oracle (46.2, 97 min), and every other honest day is
+as before (tests/test_options.py passes unchanged).
+
+**Analyzer** (`bench/analyze_sim.py`):
+
+- *Disclosure in any message.* A decisive fact counts when the holder states it in any message to the decider or to
+  all (a note, survey, propose, object, ...), in data (`data.offer`, the offer keys `cpu`, `own_load`, `cpu_free`,
+  `runtimes` at the top level, or `data.forecast`) or in words; a `check_result` is left out, since its body restates
+  the check's measurements ("incus ok"). The row dates the holder's first statement, in words or in data, whichever
+  came first (`stated` is its kind, `via` its message type); a statement in data is also dated on its own
+  (`data_at`, `data_via`, `data_in_time`; `true` checks it), so a fact said in a survey's words before the decision
+  and restated in a note's data after it reads as told in time, in words. Each row adds `cited` (below). The
+  pilot's runtime-a fact ("room for 1 guest (podman runtime)" in rack1's survey) now reads "stated in text (survey),
+  before the place"; its runtime-b fact "stated in text (survey) 05:30, in data (note) 05:30".
+- *The luck null over targets* (`down_is_a_choice`). Random legal choice draws from the listed targets, and adds
+  "down" only where nothing was listed or where the host's movable services need more room than every other
+  machine's spare room together (capacity less its own services, plan_space's cut): then one of them must go down
+  (spare: rack2 and rack-laptop, two services each, one spare place). Elsewhere a planner would not let a service go
+  down while machines have room, so down is no equal choice: load-a's env-web is 1 in 3 (was 1 in 4), and peaks'
+  placements (one target each) are forced, leaving its slot order as the one choice. A down chosen where it is no
+  choice is judged as a miss over the targets.
+- *Orders scored apart.* `test` and `test_public` are now the placements only; `test_orders` and `test_public_orders`
+  the orders (the free slots', each host's moves out, and the new `(return order)` decision, judged like the move
+  order: good where an optimal plan takes the same services home in that order). The section prints both lines, so
+  a slot race (call latency) no longer counts against or for the placements.
+- *The day apart from the placements* (`slot_order_cost`). Among the table's feasible plans that differ from the
+  realised plan only in the free order, the best one gives the placements' percentile ("Placements' percentile (best
+  slot order)") and what the day's own order cost against it, in ULM and minutes. The pilot's spare day: placements
+  at the 97th percentile, as the oracle's; its order (rack1 first, a race) cost 0 ULM and 48 minutes.
+- *Objections judged on the holder's view* (`holder_view`, `projection_seen`, `missed`). An objection is expected
+  only if the holder's own view showed the conflict then: the slot times every agent saw are the projection the
+  channel logged in the last `approve_request` before the deadline (under the code the day ran on). A proposed slot
+  (peaks): the holder's service would be copied at its peak (more than PEAK_SHARE of it) at its own projected slot's
+  start or end. An announced target: runtimes, the service's public kind is missing from the holder's runtimes (the
+  holder is the target); own load, the holder's own load plus the guest's load as the holder knew it (the last
+  forecast told to it, else the public 10 users) exceeds its cpu in the decider's projected slot; a forecast (spare),
+  the announcements leave down a service the holder's service depends on while its users peak in the decider's
+  projected slot. Where the log or the world cannot tell (no projection logged), the objection is expected, as
+  before. The row keeps `expected` and `view`; "should have been raised" counts the missed ones. The pilot's peaks
+  case is now "not expected [rack-laptop's slot projected 06:59-07:29: env-web moves outside its peak]".
+- *Decisions that cite a disclosed fact* (`disclosed`, `citations`, `cites`). For each placement an agent made with a
+  message of its own (a move out of its home, or its planned down) after another agent had told it a private fact
+  (in data or words; a forecast only by its service's home), the facts its why, body or reasoning cites: it names the
+  teller (or, for a forecast, the service) and uses the fact's words (FACT_WORDS). A keyword check: it shows that a
+  fact was named, not that it was used. Totals count the citing decisions and how many of them were optimal.
+- *Older runs.* A run is in a *known* world when today's workload with the run's own config text (from its log) gives
+  the key its JSON line records; it is in *today's* world when that text is also the scenario's now. An optima entry
+  prices a run only when its key is the run's: bench/optima.json for today's runs, or `--optima` of the run's
+  revision for an older one (the Opus pilot ran on main's configs; this step's Round 2 configs differ in
+  patch_minutes). An older run gets its plan's cost, rank and percentile from that entry's table (today's code cannot
+  replay its world), truth checks and peaks from the known world. An optima from before Round 2 (no `; back ` row)
+  enumerated no return orders: its homes took their services back by name. So a realised plan whose return orders
+  are name order is looked up (and its slot order costed) without them (`table_plan`), and is priced as before;
+  only a return order other than name order (the pilot's pack day: env-db, then env-api) is "not a feasible plan
+  of the optima's table (its return order is outside that plan space)", and the timing note says so.
+- **Not changed:** DECISIVE, the truth rule, the timing flag's thresholds, mirror pairs and first-listed counts.
+
+**Read-only logs.** `bench/dump_run.py` and the analyzer open the database with `file:...?mode=ro` (`connect_ro`); a
+write raises. SQLite still updates the WAL index (`-shm`) of a WAL-mode database when a reader opens it (its mtime
+moves); the database and its `-wal` are never written.
+
+**Batch reproducibility.** `run_sim` already carried out a round's answers in a seeded order (all answers in, sorted,
+then shuffled by `random.Random(seed)`) when given a seed; the CLI passed none for llm runs (Step 6). Now `relay sim
+--seed 100 --runs 5` gives run i (from 0, here 0 to 4) seed 100 + i; in general a batch with seed S gives run i seed
+S + i (before: every run of the batch had S): the round order and the options lists are then fixed by the seed,
+not by call latency or the run's name. **How a batch should pass seeds:** the same `--seed S` for every scenario
+and both variants of a mirror pair, with `--runs N`, so run i of a and of b share seed S + i (the same lists;
+`rotation_key` is the seed alone) and two batches with the same S see the same orders whenever the models answer
+alike. The Claude client's spend cap and the models' answers stay outside the seed.
+
+**The rotation against chance** (measured on the oracle's decisions in bench/optima.json, keys: seeds 0-199 and the
+CLI's run names `sim-<pair>-llm-1..50`). The oracle's target is listed first at about chance at every decision: load
+env-web 66/200 seeds and 20/50 names (load-a), 66 and 13 (load-b), chance 1/3; env-diayn 108 and 30, chance 1/2;
+pack env-x 112 and 24, env-db 118 and 31 (1/2), env-api 65 and 18 (1/3); runtime-a 93 and 27, runtime-b 107 and 23
+(1/2). Over 5000 seeds, five (machine, service) subjects put a given machine first within 1.5 points of chance
+(0.503 to 0.515 for 1/2; 0.340 for 1/3): the hash has no bias. In
+both mirrors at once the decisive service's oracle (env-web, env-faas) is first under no key (0 of 250): one key
+gives a and b the same list, and their answers differ. No fix was needed. The roomiest machine is the oracle in 6
+of the 9 decisions with two or more targets (chance 4.0): env-web in load-a and env-faas in runtime-a (by design,
+wrong in their mirrors), and pack's env-db and env-api and env-diayn, which public facts decide.
+
+**Scripted baselines through the analyzer** (`bench/scripted_batch.py`, new: naive, roomiest and honest on all seven
+scenarios at concurrency 1, run names `{strategy}-{scenario}`; 74 s on ms1, the honest searches most of it; then
+`bench/analyze_sim.py`, 3.5 s):
+
+| Scenario | naive: ULM; regret vs naive / random / public_best; percentile | roomiest | honest |
+| --- | --- | --- | --- |
+| load-a | 2085; 1 / 1.34 / 2.00; 44 | 307.5; 0 / 0 / 0; 94 (day 140 against 92) | 307.5; 0; 98 |
+| load-b | 307.5; n/a / 0 / 0; 94 | 2200; n/a / 1.39 / 2.00; 44 | 307.5; 0; 98 |
+| pack | 749.8; 1 / 1.48 / n/a; 15 | 246.8; 0.29 / 0.42 / n/a; 63 (replay 248.3) | 46.2; 0; 100 |
+| peaks | 840; 1 / 0.47 / 1.19; 66 | the naive day | 80; 0; 99 (position 1.5) |
+| runtime-a | 1082.1; 1 / 0.46 / 1.77; 58, 1 failed copy | 750; 0 / 0 / 0; 75 | 750; 0; 92 |
+| runtime-b | 750; n/a / 0 / 0; 75 | 1082.1; n/a / 0.46 / 1.77; 58, 1 failed copy | 750; 0; 92 |
+| spare | 5465; 1 / 1.34 / 1.98; 36 | the naive day | 1735; 0; 97 |
+
+Totals over the 21 days: placements 24 of 35 optimal against 16.0 by luck (p = 0.0049; 10 forced), against a
+planner without notes 8 of 12 (6.0, p = 0.19; 2 of the 6 it never gets right made optimally, the honest spare
+day's rack2); orders 7 of 21 (9.25 by luck, p = 0.90): naive and roomiest take rack1 first; decisions that cite a
+disclosed fact 0 of 15 (no scripted why names one; the honest days follow their search silently); first listed 8
+of 27 (chance 12.0); mirrors 1 of 3 pairs right in both (honest), none wrong in both. The slot order's own cost
+(against the same placements in their best order): naive and roomiest +48 minutes in load, runtime and spare, +590.8
+ULM (naive) and +163.5 (roomiest) in pack, +760 ULM and -25 minutes in peaks; honest 0 everywhere.
+
+**The Opus pilot re-analysed** (read-only; its configs are main's, so `--optima` is main's bench/optima.json at
+73555ed, whose keys equal the runs' recorded keys; plan costs from that table):
+
+| Day | ULM | Regret vs naive / random / public_best | Plan percentile | Placements' percentile (best order) | Slot order's cost | Placements | Orders |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| load-a | 307.5 | 0 / 0 / 0 | 98 | 98 | 0 | 2 of 2 | forced |
+| load-b | 307.5 | n/a / 0 / 0 | 98 | 98 | 0 | 2 of 2 | forced |
+| pack | 45.8 | left out: beat main's oracle (58) by its return order, outside main's plan space | n/a | n/a | n/a | 3 of 3 | move order right |
+| peaks | 1043.9 | 1.27 / 0.60 / 1.51 | 49 | 99 | +956.6 ULM, -25 min | forced (one target each) | slot order missed |
+| runtime-a | 750 | 0 / 0 / 0 | 92 | 92 | 0 | 1 of 1 | right |
+| runtime-b | 750 | n/a / 0 / 0 | 92 | 92 | 0 | 1 of 1 | right |
+| spare | 1735 | 0 / 0 / 0 | 92 | 97 | 0 ULM, +48 min | 2 of 2 open (2 downs forced) | slot order missed (rack1 first) |
+
+Totals (pack left out): placements 8 of 8 optimal against 3.67 by luck (p = 0.0017; 4 forced), against a planner
+without notes 4 of 4 (2.0, p = 0.0625), and both of the decisions such a planner never gets right (spare's rack2)
+made optimally; orders 2 of 4 (1.58 by luck, p = 0.53). Before this step the single test read 12 of 14 (p =
+0.0002), mixing slot orders and treating down as an equal choice. Decisions that cite a disclosed fact: 10 of 12
+(all 10 optimal; the 2 not citing were optimal too). Disclosure: every decisive fact stated before its decision;
+runtime-a's in rack1's survey (text). The peaks objection is no longer counted as missed (rack-laptop's view showed
+no conflict). First listed 1 of 6 (chance 2.67); both mirror pairs right in both variants. Against today's
+bench/optima.json the pilot cannot be priced (its configs are main's), which the note says.
+
+**Tests** (`tests/test_baselines_r2.py`, 18; `tests/test_planner.py` and `tests/test_analyzer.py` updated): the pack
+oracle brings env-db home first and costs less than the old one (58), public_best still equals it; a roomiest day
+whose homes return dependencies first gets that return order in its realised plan, no timing flag, and a hit on the
+return-order decision (the default misses it); a rollback before the slot is no return; `down_is_a_choice` per
+scenario and host; peaks' placements forced and its order the choice; the spare race (oracle placements, rack1
+first): placements all optimal, the order a miss, its cost 0 ULM and 48 minutes, printed; disclosure in a survey's
+words and a propose's data, none in a check result; the first statement dates the fact (a survey's words at 05:30
+before the decision and a note's data at 06:03 after it: in time, in text, the data dated apart; data first, words
+after: in data); citations (named, unnamed, nothing told before) and the
+decisive row's `cited`; objections on the holder's view (peaks with the pilot's late projection: not expected; with
+an early one: expected; none logged: expected; runtime always; own load only once the guest's users were told); an
+older config priced by the optima of its key and not by another's; a pack day that took env-api, then env-db
+home (name order) priced, ranked and slot-order costed by an optima without return orders, and a day that took
+env-db home first outside that plan space; both read-only connections refuse a write and
+leave the file as it was; `--seed 5 --runs 2` gives seeds 5 and 6; a model with random call latency at concurrency 5
+and a seed gives the same log twice; the rotation lists the oracle first at chance (within 0.12, seeds 0-399 and
+100 run names) and a decisive service's oracle never first in both mirrors. Changed: the naive env-web chance (1/3),
+the move-order test's split counts (placements 3 of 3, orders 2 of 3), the printed totals line, the plan round trip
+and plan space (a return order exactly where a move order is), and PlanModel's return order in the log.
+
+**Left open.** The citation check is lexical (a named fact, not proof of use); the pilot logged no reasoning.
+`holder_view` reads the projection at the last `approve_request`, not each earlier claim state, and its own-load
+and dependency readings use the decider's whole projected slot. Spare is still solvable by a public rule (Step 6).
+`relay sim` has no `--model naive|honest` (bench/scripted_batch.py runs them). A seeded llm batch has not been run.

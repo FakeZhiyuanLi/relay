@@ -246,7 +246,7 @@ class Channel:
 
     def state(self) -> Dict[str, Any]:
         with self.cond:
-            out = self.referee.summary()
+            out = self.referee.summary(now=self.clock())
             out["run"] = self.run
             # Not from the log: facts from the agents' action records (a replay of the messages has none).
             out["tool"] = {"applied_in_slot": self.applied_in_slot()}
