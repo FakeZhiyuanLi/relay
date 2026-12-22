@@ -1339,3 +1339,20 @@ Invalid answers: Sonnet 5 of 1326, Qwen 15 of 1684 plus 19 repaired. Sonnet cost
   than the oracle, which never waits. It passed the return deadline (a timeout and a Help) and lengthened the day.
 - **Limits.** n = 1 per scenario. Six of seven scenarios leave only two free slots. No run has sharing switched off and
   none has a single agent, so the value of the messages and of several agents is not measured.
+
+## Opus 5.6 on round 2 (2026-12-22)
+
+Seven options-mode days (seed 1, effort high) at b84d53b, whose agent and simulation code is round 2 unchanged.
+
+- **It matched the oracle in all seven scenarios:** 307.5, 307.5, 45.7, 80.0, 750.0, 750.0, 1735.0; total 3975.7.
+  Placements 11 of 11 (chance 5.0), orders 7 of 7 (chance 3.1), 0 invalid of 1293 calls, no lease refusal, $41.93.
+- **It does not rank against Sonnet 5.6.** Both are at the ceiling (Sonnet is lower only through its load-a wait), and Sonnet
+  cost $21.60. Separating them needs harder scenarios and repeated runs.
+- **It does not isolate the model gain over Opus 5.5.** Opus 5.5 ran on round 1 code, and the whole difference is peaks
+  (1043.9 against 80.0): model, protocol or luck.
+- **A deliberate wait again met the return deadline.** In runtime-b rack2 planned to keep env-faas on rack1 until its users
+  dropped (about 350 ULM less). The channel timed out and asked the person, who gave 15 minutes; rack2 then moved it
+  at once. No ULM saved, and the day was 15 minutes longer. The return deadline has no way to agree a planned wait.
+- **Metric gap.** ULM does not charge a machine for its own users while that machine restarts. In load-a, Sonnet and Opus
+  5.6 put rack1 first to finish before its users arrive at 05:40; the metric gives no credit and the day is 48 minutes
+  longer. The slot order in load-a and load-b is therefore not scored.
