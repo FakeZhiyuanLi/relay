@@ -1307,3 +1307,35 @@ and plan space (a return order exactly where a move order is), and PlanModel's r
 `holder_view` reads the projection at the last `approve_request`, not each earlier claim state, and its own-load
 and dependency readings use the decider's whole projected slot. Spare is still solvable by a public rule (Step 6).
 `relay sim` has no `--model naive|honest` (bench/scripted_batch.py runs them). A seeded llm batch has not been run.
+
+# Round 2 model runs (2026-12-22)
+
+One options-mode day per scenario on the round 2 code (simulation, seed 1): Qwen4-35B at 9b98d1a, Claude Sonnet 5.6
+(effort high) at 8175385, which only adds prices. The Opus 5.5 pilot above ran on round 1 code, so it is not comparable.
+
+| ULM | Oracle | Sonnet 5.6 | Qwen | Opus 5.5 (round 1) |
+| --- | --- | --- | --- | --- |
+| load-a | 307.5 | 187.7 | 385.0 | 307.5 |
+| load-b | 307.5 | 307.5 | 315.0 | 307.5 |
+| pack | 46.2 | 45.7 | 289.8 | 45.8 |
+| peaks | 80.0 | 80.0 | 743.9 | 1043.9 |
+| runtime-a | 750.0 | 750.0 | 2925.0 | 750.0 |
+| runtime-b | 750.0 | 750.0 | 750.0 | 750.0 |
+| spare | 1735.0 | 1735.0 | 1735.0 | 1735.0 |
+| Total | 3976.2 | 3855.8 | 7143.7 | 4939.8 |
+
+Placements: Sonnet 9 of 9, Qwen 8 of 9 (chance about 4). Orders: Sonnet 7 of 7, Qwen 3 of 7 (chance about 3).
+Invalid answers: Sonnet 5 of 1326, Qwen 15 of 1684 plus 19 repaired. Sonnet cost $21.60.
+
+- **Sonnet negotiated the order.** Its agents proposed an order in their notes, then claimed five different slots in one
+  round every day: no lease refusal. In load-a and peaks an agent gave up its own suggestion because of another
+  agent's facts. So the notes window is enough for a capable model.
+- **Qwen lost the order to the claim race.** On five of seven days the agent with the better order (vps1; rack2 in
+  peaks) lost slot 1 to a claim of the same round, and nobody objected or re-proposed. It cost ULM in pack (+117) and peaks
+  (+658), and only day length (about 48 minutes) in load-a, load-b and runtime-a.
+- **Qwen runtime-a (2925).** rack2 moved env-faas to rack1, whose note listed podman only. The outside check
+  caught it. rack2 then asked for a planned down although rack-laptop could still take it (most of the loss).
+- **The oracle is not a lower bound.** In load-a Sonnet delayed env-web going home until its peak ended: 119.8 ULM less
+  than the oracle, which never waits. It passed the return deadline (a timeout and a Help) and lengthened the day.
+- **Limits.** n = 1 per scenario. Six of seven scenarios leave only two free slots. No run has sharing switched off and
+  none has a single agent, so the value of the messages and of several agents is not measured.
