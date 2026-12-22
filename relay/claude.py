@@ -17,9 +17,11 @@ from __future__ import annotations
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-# USD per million tokens: (input, 5-minute cache write, cache read, output). From the pricing page, 2026-12-20.
-# Besides the two models relay runs, the models a server-side fallback may answer with.
+# USD per million tokens: (input, 5-minute cache write, cache read, output). From the pricing page, 2026-12-22.
+# Besides the models relay runs, the models a server-side fallback may answer with.
 PRICES: Dict[str, Tuple[float, float, float, float]] = {
+    "claude-opus-5-6": (4.00, 5.00, 0.20, 20.00),
+    "claude-sonnet-5-6": (2.00, 2.50, 0.10, 10.00),
     "claude-opus-5-5": (4.00, 5.00, 0.20, 20.00),
     "claude-sonnet-5-5": (2.00, 2.50, 0.10, 10.00),
     "claude-fable-5-2": (8.00, 10.00, 0.20, 40.00),

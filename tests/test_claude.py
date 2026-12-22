@@ -197,6 +197,8 @@ class Cost(unittest.TestCase):
     def test_the_two_models_relay_runs_have_prices(self):
         self.assertIn("claude-opus-5-5", PRICES)
         self.assertIn("claude-sonnet-5-5", PRICES)
+        self.assertEqual(PRICES["claude-sonnet-5-6"], (2.00, 2.50, 0.10, 10.00))
+        self.assertEqual(PRICES["claude-opus-5-6"], (4.00, 5.00, 0.20, 20.00))
         self.assertNotIn("claude-haiku-5-5", PRICES)  # tiered by prompt length: not priced by this table
 
 
