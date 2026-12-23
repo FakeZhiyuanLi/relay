@@ -401,6 +401,22 @@ def default_answer(help_msg: Dict[str, Any], state: Optional[Dict[str, Any]] = N
     return "Noted. Settle the schedule between you by the rules; I approve it when you all agree."
 
 
+READ_CHECK_S = 60.0  # how long the person waits for the check an overdue help announces
+
+
+def check_pending(help_msg: Dict[str, Any], state: Dict[str, Any], now: float) -> bool:
+    """An overdue help announces a check of the machine: a person looks for its result before deciding, for up to
+    READ_CHECK_S, then decides on what is known."""
+    data = help_msg.get("data") or {}
+    if help_msg.get("from") != "channel" or data.get("reason") != "overdue":
+        return False
+    if now >= help_msg["ts"] + READ_CHECK_S:
+        return False
+    waiting = {e["for"] for e in state.get("expecting", []) if "check_result" in e.get("types", [])}
+    return any(r["machine"] == data.get("machine") and r["kind"] == "overdue" and r["id"] in waiting
+               for r in state.get("check_requests", []))
+
+
 class AutoPerson:
     """Approves each approval request and answers each Help, counting every intervention."""
 
@@ -411,20 +427,6 @@ class AutoPerson:
         self.answers = answers or default_answer
         self.deferred: List[Dict[str, Any]] = []  # overdue helps whose announced check is not in yet
         self.wake_at: Optional[float] = None  # when a deferred help is answered anyway
-
-    READ_CHECK_S = 60.0  # how long the person waits for the check an overdue help announces
-
-    def _check_pending(self, help_msg: Dict[str, Any], state: Dict[str, Any]) -> bool:
-        """An overdue help announces a check of the machine: a person looks for its result before deciding,
-        for up to READ_CHECK_S, then decides on what is known."""
-        data = help_msg.get("data") or {}
-        if help_msg.get("from") != "channel" or data.get("reason") != "overdue":
-            return False
-        if self.channel.clock() >= help_msg["ts"] + self.READ_CHECK_S:
-            return False
-        waiting = {e["for"] for e in state.get("expecting", []) if "check_result" in e.get("types", [])}
-        return any(r["machine"] == data.get("machine") and r["kind"] == "overdue" and r["id"] in waiting
-                   for r in state.get("check_requests", []))
 
     def _earlier(self, help_msg: Dict[str, Any]) -> int:
         """Answers already given about the same machine and kind of delay, read from the log."""
@@ -456,9 +458,9 @@ class AutoPerson:
                 state = self.channel.state()
                 if m["id"] not in state["help_open"]:
                     continue  # already moot (the machine came back): nothing to answer
-                if self._check_pending(m, state):
+                if check_pending(m, state, self.channel.clock()):
                     self.deferred.append(m)
-                    wake = m["ts"] + self.READ_CHECK_S
+                    wake = m["ts"] + READ_CHECK_S
                     self.wake_at = wake if self.wake_at is None else min(self.wake_at, wake)
                     continue
                 decision = default_decision(m, state, self._earlier(m))
@@ -556,6 +558,7 @@ def run_sim(
     max_model_errors: int = 10,  # in a row, for any one agent
     workload: Optional[Workload] = None,
     on_world: Optional[Callable[[SimWorld], None]] = None,
+    person: Optional[Callable[[Channel], Any]] = None,
 ) -> SimResult:
     """Run one simulated patch day.
 
@@ -565,7 +568,8 @@ def run_sim(
     end a run early as incomplete. `workload` (default: the scenario's in WORKLOADS, if any) adds synthetic
     usage: copy factors, runtimes, the agents' private planning facts and the usage cost. `on_world` is called
     with the simulated world once it is built (bench/plan_search.py re-costs a finished day under other cost
-    factors from it).
+    factors from it). `person` makes the person for the day's channel (default: AutoPerson, which approves and
+    answers at once; practice.py waits for a real one).
     """
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario}; choose from {', '.join(SCENARIOS)}")
@@ -589,7 +593,7 @@ def run_sim(
     store = store or Store(":memory:")
     run = run or f"sim-{scenario}"
     channel = Channel(cfg, store, run, clock=clock, config_text=cfg_text)
-    person = AutoPerson(channel)
+    the_person = (person or AutoPerson)(channel)
     restarts: List[str] = []
     rng = random.Random(seed) if seed is not None else None
     wall0 = time.monotonic()
@@ -699,7 +703,7 @@ def run_sim(
                         continue
                     before = channel.last_id
                     carry_out(m, agents[m].finish(decision), before)
-            if _hub_up(world) and person.act():
+            if _hub_up(world) and the_person.act():
                 progressed = True
             _sync_services(world, channel)
             st = channel.referee.state
@@ -725,8 +729,8 @@ def run_sim(
                 # opens or ends, or a waiting agent's wait runs out.
                 targets = [t for t in (world.next_event_at(), _next_deadline(channel)) if t is not None]
                 targets += [a.wake_at for a in agents.values() if a.wake_at is not None]
-                if person.wake_at is not None:
-                    targets.append(person.wake_at)
+                if the_person.wake_at is not None:
+                    targets.append(the_person.wake_at)
                 targets = [t for t in targets if t > clock()]
                 clock.advance_to(min(targets) if targets else clock() + idle_s)
     finally:
@@ -734,7 +738,7 @@ def run_sim(
             pool.shutdown(wait=True, cancel_futures=True)
     everyone = list(agents.values()) + retired
     res = summarize(scenario, run, channel, store, steps, _turns(agents, retired),
-                    sum(a.invalid for a in everyone), restarts, person, world)
+                    sum(a.invalid for a in everyone), restarts, the_person, world)
     res.concurrency = concurrency
     res.model_turns = res.agent_turns
     res.skipped_turns = sum(a.skipped for a in everyone)

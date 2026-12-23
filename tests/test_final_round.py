@@ -22,7 +22,7 @@ from relay.channel import Channel
 from relay.store import Store
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SUBCOMMANDS = ("serve", "tokens", "status", "approve", "answer", "stop", "post", "sim", "agent", "report")
+SUBCOMMANDS = ("serve", "tokens", "status", "approve", "answer", "stop", "post", "sim", "agent", "report", "practice", "app-config")
 PLACEHOLDERS = {"HELP_ID": "42", "HELP": "42", "N": "3", "NAME": "rack2"}
 
 

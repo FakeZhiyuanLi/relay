@@ -928,11 +928,11 @@ minutes = 10
         self.assertEqual(of_type(out["derived"], "help"), [])
 
     def test_the_person_waits_only_briefly_for_the_announced_check(self):
-        from relay.simrun import AutoPerson
+        from relay.simrun import READ_CHECK_S, AutoPerson
         clock, ch, s, h, req = self.late_vps1()
         person = AutoPerson(ch)
         person.act()
-        self.assertEqual(person.wake_at, h["ts"] + AutoPerson.READ_CHECK_S)
+        self.assertEqual(person.wake_at, h["ts"] + READ_CHECK_S)
         clock.advance(61)
         person.act()
         self.assertEqual([a["re"] for a in ch.store.messages("test") if a["type"] == "answer"], [h["id"]])

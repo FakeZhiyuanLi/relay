@@ -840,6 +840,9 @@ and `-b`, `placement-spare`; see docs/PLACEMENT-DESIGN.md) each have a workload 
 `[rules] service_guidance = "options"`: the agents' view leaves the choice of target and order to them (see
 Services, Options mode). The default, `"guided"`, names each step as described above.
 
+`relay practice` runs the same day with a real person: it serves the hub's API, and simulated time stands still while
+an approval or an answer is open, so no deadline passes meanwhile. `run_sim(person=...)` is the seam.
+
 ## Replay
 
 The log is the only state. The rules' state is rebuilt by applying every logged message of the run in
@@ -858,7 +861,7 @@ Every request carries `Authorization: Bearer <token>`.
 | --- | --- | --- |
 | `POST /messages` | agent, person | `{"accepted": bool, "message": {...}, "derived": [...]}`; HTTP 400 if malformed |
 | `GET /messages?after=ID&wait=S` | any | Messages after ID visible to the caller, waiting up to S seconds (max 30) for one |
-| `GET /state` | any | The derived state: phases, leases, version, approval, open slot, survey facts, `allow_reboot`, pinned starts; `down_spans` (each machine's down and back times by the hub's clock); and `tool.applied_in_slot`, built from action records, not from the log of messages |
+| `GET /state` | any | The derived state: phases, leases, version, approval, open slot, survey facts, `allow_reboot`, pinned starts; each open help's `decisions`, when it takes one; for the person and the console `results`, each machine's result as the report words it (`report.RESULTS`); `down_spans` (each machine's down and back times by the hub's clock); and `tool.applied_in_slot`, built from action records, not from the log of messages |
 | `GET /facts/<machine>` | any | LabMon facts for the machine, cached |
 | `POST /model` | agent | A queued chat completion; agents in a change, and their checkers, go first. One call per agent at a time (429); a call that waits longer than `timeout_s` gets 503 |
 | `POST /actions` | agent | Records one of the agent's own actions (list, apply, reboot, rollback, check) and its result |

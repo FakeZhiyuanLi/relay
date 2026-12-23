@@ -2,6 +2,7 @@
 
 import re
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
 from helpers import ORDER, Clock, Script, channel
@@ -527,6 +528,32 @@ class ConflictLabels(unittest.TestCase):
         self.assertEqual(d["races"], 1)
         self.assertEqual(len(d["conflicts"]), 1)
         self.assertIn(f"rack2's check_result refused ({rule2})", d["conflicts"][0]["what"])
+
+
+class MachineResults(unittest.TestCase):
+    """The result codes of GET /state, which the approval app words for the person."""
+
+    def results(self, phase, rollbacks=0, after_skip=(), skipped_down=None, change=None):
+        from relay.report import machine_results
+        from relay.store import Store
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        backs = [{"type": "back", "from": "a", "data": {"facts_from": "relay records", "change": change}}] if change else []
+        with mock.patch.object(store, "messages", return_value=backs):
+            return machine_results(store, "r", {"phases": {"a": phase}, "rollbacks": {"a": rollbacks},
+                                                "after_skip": list(after_skip), "skipped_down": skipped_down or {}})["a"]
+
+    def test_codes(self):
+        self.assertEqual(self.results("done"), "done")
+        self.assertEqual(self.results("done", after_skip=["a"]), "after_skip")
+        self.assertEqual(self.results("done", rollbacks=1), "rolled_back")
+        self.assertEqual(self.results("done", rollbacks=1, change="rollback_failed"), "rollback_failed")
+        self.assertEqual(self.results("done", rollbacks=1, change="rollback_impossible"), "rollback_impossible")
+        self.assertEqual(self.results("skipped", skipped_down={"a": "lost"}), "lost")
+        self.assertEqual(self.results("skipped", skipped_down={"a": "down"}), "skipped_down")
+        for phase in ("pending", "down", "awaiting_check", "failed", "skipped"):
+            self.assertEqual(self.results(phase), phase)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,249 @@
+"""The practice day waits for a real person, over the hub's HTTP API."""
+
+import contextlib
+import io
+import json
+import os
+import signal
+import socket
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from relay.cli import main
+from relay.client import HubClient, HubError
+from relay.config import load
+from relay.practice import RUN_PREFIX, practice
+
+LIMIT_S = 20.0
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class PracticeDay:
+    """A practice day in a thread, with a client for each token."""
+
+    def __init__(self, directory, scenario="clean"):
+        self.dir = os.path.abspath(directory)
+        self.given = directory
+        self.listen = f"127.0.0.1:{free_port()}"
+        self.stopped = threading.Event()
+        self.said = []
+        self.result = None
+        self.thread = threading.Thread(target=self._run, args=(scenario,), daemon=True)
+        self.thread.start()
+
+    def _run(self, scenario):
+        try:
+            self.result = practice(self.given, scenario, self.listen, pace_s=0.0, say=self.said.append,
+                                   stopped=self.stopped, keep_serving=False)
+        except KeyboardInterrupt:
+            pass
+
+    def client(self, who):
+        with open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as f:
+            return HubClient(f"http://{self.listen}", json.load(f)[who], timeout=5.0)
+
+    def wait_until_said(self, text):
+        end = time.monotonic() + LIMIT_S
+        while time.monotonic() < end:
+            if any(text in line for line in self.said):
+                return
+            time.sleep(0.02)
+        raise AssertionError(f"never said {text!r}: {self.said}")
+
+    def close(self):
+        self.stopped.set()
+        self.thread.join(LIMIT_S)
+
+
+class PracticeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = os.path.join(self.tmp.name, "practice")
+
+    def day(self, scenario="clean"):
+        d = PracticeDay(self.dir, scenario)
+        self.addCleanup(d.close)
+        return d
+
+    def test_nothing_starts_before_the_person_approves_and_the_day_then_finishes(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        state = d.client("console").state()
+        self.assertTrue(state["run"].startswith(RUN_PREFIX))
+        time.sleep(0.6)
+        later = d.client("console").state()
+        self.assertEqual(state["last_id"], later["last_id"])  # simulated time stands still: no deadline passes
+        self.assertEqual(set(later["phases"].values()), {"pending"})
+        d.client("person").approve(later["approve_requested"])
+        d.thread.join(LIMIT_S)
+        self.assertEqual(d.result.outcome, "done")
+        self.assertEqual([i["kind"] for i in d.result.interventions], ["approve"])
+
+    def test_the_console_token_cannot_approve(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        console = d.client("console")
+        with self.assertRaises(HubError) as refused:
+            console.approve(console.state()["approve_requested"])
+        self.assertEqual(refused.exception.status, 403)
+        self.assertIsNone(console.state()["approved"])
+        self.assertEqual(set(console.state()["results"].values()), {"pending"})
+        with open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as f:
+            agent = HubClient(f"http://{d.listen}", json.load(f)["agents"]["rack2"], timeout=5.0)
+        self.assertNotIn("results", agent.state())  # what an agent's model sees stays as it was
+
+    def test_a_help_waits_for_the_persons_answer(self):
+        d = self.day("lost-machine")
+        d.wait_until_said("approve schedule version")
+        person = d.client("person")
+        person.approve(person.state()["approve_requested"])
+        end = time.monotonic() + LIMIT_S
+        answered = set()
+        while d.thread.is_alive() and time.monotonic() < end:
+            try:
+                for help_id in person.state()["help_open"]:
+                    if help_id not in answered:
+                        answered.add(help_id)
+                        person.send("answer", re=help_id, body="Skip it for today.", data={"decision": "skip"})
+            except (HubError, OSError):
+                pass  # the day ended between two calls
+            time.sleep(0.02)
+        self.assertTrue(answered)
+        self.assertIsNotNone(d.result, d.said)
+        self.assertIn("answer", [i["kind"] for i in d.result.interventions])
+
+    def test_a_command_for_another_run_changes_nothing(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        state = d.client("person").state()
+        config = os.path.join(self.dir, "relay.toml")
+        version = str(state["approve_requested"])
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--config", config, "approve", version, "--run", "practice-old"]), 1)
+            self.assertEqual(main(["--config", config, "answer", "1", "ok", "--run", "practice-old"]), 1)
+            self.assertIsNone(d.client("person").state()["approved"])
+            self.assertEqual(main(["--config", config, "approve", version, "--run", state["run"]]), 0)
+        self.assertIn("practice-old", said.getvalue())
+        d.thread.join(LIMIT_S)
+        self.assertEqual(d.result.outcome, "done")
+
+    def test_the_apps_settings_hold_the_console_token_only(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        out = os.path.join(self.dir, "app.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--config", os.path.join(self.dir, "relay.toml"), "app-config", "--out", out,
+                                   "--ssh", "hubhost"]), 0)
+        with open(out, encoding="utf-8") as f, open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as t:
+            text, tokens = f.read(), json.load(t)
+        self.assertEqual(json.loads(text)["token"], tokens["console"])
+        self.assertEqual(json.loads(text)["hub"], f"http://{d.listen}")
+        for secret in [tokens["person"], *tokens["agents"].values()]:
+            self.assertNotIn(secret, text)
+        self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+
+    def test_a_plan_replaced_after_the_request_does_not_hold_the_day(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version 5")
+        state = d.client("person").state()
+        slot = next(r for r in state["schedule"] if r["machine"] == "rack2")
+        with open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as f:
+            agent = HubClient(f"http://{d.listen}", json.load(f)["agents"]["rack2"], timeout=5.0)
+        sent = agent.send("propose", body="Again.", data={"slot": slot["slot"]})
+        self.assertTrue(sent["accepted"], sent)
+        d.wait_until_said("approve schedule version 6")
+
+    def test_commands_explain_a_hub_that_is_down_and_a_port_in_use(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        config = os.path.join(self.dir, "relay.toml")
+        for sig in (signal.SIGINT, signal.SIGTERM):  # relay practice sets its own
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        with self.assertRaises(SystemExit) as stop:
+            main(["practice", "--dir", os.path.join(self.tmp.name, "other"), "--listen", d.listen])
+        self.assertIn(d.listen, str(stop.exception))
+        d.close()
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(main(["--config", config, "approve", "5", "--run", "x"]), 1)
+        self.assertIn("nothing was sent", said.getvalue())
+
+    def test_an_overdue_help_waits_for_the_check_it_announces(self):
+        d = self.day("lost-machine")
+        d.wait_until_said("approve schedule version")
+        person = d.client("person")
+        person.approve(person.state()["approve_requested"])
+        d.wait_until_said("your answer to help")
+        state = person.state()
+        self.assertEqual([r for r in state["check_requests"] if r["kind"] == "overdue"], [])
+        self.assertFalse(state["overdue_checks"]["rack-laptop"]["reachable"])
+
+    def test_it_never_takes_over_a_folder_with_other_files(self):
+        os.mkdir(self.dir, 0o755)
+        config = os.path.join(self.dir, "relay.toml")
+        with open(config, "w", encoding="utf-8") as f:
+            f.write("# my real config\n")
+        with self.assertRaisesRegex(ValueError, "other files"):
+            practice(self.dir, "clean", f"127.0.0.1:{free_port()}")
+        with open(config, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "# my real config\n")
+        self.assertEqual((os.listdir(self.dir), stat.S_IMODE(os.stat(self.dir).st_mode)), (["relay.toml"], 0o755))
+
+    def test_one_day_at_a_time_in_a_folder(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        with self.assertRaisesRegex(ValueError, "already runs"):
+            practice(self.dir, "clean", f"127.0.0.1:{free_port()}")
+        self.assertEqual(load(os.path.join(self.dir, "relay.toml")).hub.listen, d.listen)
+
+    def test_a_relative_folder_gives_a_config_that_works_from_anywhere(self):
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.tmp.name)
+        d = PracticeDay("practice")
+        self.addCleanup(d.close)
+        d.wait_until_said("approve schedule version")
+        os.chdir(here)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--config", os.path.join(self.dir, "relay.toml"), "status"]), 0)
+
+    def test_a_port_alone_stays_on_this_machine(self):
+        with mock.patch("relay.practice.practice") as run, mock.patch("signal.signal"):
+            main(["practice", "--dir", self.dir, "--listen", "8191"])
+        self.assertEqual(run.call_args.args[2], "127.0.0.1:8191")
+
+    def test_stopping_ends_a_waiting_day(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        d.stopped.set()
+        d.thread.join(LIMIT_S)
+        self.assertFalse(d.thread.is_alive())
+
+    def test_its_files_are_private_and_the_tokens_are_kept(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        d.close()
+        for name in ("tokens.json", "relay.toml"):
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.dir, name)).st_mode), 0o600, name)
+        self.assertEqual(load(os.path.join(self.dir, "relay.toml")).hub.listen, d.listen)
+        with open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as f:
+            before = f.read()
+        again = self.day()
+        again.wait_until_said("approve schedule version")
+        with open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

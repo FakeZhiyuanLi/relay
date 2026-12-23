@@ -703,6 +703,8 @@ class Referee(ServiceRules):
                 "reboot_blocked_by_guests": guests_block_reboot(f, allowed),
                 "job_overlaps": self.job_overlaps(m, (p0, p1)),
             }
+            if f.get("list_error"):  # the count above is then not the machine's truth
+                row["list_error"] = _short(str(f["list_error"]), 80)
             rows[m] = row
             length = (f"{row['expected_minutes']} min "
                       f"({_MINUTES_FROM.get(row['minutes_from'], row['minutes_from'])})")

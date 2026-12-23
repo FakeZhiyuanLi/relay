@@ -197,6 +197,50 @@ def _apply_facts(store: Store, run: str, names: List[str], backs: Dict[str, List
 ROLLBACK_BACK_CHANGES = {"rolled_back": "rolled_back", "rollback_failed": "failed", "rollback_impossible": "impossible"}
 
 
+# How a machine's day stands, by machine_result's code: the report's words and colour. The hub also gives the code to
+# the approval app (GET /state, results), so both tell the same story.
+RESULTS = {
+    "after_skip": ("Pass after it was skipped (updates may not be applied)", WARN),
+    "rollback_failed": ("Pass, but the rollback failed (relay-priv's change is still open)", BAD),
+    "rollback_closed": ("Pass; the rollback failed and the person finished it (relay-priv's change is closed)", WARN),
+    "rollback_impossible": ("Pass, but rollback not possible (the person's install stays)", WARN),
+    "rolled_back": ("Pass after rollback", WARN),
+    "done": ("Pass", OK),
+    "failed": ("Check failed", BAD),
+    "down": ("Down", INFO),
+    "awaiting_check": ("Awaiting check", INFO),
+    "lost": ("Skipped by the person: lost (unreachable while down)", BAD),
+    "skipped_down": ("Skipped by the person while down (may still be installing or rebooting)", WARN),
+    "skipped": ("Skipped by the person", WARN),
+    "pending": ("Not started", IDLE),
+}
+
+
+def machine_result(phase: str, after_skip: bool, rollbacks: int, rollback: Optional[str], skipped_down: Optional[str]) -> str:
+    """The RESULTS code of a machine. `rollback` is _rollback_state's answer for a machine that rolled back."""
+    if phase == "done":
+        if after_skip:
+            return "after_skip"
+        code = {"failed": "rollback_failed", "closed_by_person": "rollback_closed",
+                "impossible": "rollback_impossible"}.get(rollback or "")
+        return code or ("rolled_back" if rollbacks else "done")
+    if phase == "skipped":
+        return {"lost": "lost", "down": "skipped_down"}.get(skipped_down or "", "skipped")
+    return phase if phase in RESULTS else "pending"
+
+
+def machine_results(store: Store, run: str, state: Dict[str, Any]) -> Dict[str, str]:
+    """Each machine's code, for a state summary (Referee.summary)."""
+    out = {}
+    for name, phase in state["phases"].items():
+        rollbacks, rollback = state["rollbacks"].get(name, 0), None
+        if phase == "done" and rollbacks:  # rare, so the log is read only then
+            backs = [m for m in store.messages(run) if m["type"] == "back" and m["from"] == name]
+            rollback = _rollback_state(store, run, name, backs)
+        out[name] = machine_result(phase, name in state["after_skip"], rollbacks, rollback, state["skipped_down"].get(name))
+    return out
+
+
 def _rollback_state(store: Store, run: str, name: str, backs: List[Dict[str, Any]]) -> Optional[str]:
     """How the machine's last real rollback ended: "rolled_back", "failed" (relay-priv rollback_incomplete or any
     other error: its change stays open), "closed_by_person" (it failed, and a later relay-priv done of the agent
@@ -374,28 +418,7 @@ def collect(cfg: Config, store: Store, run: str, mode: Optional[str] = None) -> 
         rb_state = _rollback_state(store, run, name, backs.get(name, [])) if rollbacks else None
         close_error = _close_failure(store, run, name)
         phase = st.phase[name]
-        if phase == "done" and name in st.after_skip:
-            result, color = "Pass after it was skipped (updates may not be applied)", WARN
-        elif phase == "done" and rb_state == "failed":
-            result, color = "Pass, but the rollback failed (relay-priv's change is still open)", BAD
-        elif phase == "done" and rb_state == "closed_by_person":
-            result, color = "Pass; the rollback failed and the person finished it (relay-priv's change is closed)", WARN
-        elif phase == "done" and rb_state == "impossible":
-            result, color = "Pass, but rollback not possible (the person's install stays)", WARN
-        elif phase == "done":
-            result, color = ("Pass after rollback", WARN) if rollbacks else ("Pass", OK)
-        elif phase == "failed":
-            result, color = "Check failed", BAD
-        elif phase in ("down", "awaiting_check"):
-            result, color = phase.replace("_", " ").capitalize(), INFO
-        elif phase == "skipped" and st.skipped_down.get(name) == "lost":
-            result, color = "Skipped by the person: lost (unreachable while down)", BAD
-        elif phase == "skipped" and st.skipped_down.get(name) == "down":
-            result, color = "Skipped by the person while down (may still be installing or rebooting)", WARN
-        elif phase == "skipped":
-            result, color = "Skipped by the person", WARN
-        else:
-            result, color = "Not started", IDLE
+        result, color = RESULTS[machine_result(phase, name in st.after_skip, rollbacks, rb_state, st.skipped_down.get(name))]
         slot = st.claims.get(name, {}).get("slot")
         window = ""
         if downs:

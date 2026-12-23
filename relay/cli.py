@@ -1,4 +1,4 @@
-"""The relay command: serve, tokens, status, approve, answer, stop, post."""
+"""The relay command: serve, tokens, status, approve, answer, stop, post, sim, practice."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Callable, Any, Dict, List, Optional, Tuple
 
 from . import __version__
 from .channel import Channel, ConfigMismatch, new_run_name
@@ -64,6 +64,40 @@ def cmd_serve(args: argparse.Namespace) -> int:
     done.wait()
     hub.shutdown()  # closes the channel first: a post in progress finishes, new ones get 503
     store.close()
+    return 0
+
+
+def cmd_practice(args: argparse.Namespace) -> int:
+    from .practice import practice
+
+    host, port = _split_listen(args.listen)
+    stopped = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    signal.signal(signal.SIGINT, lambda *_: stopped.set())
+    try:
+        practice(expand(args.dir), args.scenario, f"{host}:{port}", pace_s=args.pace, stopped=stopped)
+    except ValueError as e:
+        raise SystemExit(f"relay: {e}")
+    except (OSError, OverflowError) as e:  # OverflowError: no such port number
+        raise SystemExit(f"relay: the practice day could not run on {args.listen}: {e}")
+    except KeyboardInterrupt:
+        pass  # stopped before the day ended
+    return 0
+
+
+def cmd_app_config(args: argparse.Namespace) -> int:
+    """Write what the approval app (apps/approve) needs to follow this hub: its address, the read-only console token,
+    and where `relay approve` runs. The person's token is not in it, so the app cannot approve by itself."""
+    from .practice import write_private
+
+    cfg = load(args.config)
+    host, port = _split_listen(cfg.hub.listen)
+    app = {"hub": args.hub or f"http://{host}:{port}", "token": _tokens_raw(cfg.hub.tokens)["console"], "ssh": args.ssh,
+           "dir": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+           "config": os.path.abspath(expand(args.config))}
+    path = expand(args.out)
+    write_private(path, json.dumps(app, indent=2) + "\n")
+    print(f"wrote {path} (mode 0600): copy it to ~/.config/relay/approve-app.json on the machine with the app")
     return 0
 
 
@@ -201,7 +235,26 @@ def machine_list(text: str, names: List[str], option: str = "--allow-reboot") ->
     return given
 
 
+def _other_run(args: argparse.Namespace, state: Callable[[], Dict[str, Any]]) -> bool:
+    """With --run: whether the hub now serves another run, so a command written for that run must not act on this
+    one (schedule versions and help ids start again in every run)."""
+    named = getattr(args, "run", None)
+    if named is None:
+        return False
+    try:
+        serving = state().get("run")
+    except (HubError, OSError) as e:
+        print(f"relay: could not ask the hub which run it serves, so nothing was sent: {e}", file=sys.stderr)
+        return True
+    if serving == named:
+        return False
+    print(f"relay: this command is for run {named}, but the hub serves {serving}; nothing was sent", file=sys.stderr)
+    return True
+
+
 def cmd_approve(args: argparse.Namespace) -> int:
+    if _other_run(args, lambda: _client(args, "person").state()):
+        return 1
     allow = None
     if getattr(args, "allow_reboot", None) is not None:
         # Checked here as the hub checks it (approved data.allow_reboot: distinct machine names), so a typo never
@@ -246,6 +299,8 @@ def cmd_answer(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
     client = _client(args, "person")
+    if _other_run(args, client.state):
+        return 1
     data: Dict[str, Any] = {}
     if args.decision:
         data["decision"] = args.decision
@@ -653,6 +708,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="comma list of machines allowed to reboot while their containers or VMs run (only this "
                         "allowance lifts a guests block; in a real run with the guests kept running each also needs, "
                         "as root: touch /var/lib/relay-priv/allow-reboot; never in a dry run)")
+    s.add_argument("--run", help="refuse if the hub serves another run than this one")
     s.set_defaults(func=cmd_approve)
 
     s = sub.add_parser("answer", help="answer a help message")
@@ -666,6 +722,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="answering a machine agent's help: allow that machine to reboot while its containers or "
                         "VMs run (the way to allow it after approval; in a real run with the guests kept running it "
                         "also needs, as root: touch /var/lib/relay-priv/allow-reboot; never in a dry run)")
+    s.add_argument("--run", help="refuse if the hub serves another run than this one")
     s.set_defaults(func=cmd_answer)
 
     s = sub.add_parser("stop", help="halt every agent")
@@ -696,6 +753,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--max-wall-s", type=float, default=0.0, help="end a run after this many real seconds (0: no limit)")
     s.add_argument("--progress", action="store_true", help="print each round's phases to stderr")
     s.set_defaults(func=cmd_sim)
+
+    s = sub.add_parser("app-config", help="write the approval app's settings (with the read-only console token)")
+    s.add_argument("--out", required=True, metavar="FILE", help="where to write them (mode 0600)")
+    s.add_argument("--ssh", default="", metavar="HOST", help="the hub machine's SSH name, when the app runs elsewhere")
+    s.set_defaults(func=cmd_app_config)
+
+    s = sub.add_parser("practice", help="a simulated patch day that waits for your approval and answers")
+    s.add_argument("--scenario", default="clean")
+    s.add_argument("--listen", default="127.0.0.1:8191", help="host:port of the practice hub (default: %(default)s)")
+    s.add_argument("--dir", default="~/.local/state/relay/practice", help="its config, tokens and log (default: %(default)s)")
+    s.add_argument("--pace", type=float, default=0.3, help="real seconds per simulated round (default: %(default)s)")
+    s.set_defaults(func=cmd_practice)
 
     s = sub.add_parser("agent", help="run one machine's agent against the hub", epilog=AGENT_EPILOG,
                        formatter_class=argparse.RawDescriptionHelpFormatter)

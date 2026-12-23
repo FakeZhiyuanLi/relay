@@ -3,7 +3,7 @@
 Local AI agents, one per machine, patch a homelab together on one "patch day". They negotiate a schedule
 on a shared channel. Each agent changes only its own machine, another agent checks each machine from
 outside before the next slot opens, and a failed check means a rollback. A person approves the schedule
-once (in [Tabby on Dopame OS](https://github.com/FakeZhiyuanLi/tabby-acde)) and answers Help messages.
+once and answers Help messages, in a terminal or in relay's [approval app](apps/README.md).
 
 relay is an experiment. Its main output is the record of how the agents interact, so every message,
 model call and decision is stored, and every run ends with a report page.
@@ -24,7 +24,7 @@ for the protocol and the rules.
 | Model server | ms1 | [oMLX](https://github.com/jundot/omlx) serving Qwen4-35B-A3B (oQ3e) behind an OpenAI-compatible endpoint. Only the hub calls it |
 | relay agent (`relay agent --machine NAME`) | Each machine | The agent loop: one schema-checked action per model turn, through an allowlist |
 | relay-priv | Each Linux machine, owned by root | The only way an agent gets root: `list`, `stage`, `apply`, `rollback`, `reboot`, `status`, `done`, each allowed by one exact sudoers line. It stages verified copies of the installed versions before it changes anything ([docs/RELAY-PRIV.md](docs/RELAY-PRIV.md)). On ms1 (macOS) the person installs the updates and restarts |
-| relay bridge | The person's Mac | Stages approvals in Tabby; nothing runs until the person presses Enter |
+| [Approval app](apps/README.md) | The person's Mac | Shows the plan and the open questions, and types the matching `relay` command into [Tabby](https://github.com/FakeZhiyuanLi/tabby-acde). Nothing runs until the person presses Enter. Built with 0x00 Community's [acdev](https://github.com/0x00-Community/acdev). Tried on practice days only so far |
 
 [LabMon](https://github.com/FakeZhiyuanLi/LabMon) is not changed. relay reads it through its `labmon`
 command. One LabMon note per run is planned; until relay writes it, the person adds it.
@@ -48,6 +48,7 @@ python3 -m unittest discover -s tests -v          # 640+ tests, no model needed
 python3 -m relay sim --scenario rsync-break        # a simulated patch day, scripted model
 python3 -m relay --config relay.toml sim --scenario clean --model llm   # the same with the model
 python3 -m relay sim --scenario stubborn --report reports/   # also write the run's report page
+python3 -m relay practice                          # a simulated day that waits for your approval and answers
 python3 -m relay --config relay.toml serve      # the hub; the console is at /console#token=<console token>
 ```
 

@@ -475,7 +475,7 @@ class AllowReboot(HubCase):
 
         client = mock.Mock()
         client.state.return_value = {"helps": [{"id": 7, "reason": "overdue", "machine": "rack2", "kind": "back"}]}
-        args = mock.Mock(help_id=7, text="t", decision=None, allow_reboot=True)
+        args = mock.Mock(help_id=7, text="t", decision=None, allow_reboot=True, run=None)
         from contextlib import redirect_stderr
         import io
 

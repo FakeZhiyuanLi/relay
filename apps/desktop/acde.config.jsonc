@@ -1,0 +1,8 @@
+{
+  // The desktop relay's approval app runs in. build.js adds Tabby to it: acdev gives `terminal` only to apps that
+  // ship inside a desktop. The approval app stays outside, so it gets no terminal.
+  "type": "desktop",
+  "id": "relay-desktop",
+  "label": "relay",
+  "entry": "index.html"
+}

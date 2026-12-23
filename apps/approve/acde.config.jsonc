@@ -1,0 +1,12 @@
+{
+  // relay's approval app. It shows the plan the agents agreed on and hands Tabby the command that approves it.
+  // `open` reaches Tabby only, and no `terminal` is asked for: this app cannot run a command.
+  "type": "app",
+  "id": "relay-approve",
+  "label": "relay approvals",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "size": [760, 720],
+  "capabilities": { "open": ["tabby"] },
+  "backend": { "entry": "server.js" }
+}
