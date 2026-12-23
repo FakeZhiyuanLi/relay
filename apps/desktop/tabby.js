@@ -33,14 +33,15 @@ export function applyFixes (source) {
   return source
 }
 
-/** The desktop's manifest with Tabby as one of its apps. */
-export function withTabby (desktop, tabby) {
-  const app = { ...tabby.acde.apps[0], icon: 'utilities-terminal' }
+/** The desktop's manifest with Tabby as one of its apps. `changes` adapts Tabby to another runtime (tabby-j8.js). */
+export function withTabby (desktop, tabby, changes = null) {
+  const given = { ...tabby.acde.apps[0], icon: 'utilities-terminal' }
+  const app = changes ? changes.app(given) : given
   return { ...desktop, acde: { ...desktop.acde, apps: [...(desktop.acde.apps ?? []), app],
     assets: { ...desktop.acde.assets, '/app/tabby/backend/': ['tabby/backend'], '/app/tabby/': ['tabby/web'] } } }
 }
 
-export function addTabby (archive, out) {
+export function addTabby (archive, out, changes = null) {
   const digest = createHash('sha256').update(readFileSync(archive)).digest('hex')
   if (digest !== SHA256) throw new Error(`${archive} is not ${RELEASE} (its SHA-256 is ${digest})`)
   const work = mkdtempSync(join(tmpdir(), 'relay-tabby-'))
@@ -50,9 +51,15 @@ export function addTabby (archive, out) {
     for (const part of ['web', 'backend']) cpSync(join(root, part), join(out, 'tabby', part), { recursive: true })
     const plugin = join(out, 'tabby/web/tabby/plugins/tabby-acde/dist/index.js')
     writeFileSync(plugin, applyFixes(readFileSync(plugin, 'utf8')))
+    if (changes) {
+      for (const name of readdirSync(join(out, 'tabby/web'), { recursive: true }).filter(name => name.endsWith('.js'))) {
+        const file = join(out, 'tabby/web', name)
+        writeFileSync(file, changes.script(readFileSync(file, 'utf8'), name))
+      }
+    }
     const read = file => JSON.parse(readFileSync(file, 'utf8'))
     const manifest = join(out, 'package.json')
-    writeFileSync(manifest, JSON.stringify(withTabby(read(manifest), read(join(root, 'package.json'))), null, 2))
+    writeFileSync(manifest, JSON.stringify(withTabby(read(manifest), read(join(root, 'package.json')), changes), null, 2))
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

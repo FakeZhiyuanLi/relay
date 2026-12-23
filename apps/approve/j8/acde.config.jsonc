@@ -1,0 +1,10 @@
+{
+  // The approval app for acdev 2.x, which runs pages on j8. Practice days only; see api.js. No backend.
+  "type": "app",
+  "id": "relay-approve",
+  "label": "relay approvals (j8)",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "size": [760, 720],
+  "capabilities": { "open": ["tabby"] }
+}

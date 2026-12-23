@@ -1,6 +1,7 @@
 """The practice day waits for a real person, over the hub's HTTP API."""
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from unittest import mock
 from relay.cli import main
 from relay.client import HubClient, HubError
 from relay.config import load
+from relay.hub import Hub
 from relay.practice import RUN_PREFIX, practice
 
 LIMIT_S = 20.0
@@ -30,7 +32,8 @@ def free_port():
 class PracticeDay:
     """A practice day in a thread, with a client for each token."""
 
-    def __init__(self, directory, scenario="clean"):
+    def __init__(self, directory, scenario="clean", page_origin=None):
+        self.page_origin = page_origin
         self.dir = os.path.abspath(directory)
         self.given = directory
         self.listen = f"127.0.0.1:{free_port()}"
@@ -43,7 +46,7 @@ class PracticeDay:
     def _run(self, scenario):
         try:
             self.result = practice(self.given, scenario, self.listen, pace_s=0.0, say=self.said.append,
-                                   stopped=self.stopped, keep_serving=False)
+                                   stopped=self.stopped, keep_serving=False, page_origin=self.page_origin)
         except KeyboardInterrupt:
             pass
 
@@ -70,8 +73,8 @@ class PracticeTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.dir = os.path.join(self.tmp.name, "practice")
 
-    def day(self, scenario="clean"):
-        d = PracticeDay(self.dir, scenario)
+    def day(self, scenario="clean", page_origin=None):
+        d = PracticeDay(self.dir, scenario, page_origin)
         self.addCleanup(d.close)
         return d
 
@@ -101,6 +104,38 @@ class PracticeTest(unittest.TestCase):
         with open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as f:
             agent = HubClient(f"http://{d.listen}", json.load(f)["agents"]["rack2"], timeout=5.0)
         self.assertNotIn("results", agent.state())  # what an agent's model sees stays as it was
+
+    def _http(self, day, method, path, **headers):
+        conn = http.client.HTTPConnection(day.listen, timeout=5.0)
+        self.addCleanup(conn.close)
+        conn.request(method, path, headers=headers)
+        answer = conn.getresponse()
+        answer.read()
+        return answer
+
+    def test_only_the_named_page_may_read_the_day(self):
+        page = "http://acde.local"
+        day = self.day(page_origin=page)
+        day.wait_until_said("waiting for you to approve")
+        asked = self._http(day, "OPTIONS", "/state", Origin=page)
+        self.assertEqual((asked.status, asked.headers["Access-Control-Allow-Methods"]), (204, "GET"))
+        self.assertEqual(asked.headers["Access-Control-Allow-Headers"], "Authorization")
+        self.assertEqual(self._http(day, "GET", "/state", Origin=page).status, 401)  # a token is still needed
+        self.assertEqual(self._http(day, "GET", "/state", Origin=page).headers["Access-Control-Allow-Origin"], page)
+        host, port = day.listen.split(":")
+        with socket.create_connection((host, int(port)), timeout=5.0) as s:  # one that cannot be read gets its answer too
+            s.sendall(b"GET / HTTP/9.9\r\n\r\n")
+            self.assertIn(b"505", s.recv(4096))
+        other = self._http(day, "OPTIONS", "/state", Origin="http://elsewhere.example")
+        self.assertEqual((other.status, other.headers["Access-Control-Allow-Origin"]), (403, None))
+
+    def test_no_page_may_read_an_ordinary_day_or_a_real_hub(self):
+        day = self.day()
+        day.wait_until_said("waiting for you to approve")
+        for method in ("OPTIONS", "GET"):
+            self.assertIsNone(self._http(day, method, "/state", Origin="http://acde.local").headers["Access-Control-Allow-Origin"])
+        self.assertIsNone(Hub.handler)
+        self.assertFalse(hasattr(Hub, "page_origin"))
 
     def test_a_help_waits_for_the_persons_answer(self):
         d = self.day("lost-machine")

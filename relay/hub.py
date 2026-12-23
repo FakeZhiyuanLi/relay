@@ -338,6 +338,8 @@ class LabMonFacts:
 
 
 class Hub:
+    handler: Optional[type] = None  # the HTTP handler; None: _Handler
+
     def __init__(
         self,
         cfg: Config,
@@ -376,7 +378,7 @@ class Hub:
     def serve(self, host: str, port: int) -> Tuple[str, int]:
         hub = self
 
-        class Handler(_Handler):
+        class Handler(self.handler or _Handler):  # type: ignore[misc]
             pass
 
         Handler.hub = hub

@@ -1,4 +1,4 @@
-// Reads the hub with the read-only console token. The token stays in this backend; the page never gets it.
+// Reads the hub with the read-only console token. On acdev 1.x the token stays in the backend; the page never gets it.
 
 const TIMEOUT_MS = 8000
 

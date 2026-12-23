@@ -75,7 +75,8 @@ def cmd_practice(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
     try:
-        practice(expand(args.dir), args.scenario, f"{host}:{port}", pace_s=args.pace, stopped=stopped)
+        practice(expand(args.dir), args.scenario, f"{host}:{port}", pace_s=args.pace, stopped=stopped,
+                 page_origin=args.page_origin)
     except ValueError as e:
         raise SystemExit(f"relay: {e}")
     except (OSError, OverflowError) as e:  # OverflowError: no such port number
@@ -764,6 +765,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--listen", default="127.0.0.1:8191", help="host:port of the practice hub (default: %(default)s)")
     s.add_argument("--dir", default="~/.local/state/relay/practice", help="its config, tokens and log (default: %(default)s)")
     s.add_argument("--pace", type=float, default=0.3, help="real seconds per simulated round (default: %(default)s)")
+    s.add_argument("--page-origin", metavar="ORIGIN", help="let pages of this origin read the day (apps/j8.js uses it)")
     s.set_defaults(func=cmd_practice)
 
     s = sub.add_parser("agent", help="run one machine's agent against the hub", epilog=AGENT_EPILOG,

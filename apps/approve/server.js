@@ -3,9 +3,9 @@ import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { answerCommand, approveCommand, checkSettings, RefusedCommand } from './lib/command.js'
+import { checkSettings, RefusedCommand } from './lib/command.js'
 import { Hub, HubProblem } from './lib/hub.js'
-import { buildView } from './lib/view.js'
+import { commandFor, currentView } from './lib/service.js'
 
 const SETTINGS = join(homedir(), '.config', 'relay', 'approve-app.json')
 let loaded = null // { stamp, settings, hub }
@@ -31,17 +31,11 @@ function connection () {
 async function answer (request) {
   const { pathname } = new URL(request.url)
   const { settings, hub } = connection()
-  if (request.method === 'GET' && pathname === '/api/view') {
-    const state = await hub.state()
-    return Response.json(buildView(state, await hub.messages(state.run)))
-  }
+  if (request.method === 'GET' && pathname === '/api/view') return Response.json(await currentView(hub))
   if (request.method === 'POST' && (pathname === '/api/approve' || pathname === '/api/answer')) {
     const asked = await request.json().catch(() => null)
     if (!asked || typeof asked !== 'object') throw new RefusedCommand('the request is not JSON')
-    const state = await hub.state() // checked against the hub as it is now, not as the page last saw it
-    if (asked.run !== state.run) throw new RefusedCommand('the hub started another run: read the new plan first')
-    const build = pathname === '/api/approve' ? approveCommand : answerCommand
-    return Response.json({ command: build(settings, state, asked) })
+    return Response.json({ command: await commandFor(pathname.slice('/api/'.length), settings, hub, asked) })
   }
   return Response.json({ error: 'not found' }, { status: 404 })
 }

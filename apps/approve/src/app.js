@@ -1,6 +1,8 @@
 // The page. Everything the hub or a model wrote goes in as text, never as HTML.
 import { open } from 'acde:open'
 
+import * as api from './api.js'
+
 const REFRESH_MS = 1500
 const byId = id => document.getElementById(id)
 const DECISIONS = { wait: 'Wait longer', skip: 'Skip for today', down: 'Let its services go down' }
@@ -42,13 +44,11 @@ function rehearsal () {
   return `Dry run on ${dry.join(', ')}. ${real.length ? `Real on ${real.join(', ')}. ` : ''}`
 }
 
-/** Asks the backend for the command, then has Tabby type it. Tabby never presses Enter. */
-async function stage (path, body, title) {
+/** Gets the command, then has Tabby type it. Tabby never presses Enter. */
+async function stage (kind, body, title) {
   setNote('Opening Tabby…', body.help)
   try {
-    const answer = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ run: view.run, ...body }) })
-    const { command, error } = await answer.json()
-    if (!answer.ok) throw new Error(error)
+    const command = await api.command(kind, { run: view.run, ...body })
     await open('tabby', { kind: 'run', command, title })
     setNote('Sent to Tabby. Read the command there, then press Enter to go ahead. If it is not there, press the button again.', body.help)
   } catch (error) {
@@ -93,7 +93,7 @@ function helpCard (help) {
   const send = (label, extra) => {
     const button = el('button', '', label)
     button.type = 'button'
-    button.addEventListener('click', () => stage('/api/answer', { help: help.id, ...extra() }, `relay: answer ${help.id}`))
+    button.addEventListener('click', () => stage('answer', { help: help.id, ...extra() }, `relay: answer ${help.id}`))
     choices.append(button)
   }
   for (const decision of help.decisions) send(DECISIONS[decision] ?? decision, () => ({ decision }))
@@ -138,9 +138,7 @@ function draw () {
 
 async function refresh () {
   try {
-    const answer = await fetch('/api/view', { cache: 'no-store' })
-    const next = await answer.json()
-    if (!answer.ok) throw new Error(next.error)
+    const next = await api.view()
     if (view && view.run !== next.run) { byId('helps').replaceChildren(); helpCards.clear() }
     if (view && (view.run !== next.run || view.version !== next.version || view.status !== next.status)) { allowed.clear(); drawnPlan = ''; setNote('') }
     view = next
@@ -157,5 +155,5 @@ async function refresh () {
   }
 }
 
-byId('review').addEventListener('click', () => stage('/api/approve', { version: view.version, allowReboot: [...allowed] }, `relay: approve plan ${view.version}`))
+byId('review').addEventListener('click', () => stage('approve', { version: view.version, allowReboot: [...allowed] }, `relay: approve plan ${view.version}`))
 refresh()

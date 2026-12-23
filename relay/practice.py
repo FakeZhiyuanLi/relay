@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .channel import Channel
 from .config import loads
-from .hub import Hub, Tokens
+from .hub import Hub, Tokens, _Handler
 from .protocol import PERSON
 from .scripted import ScriptedModel
 from .sim import SimWorld
@@ -31,8 +31,35 @@ RUN_PREFIX = "practice-"  # the approval app shows its practice banner for these
 POLL_S = 0.2
 
 
+class _PageHandler(_Handler):
+    """Lets pages of one other origin read the hub, with a token as always. The approval app's j8 build needs it: its
+    page reads the hub itself. Only a practice day can offer this; a real hub has no such setting."""
+
+    def _from_page(self) -> bool:
+        origin = self.hub.page_origin  # type: ignore[attr-defined]
+        headers = getattr(self, "headers", None)  # none when the request could not be read
+        return origin is not None and headers is not None and headers.get("Origin") == origin
+
+    def end_headers(self) -> None:
+        if self._from_page():
+            self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+            self.send_header("Vary", "Origin")
+        super().end_headers()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204 if self._from_page() else 403)
+        if self._from_page():
+            self.send_header("Access-Control-Allow-Methods", "GET")
+            self.send_header("Access-Control-Allow-Headers", "Authorization")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
 class PracticeHub(Hub):
     """The hub without its own ticker: the simulation ticks the channel, and only while its hub machine is up."""
+
+    handler = _PageHandler
+    page_origin: Optional[str] = None
 
     def _tick_loop(self) -> None:
         self._stop.wait()
@@ -164,7 +191,8 @@ def _write(directory: str, config_path: str, scenario: str, listen: str) -> Tupl
 
 def practice(directory: str, scenario: str, listen: str, pace_s: float = 0.3,
              say: Callable[[str], None] = lambda text: print(f"practice: {text}", flush=True),
-             stopped: Optional[threading.Event] = None, keep_serving: bool = True) -> SimResult:
+             stopped: Optional[threading.Event] = None, keep_serving: bool = True,
+             page_origin: Optional[str] = None) -> SimResult:
     """Run one practice day and serve its hub on `listen` until `stopped` is set (or, without keep_serving, until
     the day ends)."""
     if scenario not in SCENARIOS:
@@ -180,6 +208,7 @@ def practice(directory: str, scenario: str, listen: str, pace_s: float = 0.3,
 
     def person(channel: Channel) -> WaitingPerson:
         hub = PracticeHub(channel.cfg, channel, tokens, facts=lambda m: worlds[0].facts(m))
+        hub.page_origin = page_origin
         bound = hub.serve(host, int(port))
         hubs.append(hub)
         say(f"run {run} ({scenario}) on http://{bound[0]}:{bound[1]}; config {config_path}")
