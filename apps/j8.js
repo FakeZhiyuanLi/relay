@@ -31,7 +31,7 @@ function listening (day) {
   })
 }
 
-export async function runOnJ8 ({ acdev: given, scenario, headless }) {
+export async function runOnJ8 ({ acdev: given, scenario, headless, j8Hub }) {
   if (process.platform !== 'darwin') throw new Error('the j8 build runs on macOS only, in its sandbox')
   if (!existsSync(given)) throw new Error(`${given} does not exist`)
   if (!existsSync(join(relay, 'relay', 'practice.py'))) throw new Error(`${relay} is not a copy of relay: the practice day runs from it`)
@@ -74,7 +74,7 @@ export async function runOnJ8 ({ acdev: given, scenario, headless }) {
     await build('build', app, '--web-root', 'web', '--out', appOut)
 
     const day = processes.start('python3', ['-u', '-m', 'relay', 'practice', '--scenario', scenario, '--listen', `127.0.0.1:${port}`,
-      '--dir', practice, '--page-origin', PAGE_ORIGIN], { cwd: relay })
+      '--dir', practice, '--page-origin', PAGE_ORIGIN, ...(j8Hub ? ['--j8-hub'] : [])], { cwd: relay })
     await listening(day)
     execFileSync('python3', ['-m', 'relay', '--config', join(practice, 'relay.toml'), 'app-config', '--out', join(appOut, 'web', 'settings.json')],
       { cwd: relay, stdio: ['ignore', 'ignore', 'inherit'] })

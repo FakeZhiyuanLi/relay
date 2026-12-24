@@ -19,6 +19,7 @@ from relay.client import HubClient, HubError
 from relay.config import load
 from relay.hub import Hub
 from relay.practice import RUN_PREFIX, practice
+from relay.practice_j8 import PROGRAM
 
 LIMIT_S = 20.0
 
@@ -32,7 +33,8 @@ def free_port():
 class PracticeDay:
     """A practice day in a thread, with a client for each token."""
 
-    def __init__(self, directory, scenario="clean", page_origin=None):
+    def __init__(self, directory, scenario="clean", page_origin=None, j8_hub=None):
+        self.j8_hub = j8_hub
         self.page_origin = page_origin
         self.dir = os.path.abspath(directory)
         self.given = directory
@@ -46,7 +48,7 @@ class PracticeDay:
     def _run(self, scenario):
         try:
             self.result = practice(self.given, scenario, self.listen, pace_s=0.0, say=self.said.append,
-                                   stopped=self.stopped, keep_serving=False, page_origin=self.page_origin)
+                                   stopped=self.stopped, keep_serving=False, page_origin=self.page_origin, j8_hub=self.j8_hub)
         except KeyboardInterrupt:
             pass
 
@@ -68,13 +70,15 @@ class PracticeDay:
 
 
 class PracticeTest(unittest.TestCase):
+    j8_hub = None  # relay's own hub
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = os.path.join(self.tmp.name, "practice")
 
     def day(self, scenario="clean", page_origin=None):
-        d = PracticeDay(self.dir, scenario, page_origin)
+        d = PracticeDay(self.dir, scenario, page_origin, self.j8_hub)
         self.addCleanup(d.close)
         return d
 
@@ -309,7 +313,7 @@ class PracticeTest(unittest.TestCase):
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
         os.chdir(self.tmp.name)
-        d = PracticeDay("practice")
+        d = PracticeDay("practice", j8_hub=self.j8_hub)
         self.addCleanup(d.close)
         d.wait_until_said("approve schedule version")
         os.chdir(here)
@@ -341,6 +345,13 @@ class PracticeTest(unittest.TestCase):
         again.wait_until_said("approve schedule version")
         with open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as f:
             self.assertEqual(f.read(), before)
+
+
+@unittest.skipUnless(os.path.exists(PROGRAM), "the hub on j8 is not built (hubs/j8/README.md)")
+class PracticeOnJ8Test(PracticeTest):
+    """The same days, with the hub on j8."""
+
+    j8_hub = PROGRAM
 
 
 if __name__ == "__main__":

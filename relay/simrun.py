@@ -559,6 +559,7 @@ def run_sim(
     workload: Optional[Workload] = None,
     on_world: Optional[Callable[[SimWorld], None]] = None,
     person: Optional[Callable[[Channel], Any]] = None,
+    make_channel: Optional[Callable[..., Any]] = None,
 ) -> SimResult:
     """Run one simulated patch day.
 
@@ -569,7 +570,7 @@ def run_sim(
     usage: copy factors, runtimes, the agents' private planning facts and the usage cost. `on_world` is called
     with the simulated world once it is built (bench/plan_search.py re-costs a finished day under other cost
     factors from it). `person` makes the person for the day's channel (default: AutoPerson, which approves and
-    answers at once; practice.py waits for a real one).
+    answers at once; practice.py waits for a real one). `make_channel` makes the channel (practice_j8.py has another).
     """
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario}; choose from {', '.join(SCENARIOS)}")
@@ -592,7 +593,7 @@ def run_sim(
                                      colocate=sc.colocate))
     store = store or Store(":memory:")
     run = run or f"sim-{scenario}"
-    channel = Channel(cfg, store, run, clock=clock, config_text=cfg_text)
+    channel = (make_channel or Channel)(cfg, store, run, clock=clock, config_text=cfg_text)
     the_person = (person or AutoPerson)(channel)
     restarts: List[str] = []
     rng = random.Random(seed) if seed is not None else None

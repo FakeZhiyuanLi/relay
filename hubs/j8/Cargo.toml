@@ -1,0 +1,17 @@
+[package]
+name = "relay-hub-j8"
+description = "A trial relay hub: the hub rules in JavaScript, run by j8. Practice days only."
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Exact: j8 is young and changes often, so a new version is a decision, not a side effect of a build.
+j8 = { version = "=0.7.1", features = ["lockfree"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[profile.release]
+debug = "line-tables-only"

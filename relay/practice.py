@@ -14,6 +14,7 @@ import os
 import secrets
 import threading
 import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .channel import Channel
@@ -192,9 +193,9 @@ def _write(directory: str, config_path: str, scenario: str, listen: str) -> Tupl
 def practice(directory: str, scenario: str, listen: str, pace_s: float = 0.3,
              say: Callable[[str], None] = lambda text: print(f"practice: {text}", flush=True),
              stopped: Optional[threading.Event] = None, keep_serving: bool = True,
-             page_origin: Optional[str] = None) -> SimResult:
+             page_origin: Optional[str] = None, j8_hub: Optional[str] = None) -> SimResult:
     """Run one practice day and serve its hub on `listen` until `stopped` is set (or, without keep_serving, until
-    the day ends)."""
+    the day ends). `j8_hub`: the hub program that runs on j8 (practice_j8.py), instead of this process's hub."""
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario}; choose from {', '.join(SCENARIOS)}")
     host, _, port = listen.rpartition(":")
@@ -204,14 +205,23 @@ def practice(directory: str, scenario: str, listen: str, pace_s: float = 0.3,
     store = Store(os.path.join(directory, "relay.sqlite3"))
     run = RUN_PREFIX + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     worlds: List[SimWorld] = []
-    hubs: List[Hub] = []
+    hubs: List[Any] = []
+    make_channel: Optional[Callable[..., Any]] = None
+    if j8_hub is not None:
+        from .practice_j8 import J8Channel
 
-    def person(channel: Channel) -> WaitingPerson:
-        hub = PracticeHub(channel.cfg, channel, tokens, facts=lambda m: worlds[0].facts(m))
-        hub.page_origin = page_origin
-        bound = hub.serve(host, int(port))
-        hubs.append(hub)
-        say(f"run {run} ({scenario}) on http://{bound[0]}:{bound[1]}; config {config_path}")
+        make_channel = partial(J8Channel, j8_hub, [host, int(port)], os.path.join(directory, "tokens.json"), page_origin)
+
+    def person(channel: Any) -> WaitingPerson:
+        if j8_hub is not None:
+            hubs.append(channel)  # it serves already
+            bound = channel.hub.host, channel.hub.port
+        else:
+            hub = PracticeHub(channel.cfg, channel, tokens, facts=lambda m: worlds[0].facts(m))
+            hub.page_origin = page_origin
+            bound = hub.serve(host, int(port))
+            hubs.append(hub)
+        say(f"run {run} ({scenario}) on http://{bound[0]}:{bound[1]}{' (the hub on j8)' if j8_hub else ''}; config {config_path}")
         return WaitingPerson(channel, say, stopped)
 
     def on_round(_step: int, _now: float, _phases: Dict[str, str]) -> None:
@@ -220,11 +230,12 @@ def practice(directory: str, scenario: str, listen: str, pace_s: float = 0.3,
 
     try:
         result = run_sim(scenario, lambda m: ScriptedModel(scenario), store=store, run=run, person=person,
-                         on_world=worlds.append, on_round=on_round)
+                         on_world=worlds.append, on_round=on_round, make_channel=make_channel)
         say(f"the day ended: {result.outcome}, order {' > '.join(result.order)}")
         if keep_serving:
             say("the hub keeps serving the finished day; Ctrl-C ends it")
-            stopped.wait()
+            while not stopped.wait(1.0 if j8_hub else None):
+                hubs[0].hub.check()
         return result
     finally:
         for hub in hubs:

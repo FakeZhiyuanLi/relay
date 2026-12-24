@@ -83,7 +83,7 @@ def cmd_practice(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
     try:
         practice(expand(args.dir), args.scenario, f"{host}:{port}", pace_s=args.pace, stopped=stopped,
-                 page_origin=args.page_origin)
+                 page_origin=args.page_origin, j8_hub=args.j8_hub and expand(args.j8_hub))
     except ValueError as e:
         raise SystemExit(f"relay: {e}")
     except (OSError, OverflowError) as e:  # OverflowError: no such port number
@@ -770,6 +770,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--dir", default="~/.local/state/relay/practice", help="its config, tokens and log (default: %(default)s)")
     s.add_argument("--pace", type=float, default=0.3, help="real seconds per simulated round (default: %(default)s)")
     s.add_argument("--page-origin", metavar="ORIGIN", help="let pages of this origin use the day's hub (apps/j8.js uses it)")
+    from .practice_j8 import PROGRAM
+
+    s.add_argument("--j8-hub", metavar="PROGRAM", nargs="?", const=PROGRAM,
+                   help="run the day's hub on the j8 JavaScript engine (a trial; hubs/j8/README.md says how to build it)")
     s.set_defaults(func=cmd_practice)
 
     s = sub.add_parser("agent", help="run one machine's agent against the hub", epilog=AGENT_EPILOG,

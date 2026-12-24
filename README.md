@@ -25,6 +25,7 @@ for the protocol and the rules.
 | relay agent (`relay agent --machine NAME`) | Each machine | The agent loop: one schema-checked action per model turn, through an allowlist |
 | relay-priv | Each Linux machine, owned by root | The only way an agent gets root: `list`, `stage`, `apply`, `rollback`, `reboot`, `status`, `done`, each allowed by one exact sudoers line. It stages verified copies of the installed versions before it changes anything ([docs/RELAY-PRIV.md](docs/RELAY-PRIV.md)). On ms1 (macOS) the person installs the updates and restarts |
 | [Approval app](apps/README.md) | The person's Mac | Shows the plan and the open questions, and sends the person's approval and answers to the hub, each after a second click. Built with 0x00 Community's [acdev](https://github.com/0x00-Community/acdev). Tried on practice days only so far |
+| [Hub on j8](hubs/j8/README.md) | Practice days only | A trial: the hub's rules in JavaScript, run by 0x00 Community's [j8](https://github.com/0x00-Community/j8). A real day uses the Python hub |
 
 [LabMon](https://github.com/FakeZhiyuanLi/LabMon) is not changed. relay reads it through its `labmon`
 command. One LabMon note per run is planned; until relay writes it, the person adds it.

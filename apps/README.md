@@ -80,6 +80,9 @@ pages can then also listen on the network.
 A backend on acdev 2.2.2 has no network and no Node.js modules, so there the page asks the hub itself (`approve/j8/api.js`).
 Only a practice hub allows that (`--page-origin`).
 
+With `--j8-hub` as well, the practice day's hub runs on j8 too, in place of the Python one: a trial, see
+[hubs/j8](../hubs/j8/README.md).
+
 ## How it is put together
 
 - `approve/`: the app. `server.js` is its backend, `lib/` the logic with tests, `src/` the page.
