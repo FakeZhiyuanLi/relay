@@ -257,7 +257,7 @@ def validate(cfg: Config) -> None:
     names = cfg.names
     if len(set(names)) != len(names):
         raise ConfigError("machine names must be unique")
-    reserved = {"all", "person", "channel", "console"}
+    reserved = {"all", "person", "channel", "console", "app"}
     for m in cfg.machines:
         if not m.name or m.name in reserved or not m.name.replace("-", "").replace("_", "").isalnum():
             raise ConfigError(f"bad machine name {m.name!r}")

@@ -5,6 +5,5 @@
   "label": "relay approvals (j8)",
   "icon": "icon.svg",
   "entry": "index.html",
-  "size": [760, 720],
-  "capabilities": { "open": ["tabby"] }
+  "size": [760, 720]
 }

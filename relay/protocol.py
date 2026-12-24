@@ -35,6 +35,7 @@ ALL_TYPES = tuple(dict.fromkeys(AGENT_TYPES + CHANNEL_TYPES + PERSON_TYPES))
 
 CHANNEL = "channel"
 PERSON = "person"
+APP = "app"  # the approval app: reads as the console does, and approves and answers for the person
 ALL = "all"
 
 BODY_MAX = 2048
@@ -398,7 +399,7 @@ def public_view(msg: Dict[str, Any], with_reasoning: bool = False) -> Dict[str, 
 
 
 def visible_to(msg: Dict[str, Any], who: str) -> bool:
-    if who in (PERSON, "console"):
+    if who in (PERSON, "console", APP):
         return True
     return msg["from"] == who or ALL in msg["to"] or who in msg["to"]
 

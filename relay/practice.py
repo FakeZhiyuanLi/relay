@@ -32,8 +32,8 @@ POLL_S = 0.2
 
 
 class _PageHandler(_Handler):
-    """Lets pages of one other origin read the hub, with a token as always. The approval app's j8 build needs it: its
-    page reads the hub itself. Only a practice day can offer this; a real hub has no such setting."""
+    """Lets pages of one other origin use the hub, with a token as always. The approval app's j8 build needs it: its
+    page asks the hub itself. Only a practice day can offer this; a real hub has no such setting."""
 
     def _from_page(self) -> bool:
         origin = self.hub.page_origin  # type: ignore[attr-defined]
@@ -49,8 +49,8 @@ class _PageHandler(_Handler):
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204 if self._from_page() else 403)
         if self._from_page():
-            self.send_header("Access-Control-Allow-Methods", "GET")
-            self.send_header("Access-Control-Allow-Headers", "Authorization")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -175,12 +175,12 @@ def _write(directory: str, config_path: str, scenario: str, listen: str) -> Tupl
     try:
         with open(tokens_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        kept = set(raw["agents"]) == set(names)
+        kept = set(raw["agents"]) == set(names) and "app" in raw
     except (FileNotFoundError, KeyError, ValueError):
         kept = False
     if not kept:
         raw = {"agents": {m: secrets.token_urlsafe(24) for m in names}, "person": secrets.token_urlsafe(24),
-               "console": secrets.token_urlsafe(24)}
+               "console": secrets.token_urlsafe(24), "app": secrets.token_urlsafe(24)}
         write_private(tokens_path, json.dumps(raw, indent=2))
     hub = "\n".join([CONFIG_HEAD, "[hub]",
                      f"listen = {json.dumps(listen)}", f"db = {json.dumps(os.path.join(directory, 'relay.sqlite3'))}",

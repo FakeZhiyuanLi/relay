@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlparse
 from .channel import Channel, ChannelClosed
 from .claude import Claude, ClaudeError, Spend, record_fields
 from .config import Config, ModelCfg
-from .protocol import PERSON, InvalidMessage, maybe_int, public_view, visible_to
+from .protocol import APP, PERSON, InvalidMessage, maybe_int, public_view, visible_to
 from .rules import AWAITING_CHECK, DECISION_HELPS, DOWN, FAILED
 from .services import SERVICE_HELPS
 from .store import Store
@@ -36,15 +36,18 @@ SOCKET_TIMEOUT_S = 20
 
 
 class Tokens:
-    """Bearer tokens: one per agent, one for the person, one for the console (read-only)."""
+    """Bearer tokens: one per agent, one for the person, one for the console (read-only) and one for the approval app
+    (it reads the state and the messages, approves and answers, and nothing else)."""
 
-    def __init__(self, agents: Dict[str, str], person: str, console: str = "") -> None:
+    def __init__(self, agents: Dict[str, str], person: str, console: str = "", app: str = "") -> None:
         self._by_token: Dict[str, str] = {}
         for name, tok in agents.items():
             self._add(tok, name)
         self._add(person, PERSON)
         if console:
             self._add(console, "console")
+        if app:
+            self._add(app, APP)
 
     def _add(self, tok: str, who: str) -> None:
         if not tok or len(tok) < 16:
@@ -70,7 +73,7 @@ class Tokens:
             raise ValueError(f"{path} is readable by other users; run: chmod 600 {path}")
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        return cls(raw.get("agents", {}), raw.get("person", ""), raw.get("console", ""))
+        return cls(raw.get("agents", {}), raw.get("person", ""), raw.get("console", ""), raw.get("app", ""))
 
 
 # ----------------------------------------------------------------- model queue
@@ -545,6 +548,9 @@ class _Handler(BaseHTTPRequestHandler):
         who = self._who()
         if who is None:
             return
+        if who == APP and url.path not in ("/messages", "/state"):
+            self._send(403, {"error": "the app's token reads only the state and the messages"})
+            return
         q = parse_qs(url.query)
         if url.path == "/messages":
             after = maybe_int((q.get("after") or ["0"])[0]) or 0
@@ -565,7 +571,7 @@ class _Handler(BaseHTTPRequestHandler):
             for h in st.get("helps") or []:
                 if h.get("reason") in DECISION_HELPS:  # what `relay answer --decision` takes for this help
                     h["decisions"] = list(SERVICE_HELPS.get(h["reason"], ("wait", "skip")))
-            if who in (PERSON, "console"):
+            if who in (PERSON, "console", APP):
                 from .report import machine_results
 
                 st["results"] = machine_results(self.hub.channel.store, self.hub.channel.run, st)
@@ -622,6 +628,9 @@ class _Handler(BaseHTTPRequestHandler):
             if who == "console":
                 self._send(403, {"error": "the console token is read-only"})
                 return
+            if who == APP:
+                self._send(403, {"error": "the app's token only approves and answers"})
+                return
             try:
                 result = self.hub.channel.post(payload, who)
             except InvalidMessage as e:
@@ -636,18 +645,22 @@ class _Handler(BaseHTTPRequestHandler):
                     "derived": [public_view(m, full) for m in result["derived"]],
                 },
             )
-        elif url.path == "/approve":
-            if who != PERSON:
-                self._send(403, {"error": "only the person approves"})
+        elif url.path in ("/approve", "/answer"):
+            if who not in (PERSON, APP):
+                self._send(403, {"error": f"only the person {'approves' if url.path == '/approve' else 'answers'}"})
                 return
-            version = payload.get("version") if isinstance(payload, dict) else None
-            msg = {"type": "approved", "to": ["all"], "data": {"version": version}}
-            if isinstance(payload, dict) and payload.get("body"):
-                msg["body"] = payload["body"]
-            if isinstance(payload, dict) and payload.get("allow_reboot") is not None:
-                # The machines the person allows to reboot with containers or VMs running. Passed as given: the
-                # protocol refuses anything but a list of distinct machine names (HTTP 400).
-                msg["data"]["allow_reboot"] = payload["allow_reboot"]
+            asked = payload if isinstance(payload, dict) else {}
+            # Schedule versions and help ids start again in every run, so the app always names the run it shows.
+            if (who == APP or "run" in asked) and asked.get("run") != self.hub.channel.run:
+                self._send(409, {"error": f"this is for another run; the hub serves {self.hub.channel.run}"})
+                return
+            if url.path == "/approve":
+                msg = self._approved(asked)
+            elif str(asked.get("body") or "").strip() and set(asked) <= {"run", "help", "body", "decision", "allow_reboot"}:
+                msg = self._answer(asked)
+            else:  # an answer closes its question for good, so nothing may get lost on the way
+                self._send(400, {"error": 'an answer is {"run", "help", "body"}, and "decision" or "allow_reboot"'})
+                return
             try:
                 result = self.hub.channel.post(msg, PERSON)
             except InvalidMessage as e:
@@ -672,6 +685,22 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(status, out)
         else:
             self._send(404, {"error": "not found"})
+
+    @staticmethod
+    def _approved(asked: Dict[str, Any]) -> Dict[str, Any]:
+        msg: Dict[str, Any] = {"type": "approved", "to": ["all"], "data": {"version": asked.get("version")}}
+        if asked.get("body"):
+            msg["body"] = asked["body"]
+        if asked.get("allow_reboot") is not None:
+            # The machines the person allows to reboot with containers or VMs running. Passed as given: the
+            # protocol refuses anything but a list of distinct machine names (HTTP 400).
+            msg["data"]["allow_reboot"] = asked["allow_reboot"]
+        return msg
+
+    @staticmethod
+    def _answer(asked: Dict[str, Any]) -> Dict[str, Any]:
+        data = {k: asked[k] for k in ("decision", "allow_reboot") if asked.get(k) is not None}
+        return {"type": "answer", "to": ["all"], "re": asked.get("help"), "body": asked.get("body"), "data": data}
 
     def _console(self, path: str) -> None:
         """The console page and its script; no token needed (the data calls need one)."""

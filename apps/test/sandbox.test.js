@@ -15,10 +15,11 @@ const mac = { skip: process.platform !== 'darwin' }
 const home = join(root, 'home "q"')
 const relay = join(home, 'relay')
 const run = join(root, 'run')
+const app = join(run, 'app')
 const box = join(run, 'box')
-for (const folder of [join(relay, 'relay'), box]) mkdirSync(folder, { recursive: true })
-for (const file of [join(home, 'secret'), join(relay, 'HANDOFF.md'), join(relay, 'relay', 'cli.py'), join(run, 'own'), join(root, 'other-app')]) writeFileSync(file, 'text')
-const profileFor = (port, more) => sandboxProfile({ home, write: [box], read: [run, join(relay, 'relay')], list: [relay], port, ...more })
+for (const folder of [relay, app, join(run, 'practice'), box]) mkdirSync(folder, { recursive: true })
+for (const file of [join(home, 'secret'), join(relay, 'HANDOFF.md'), join(app, 'own'), join(run, 'practice', 'tokens.json'), join(root, 'other-app')]) writeFileSync(file, 'text')
+const profileFor = (port, more) => sandboxProfile({ home, write: [box], read: [app], port, ...more })
 const runs = (profile, ...command) => spawnSync('/usr/bin/sandbox-exec', ['-p', profile, ...command], { timeout: 10000, cwd: box }).status === 0
 const listen = async () => {
   const server = createServer(socket => socket.end())
@@ -29,13 +30,11 @@ const listen = async () => {
 
 test('a page reads and writes its own folder only', mac, () => {
   const allowed = (...command) => runs(profileFor(9), ...command)
-  assert.equal(allowed('/bin/cat', join(run, 'own')), true)
-  assert.equal(allowed('/bin/cat', join(relay, 'relay', 'cli.py')), true)
-  assert.equal(allowed('/bin/ls', relay), true) // Python looks for its modules there
+  assert.equal(allowed('/bin/cat', join(app, 'own')), true)
   assert.equal(allowed('/usr/bin/touch', join(box, 'new')), true)
-  for (const hidden of [join(home, 'secret'), join(relay, 'HANDOFF.md'), join(root, 'other-app')]) assert.equal(allowed('/bin/cat', hidden), false, hidden)
+  for (const hidden of [join(home, 'secret'), join(relay, 'HANDOFF.md'), join(run, 'practice', 'tokens.json'), join(root, 'other-app')]) assert.equal(allowed('/bin/cat', hidden), false, hidden)
   for (const folder of ['/private/tmp', '/private/var/tmp', '/Users']) assert.equal(allowed('/bin/ls', folder), false, folder)
-  for (const kept of [join(run, 'own'), join(run, 'new'), join(relay, 'relay', 'cli.py'), join(root, 'other-app')]) assert.equal(allowed('/usr/bin/touch', kept), false, kept)
+  for (const kept of [join(app, 'own'), join(run, 'new'), join(relay, 'HANDOFF.md'), join(root, 'other-app')]) assert.equal(allowed('/usr/bin/touch', kept), false, kept)
   assert.equal(allowed('/bin/mv', box, join(run, 'moved')), false)
 })
 
@@ -65,7 +64,14 @@ test('a page cannot open or signal other programs, or read their settings and ke
   assert.equal(allowed('/bin/kill', '-0', String(other.pid)), false)
 })
 
-test('a page cannot type into your terminal, and has terminals of its own', mac, () => {
+test('a page cannot start another program', mac, () => {
+  const profile = profileFor(9, { only: '/bin/echo' })
+  assert.equal(runs(profile, '/bin/echo'), true)
+  for (const command of ['/bin/sh', '/bin/launchctl', '/usr/bin/osascript']) assert.equal(runs(profile, command), false, command)
+  assert.equal(runs(profileFor(9, { only: '/bin/sh' }), '/bin/sh', '-c', '/bin/echo'), false)
+})
+
+test('a page cannot type into your terminal', mac, () => {
   // Inside a terminal (script makes one), as start.js runs: a program in the sandbox tries to reach that terminal.
   const probe = join(root, 'probe.mjs')
   writeFileSync(probe, `
@@ -74,10 +80,10 @@ test('a page cannot type into your terminal, and has terminals of its own', mac,
     import { boxed } from ${JSON.stringify(new URL('../sandbox.js', import.meta.url).href)}
     const terminal = spawnSync('/usr/bin/tty', { stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8' }).stdout.trim()
     const child = new Processes().start(...boxed(${JSON.stringify(profileFor(9))}, ['/bin/sh', '-c',
-      '[ -c "$0" ] && echo found; (: < /dev/tty) 2>&- && echo CONTROLS; (: > "$0") 2>&- && echo WRITES; (: < "$0") 2>&- && echo READS; /usr/bin/script -q /dev/null /bin/echo own-terminal', terminal]), { cwd: ${JSON.stringify(box)} })
+      '[ -c "$0" ] && echo found; (: < /dev/tty) 2>&- && echo CONTROLS; (: > "$0") 2>&- && echo WRITES; (: < "$0") 2>&- && echo READS; echo ended', terminal]), { cwd: ${JSON.stringify(box)} })
     child.stdout.on('data', data => process.stdout.write('got ' + data))`)
   const { stdout } = spawnSync('/usr/bin/script', ['-q', '/dev/null', process.execPath, probe], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 10000 })
   assert.match(stdout, /found/)
-  assert.match(stdout, /own-terminal/)
+  assert.match(stdout, /ended/)
   assert.doesNotMatch(stdout, /CONTROLS|WRITES|READS/)
 })

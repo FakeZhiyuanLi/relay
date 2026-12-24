@@ -855,18 +855,20 @@ differ from the config it is given. `relay serve` resumes the latest run unless 
 
 ## HTTP API
 
-Every request carries `Authorization: Bearer <token>`.
+Every request carries `Authorization: Bearer <token>`. The approval app has its own token (`app`): it reads `/state` and
+`/messages` as the console does, approves and answers, and nothing else.
 
 | Request | Who | Answer |
 | --- | --- | --- |
 | `POST /messages` | agent, person | `{"accepted": bool, "message": {...}, "derived": [...]}`; HTTP 400 if malformed |
 | `GET /messages?after=ID&wait=S` | any | Messages after ID visible to the caller, waiting up to S seconds (max 30) for one |
-| `GET /state` | any | The derived state: phases, leases, version, approval, open slot, survey facts, `allow_reboot`, pinned starts; each open help's `decisions`, when it takes one; for the person and the console `results`, each machine's result as the report words it (`report.RESULTS`); `down_spans` (each machine's down and back times by the hub's clock); and `tool.applied_in_slot`, built from action records, not from the log of messages |
-| `GET /facts/<machine>` | any | LabMon facts for the machine, cached |
+| `GET /state` | any | The derived state: phases, leases, version, approval, open slot, survey facts, `allow_reboot`, pinned starts; each open help's `decisions`, when it takes one; for the person, the console and the app `results`, each machine's result as the report words it (`report.RESULTS`); `down_spans` (each machine's down and back times by the hub's clock); and `tool.applied_in_slot`, built from action records, not from the log of messages |
+| `GET /facts/<machine>` | any but the app | LabMon facts for the machine, cached |
 | `POST /model` | agent | A queued chat completion; agents in a change, and their checkers, go first. One call per agent at a time (429); a call that waits longer than `timeout_s` gets 503 |
 | `POST /actions` | agent | Records one of the agent's own actions (list, apply, reboot, rollback, check) and its result |
-| `GET /actions` | any | The caller's action records (the person and the console see all) |
-| `POST /approve` | person | `{"version": N}`, optional `"allow_reboot": [machines]`; posts `approved` (HTTP 400 for a name that is not a machine) |
+| `GET /actions` | any but the app | The caller's action records (the person and the console see all) |
+| `POST /approve` | person, app | `{"version": N}`, optional `"allow_reboot": [machines]`; posts `approved` (HTTP 400 for a name that is not a machine). `"run"` names the run it is for, which the app must give: HTTP 409 when the hub serves another |
+| `POST /answer` | person, app | `{"help": ID, "body": "..."}`, optional `"decision"` and `"allow_reboot": true`; posts `answer`. `"run"` as for `/approve` |
 | `GET /events` | console, person | Server-sent events, one per logged message (at most 8 streams) |
 | `GET /report` | console, person | The run's report page (static HTML, no scripts) |
 | `GET /console` | none | The live console; it reads the token from the URL fragment (`#token=`), which never reaches the server |

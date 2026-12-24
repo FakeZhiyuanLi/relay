@@ -6,18 +6,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, beforeEach, test } from 'node:test'
 
-const TOKEN = 'console-token-0123456789'
+const TOKEN = 'app-token-0123456789'
 const home = mkdtempSync(join(tmpdir(), 'relay-approve-'))
 process.env.HOME = home
 const { default: app } = await import('../server.js')
 
 const file = join(home, '.config/relay/approve-app.json')
 const seen = []
-let state, messages, port
-const hub = createServer((request, response) => {
-  seen.push({ method: request.method, url: request.url })
+let state, messages, port, answerWith
+const hub = createServer(async (request, response) => {
+  let body = ''
+  for await (const part of request) body += part
+  if (request.method === 'POST') seen.push([request.url, JSON.parse(body)])
   const send = (code, body) => { response.writeHead(code, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(body)) }
   if (request.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: 'no' })
+  if (request.method === 'POST') return answerWith ? send(...answerWith) : send(200, { accepted: true })
   if (request.url === '/state') return send(200, state)
   const from = Number(new URL(request.url, 'http://hub').searchParams.get('after'))
   send(200, { messages: messages.filter(m => m.id > from).slice(0, 500) })
@@ -25,7 +28,7 @@ const hub = createServer((request, response) => {
 
 const settings = changes => {
   mkdirSync(join(home, '.config/relay'), { recursive: true })
-  writeFileSync(file, JSON.stringify({ hub: `http://127.0.0.1:${port}`, token: TOKEN, ssh: 'hubhost', dir: '/r', config: '/r/relay.toml', ...changes }))
+  writeFileSync(file, JSON.stringify({ hub: `http://127.0.0.1:${port}`, token: TOKEN, ...changes }))
   chmodSync(file, 0o600)
 }
 const call = async (path, body) => {
@@ -37,6 +40,7 @@ before(() => new Promise(resolve => hub.listen(0, '127.0.0.1', () => { port = hu
 after(() => { hub.close(); rmSync(home, { recursive: true, force: true }) })
 beforeEach(() => {
   seen.length = 0
+  answerWith = null
   state = { run: 'day-1', version: 5, approve_requested: 5, approved: null, stopped: false, phases: { rack2: 'pending' },
     schedule: [{ slot: 1, machine: 'rack2' }], reboot_blocked: ['rack2'], allow_reboot: [], helps: [] }
   messages = [{ id: 4, type: 'approve_request', data: { version: 5, machines: { rack2: { updates: 3, guests: ['env-a'] } } } }]
@@ -47,26 +51,35 @@ test('a blocked restart is offered, and allowed only when ticked', async () => {
   const { body } = await call('/api/view')
   assert.equal(body.slots[0].blocked, true)
   assert.deepEqual(body.slots[0].guests, ['env-a'])
-  const plain = await call('/api/approve', { run: 'day-1', version: 5, allowReboot: [] })
-  assert.equal(plain.body.command, "ssh hubhost 'cd /r && python3 -m relay --config /r/relay.toml approve 5 --run day-1'")
-  const ticked = await call('/api/approve', { run: 'day-1', version: 5, allowReboot: ['rack2'] })
-  assert.match(ticked.body.command, /approve 5 --allow-reboot rack2 --run day-1'$/)
+  await call('/api/approve', { run: 'day-1', version: 5, allowReboot: [] })
+  await call('/api/approve', { run: 'day-1', version: 5, allowReboot: ['rack2'] })
+  assert.deepEqual(seen, [['/approve', { run: 'day-1', version: 5 }], ['/approve', { run: 'day-1', version: 5, allow_reboot: ['rack2'] }]])
 })
 
-test('a page that shows an old plan or an old run gets no command', async () => {
+test('a page that shows an old plan or an old run sends nothing', async () => {
   state.version = 6 // replaced after the request: the hub would refuse 5
   assert.equal((await call('/api/approve', { run: 'day-1', version: 5 })).status, 409)
   state.approve_requested = 6
   assert.equal((await call('/api/approve', { run: 'day-1', version: 5 })).status, 409)
   state.run = 'day-2'
   assert.equal((await call('/api/approve', { run: 'day-1', version: 6 })).status, 409)
+  assert.deepEqual(seen, [])
 })
 
-test('the backend only reads the hub, and the page never sees the token', async () => {
-  const answers = [await call('/api/view'), await call('/api/approve', { run: 'day-1', version: 5 })]
-  assert.ok(seen.length > 0)
-  assert.ok(seen.every(r => r.method === 'GET'))
-  assert.ok(!JSON.stringify(answers).includes(TOKEN))
+test('looking sends nothing, and the page never sees the token', async () => {
+  const look = await call('/api/view')
+  assert.deepEqual(seen, [])
+  assert.ok(!JSON.stringify([look, await call('/api/approve', { run: 'day-1', version: 5 })]).includes(TOKEN))
+})
+
+test('an answer goes to the hub, and a refusal comes back with its reason', async () => {
+  state.helps = [{ id: 7, reason: 'overdue', machine: 'rack2', decisions: ['wait', 'skip'] }]
+  assert.deepEqual(await call('/api/answer', { run: 'day-1', help: 7, decision: 'skip' }), { status: 200, body: { sent: true } })
+  assert.deepEqual(seen, [['/answer', { run: 'day-1', help: 7, body: 'The person decided: skip.', decision: 'skip' }]])
+  answerWith = [409, { accepted: false, message: { type: 'refused', body: 'too late' } }]
+  assert.match((await call('/api/answer', { run: 'day-1', help: 7, decision: 'skip' })).body.error, /too late/)
+  answerWith = [403, { error: 'read-only' }] // a settings file from an older relay
+  assert.match((await call('/api/answer', { run: 'day-1', help: 7, decision: 'skip' })).body.error, /Write the file again/)
 })
 
 test('a new run starts with a clean view', async () => {

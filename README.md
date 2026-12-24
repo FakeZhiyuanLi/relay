@@ -24,7 +24,7 @@ for the protocol and the rules.
 | Model server | ms1 | [oMLX](https://github.com/jundot/omlx) serving Qwen4-35B-A3B (oQ3e) behind an OpenAI-compatible endpoint. Only the hub calls it |
 | relay agent (`relay agent --machine NAME`) | Each machine | The agent loop: one schema-checked action per model turn, through an allowlist |
 | relay-priv | Each Linux machine, owned by root | The only way an agent gets root: `list`, `stage`, `apply`, `rollback`, `reboot`, `status`, `done`, each allowed by one exact sudoers line. It stages verified copies of the installed versions before it changes anything ([docs/RELAY-PRIV.md](docs/RELAY-PRIV.md)). On ms1 (macOS) the person installs the updates and restarts |
-| [Approval app](apps/README.md) | The person's Mac | Shows the plan and the open questions, and types the matching `relay` command into [Tabby](https://github.com/FakeZhiyuanLi/tabby-acde). Nothing runs until the person presses Enter. Built with 0x00 Community's [acdev](https://github.com/0x00-Community/acdev). Tried on practice days only so far |
+| [Approval app](apps/README.md) | The person's Mac | Shows the plan and the open questions, and sends the person's approval and answers to the hub, each after a second click. Built with 0x00 Community's [acdev](https://github.com/0x00-Community/acdev). Tried on practice days only so far |
 
 [LabMon](https://github.com/FakeZhiyuanLi/LabMon) is not changed. relay reads it through its `labmon`
 command. One LabMon note per run is planned; until relay writes it, the person adds it.

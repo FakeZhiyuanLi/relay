@@ -9,8 +9,6 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { addTabby } from './desktop/tabby.js'
-import * as changes from './desktop/tabby-j8.js'
 import { plainLine, Processes, show } from './processes.js'
 import { boxed, sandboxProfile } from './sandbox.js'
 
@@ -33,13 +31,13 @@ function listening (day) {
   })
 }
 
-export async function runOnJ8 ({ acdev: given, tabby, scenario, headless }) {
+export async function runOnJ8 ({ acdev: given, scenario, headless }) {
   if (process.platform !== 'darwin') throw new Error('the j8 build runs on macOS only, in its sandbox')
   if (!existsSync(given)) throw new Error(`${given} does not exist`)
   if (!existsSync(join(relay, 'relay', 'practice.py'))) throw new Error(`${relay} is not a copy of relay: the practice day runs from it`)
   const acdev = realpathSync(given)
   const run = realpathSync(mkdtempSync(join(tmpdir(), 'relay-j8-')))
-  const [app, appOut, desktop, desktopOut, practice, box] = ['app', 'app-out', 'desktop', 'desktop-out', 'practice', 'box'].map(part => join(run, part))
+  const [app, appOut, practice, box] = ['app', 'app-out', 'practice', 'box'].map(part => join(run, part))
   for (const folder of [app, join(box, 'home'), join(box, 'tmp')]) mkdirSync(folder, { recursive: true, mode: 0o700 })
 
   const processes = new Processes()
@@ -48,18 +46,16 @@ export async function runOnJ8 ({ acdev: given, tabby, scenario, headless }) {
   try {
     const port = await freePort()
     const devtools = process.env.RELAY_J8_DEVTOOLS === '1'
-    const profile = write => sandboxProfile({
-      home: realpathSync(homedir()), write, read: [run, acdev, join(relay, 'relay')], list: [relay], port, devtools })
-    // The real Python, as /usr/bin/python3 is only a pointer to it that wants to write in your temporary folder.
-    const python = execFileSync('/usr/bin/python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim()
+    // Not the practice day's folder: it holds the tokens of the agents and the person.
+    const limits = { home: realpathSync(homedir()), read: [appOut, acdev], port, devtools }
     const env = {
-      HOME: join(box, 'home'), TMPDIR: join(box, 'tmp'), PATH: `${dirname(python)}:/usr/bin:/bin:/usr/sbin:/sbin`,
-      LANG: 'en_US.UTF-8', ACDEV_NO_UPDATE_CHECK: '1', ACDE_PATH: appOut,
+      HOME: join(box, 'home'), TMPDIR: join(box, 'tmp'), PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      LANG: 'en_US.UTF-8', ACDEV_NO_UPDATE_CHECK: '1',
       ...(headless ? { ACDE_HEADLESS: '1' } : {}), ...(devtools ? { ACDE_DEV: join(box, 'dev.sock') } : {})
     }
     /** For the builds: nothing of a page runs yet, so these may write the whole folder. */
     const build = async (...args) => {
-      const child = processes.start(...boxed(profile([run]), [acdev, ...args]), { cwd: box, env })
+      const child = processes.start(...boxed(sandboxProfile({ ...limits, write: [run] }), [acdev, ...args]), { cwd: box, env })
       let output = ''
       for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { output += data })
       const code = await child.ended
@@ -75,10 +71,7 @@ export async function runOnJ8 ({ acdev: given, tabby, scenario, headless }) {
     cpSync(join(here, 'approve', 'j8', 'acde.config.jsonc'), join(app, 'acde.config.jsonc'))
     cpSync(join(here, 'approve', 'j8', 'api.js'), join(app, 'web', 'src', 'api.js'))
     writeFileSync(join(app, 'package.json'), '{ "name": "relay-approve", "private": true, "type": "module" }\n')
-    // The build must not pick up anything beside the desktop's own files.
-    for (const part of ['acde.config.jsonc', 'index.html', 'package.json', 'src']) cpSync(join(here, 'desktop', part), join(desktop, part), { recursive: true })
-    await Promise.all([build('build', app, '--web-root', 'web', '--out', appOut), build('build', desktop, '--out', desktopOut)])
-    addTabby(tabby, desktopOut, changes)
+    await build('build', app, '--web-root', 'web', '--out', appOut)
 
     const day = processes.start('python3', ['-u', '-m', 'relay', 'practice', '--scenario', scenario, '--listen', `127.0.0.1:${port}`,
       '--dir', practice, '--page-origin', PAGE_ORIGIN], { cwd: relay })
@@ -87,13 +80,13 @@ export async function runOnJ8 ({ acdev: given, tabby, scenario, headless }) {
       { cwd: relay, stdio: ['ignore', 'ignore', 'inherit'] })
     if (devtools) console.log(`relay apps: acdev's debugger is on, at ${env.ACDE_DEV}`)
     console.log(`relay apps: running on ${version}, whose pages run on j8. Close the window to end the practice day.`)
-    const session = processes.start(...boxed(profile([box]), [acdev, 'runtime', 'desktop', desktopOut]), { cwd: box, env })
+    const session = processes.start(...boxed(sandboxProfile({ ...limits, write: [box], only: acdev }), [acdev, 'runtime', 'app', appOut]), { cwd: box, env })
     show(session)
     day.ended.then(processes.stop)
     return await session.ended
   } finally {
     await processes.end()
     // Not `box`: a program the page left behind could still be swapping its folders. macOS clears it within days.
-    for (const folder of [app, appOut, desktop, desktopOut, practice]) rmSync(folder, { recursive: true, force: true })
+    for (const folder of [app, appOut, practice]) rmSync(folder, { recursive: true, force: true })
   }
 }

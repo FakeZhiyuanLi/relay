@@ -1,7 +1,8 @@
 // The macOS sandbox the j8 build runs in (see j8.js). macOS only.
 
 // The system services a window with text needs. A page reaches none of the others: clipboard, keychain, preferences,
-// Spotlight, screenshots. Without the last two the window opens but cannot come to the front, so nobody can type in it.
+// Spotlight, screenshots. Without the com.apple.system ones the window takes seconds longer to open; without the last two
+// it cannot come to the front, so nobody can type in it.
 const SERVICES = [
   'com.apple.CARenderServer', 'com.apple.FontObjectsServer', 'com.apple.fonts', 'com.apple.logd',
   'com.apple.system.notification_center', 'com.apple.system.opendirectoryd.libinfo',
@@ -10,21 +11,21 @@ const SERVICES = [
 ]
 
 /** The profile. `write` are the only folders it may write, `read` what it may read of the personal files (a folder with
- * all in it), and `list` the folders it may only list. `port` is the one it may connect to. `devtools` also lets it
- * listen, for acdev's debugger.
+ * all in it). `port` is the one it may connect to, and `only` the one program it may start (any, without it). `devtools`
+ * also lets it listen, for acdev's debugger.
  * Later rules win, but only for the same operation: file-read-data beats file-read*, so use the same names throughout.
  * It is a second line of defence, not a guarantee. */
-export function sandboxProfile ({ home, write, read, list = [], port, devtools = false }) {
-  const paths = (kind, list) => list.map(path => `(${kind} ${JSON.stringify(path)})`).join(' ')
+export function sandboxProfile ({ home, write, read, port, only, devtools = false }) {
+  const paths = (kind, all) => all.map(path => `(${kind} ${JSON.stringify(path)})`).join(' ')
   return `(version 1)
 (allow default)
 (deny file-write* (subpath "/"))
-(allow file-write* (literal "/dev/null") (literal "/dev/ptmx") ${paths('subpath', write)})
+(allow file-write* (literal "/dev/null") ${paths('subpath', write)})
 (deny file-read-data ${paths('subpath', [home, '/Users', '/Volumes', '/private/tmp', '/private/var/tmp', '/private/var/folders'])})
-(allow file-read-data ${paths('subpath', [...read, ...write])} ${paths('literal', list)})
-; Only the terminals it opened itself. In yours it could type a command, to run outside the sandbox.
+(allow file-read-data ${paths('subpath', [...read, ...write])})
+; No terminal: in yours it could type a command, to run outside the sandbox.
 (deny file-read-data file-write* file-ioctl (regex #"^/dev/tty"))
-(allow file-read-data file-write* file-ioctl (literal "/dev/tty") (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
+${only ? `(deny process-exec*)\n(allow process-exec* (literal ${JSON.stringify(only)}))\n; Nor load native code it wrote itself, into another copy of that program.\n(deny file-map-executable ${paths('subpath', write)})` : ''}
 (deny network*)
 (allow network-outbound (remote tcp "localhost:${port}"))
 ${devtools ? `(allow network-bind network-inbound (local tcp "localhost:*") ${paths('subpath', write)})\n(allow network-outbound ${paths('subpath', write)})` : ''}

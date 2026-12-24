@@ -98,7 +98,7 @@ export function buildView (state, messages) {
     attention: slots.filter(s => s.progress.kind === 'bad').map(s => s.machine),
     warnings: request?.data?.warnings ?? [],
     services: Object.entries(state.services ?? {}).map(([name, s]) => ({ name, home: s.home, host: s.host })),
-    helps: (state.helps ?? []).map(h => ({
+    helps: (state.stopped ? [] : state.helps ?? []).map(h => ({
       id: h.id,
       machine: h.machine ?? null,
       from: helps.get(h.id)?.from ?? null,

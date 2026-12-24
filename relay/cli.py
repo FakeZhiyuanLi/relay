@@ -29,7 +29,14 @@ def _split_listen(listen: str) -> tuple:
 
 def _tokens_raw(path: str) -> Dict[str, Any]:
     with open(expand(path), "r", encoding="utf-8") as f:
-        return json.load(f)
+        try:
+            raw = json.load(f)
+        except ValueError:
+            raw = None
+    if not isinstance(raw, dict) or not isinstance(raw.get("agents"), dict) or not raw.get("person"):
+        raise SystemExit(f"relay: {path} is not a complete tokens file; `relay tokens --force` writes new tokens for "
+                         "everyone")
+    return raw
 
 
 def _client(args: argparse.Namespace, who: str) -> HubClient:
@@ -87,15 +94,16 @@ def cmd_practice(args: argparse.Namespace) -> int:
 
 
 def cmd_app_config(args: argparse.Namespace) -> int:
-    """Write what the approval app (apps/approve) needs to follow this hub: its address, the read-only console token,
-    and where `relay approve` runs. The person's token is not in it, so the app cannot approve by itself."""
+    """Write what the approval app (apps/approve) needs: the hub's address and the app's own token, which can read,
+    approve and answer, and nothing else."""
     from .practice import write_private
 
     cfg = load(args.config)
     host, port = _split_listen(cfg.hub.listen)
-    app = {"hub": args.hub or f"http://{host}:{port}", "token": _tokens_raw(cfg.hub.tokens)["console"], "ssh": args.ssh,
-           "dir": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-           "config": os.path.abspath(expand(args.config))}
+    token = _tokens_raw(cfg.hub.tokens).get("app")
+    if not token:
+        raise SystemExit("relay: the tokens file has no token for the app yet: run `relay tokens`, then restart the hub")
+    app = {"hub": args.hub or f"http://{host}:{port}", "token": token}
     path = expand(args.out)
     write_private(path, json.dumps(app, indent=2) + "\n")
     print(f"wrote {path} (mode 0600): copy it to ~/.config/relay/approve-app.json on the machine with the app")
@@ -112,29 +120,26 @@ def pick_run(store: Store, named: Optional[str], new: bool) -> str:
 
 
 def cmd_tokens(args: argparse.Namespace) -> int:
+    from .practice import write_private
+
     cfg = load(args.config)
     path = expand(cfg.hub.tokens)
     if os.path.exists(path) and not args.force:
-        print(f"{path} exists; pass --force to replace it", file=sys.stderr)
-        return 1
+        raw = _tokens_raw(path)
+        if raw.get("app"):
+            print(f"{path} exists; pass --force to replace it", file=sys.stderr)
+            return 1
+        raw["app"] = secrets.token_urlsafe(24)  # a file from before the app had its own
+        write_private(path, json.dumps(raw, indent=2))
+        print(f"added the approval app's token to {path}; the others stay. Restart the hub so that it takes it")
+        return 0
     raw = {
         "agents": {m: secrets.token_urlsafe(24) for m in cfg.names},
-        "person": secrets.token_urlsafe(24),
-        "console": secrets.token_urlsafe(24),
+        **{who: secrets.token_urlsafe(24) for who in ("person", "console", "app")},
     }
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(raw, f, indent=2)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
-    print(f"wrote {path} (mode 0600) with tokens for {', '.join(cfg.names)}, the person and the console")
+    write_private(path, json.dumps(raw, indent=2))
+    print(f"wrote {path} (mode 0600) with tokens for {', '.join(cfg.names)}, the person, the console and the approval app")
     return 0
 
 
@@ -694,8 +699,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--db", help="SQLite file (default: [hub] db)")
     s.set_defaults(func=cmd_serve)
 
-    s = sub.add_parser("tokens", help="create the tokens file")
-    s.add_argument("--force", action="store_true")
+    s = sub.add_parser("tokens", help="create the tokens file, or add the approval app's token to an older one")
+    s.add_argument("--force", action="store_true", help="replace every token: each agent then needs its new one")
     s.set_defaults(func=cmd_tokens)
 
     s = sub.add_parser("status", help="show the run's state")
@@ -755,9 +760,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--progress", action="store_true", help="print each round's phases to stderr")
     s.set_defaults(func=cmd_sim)
 
-    s = sub.add_parser("app-config", help="write the approval app's settings (with the read-only console token)")
+    s = sub.add_parser("app-config", help="write the approval app's settings (with its own token)")
     s.add_argument("--out", required=True, metavar="FILE", help="where to write them (mode 0600)")
-    s.add_argument("--ssh", default="", metavar="HOST", help="the hub machine's SSH name, when the app runs elsewhere")
     s.set_defaults(func=cmd_app_config)
 
     s = sub.add_parser("practice", help="a simulated patch day that waits for your approval and answers")
@@ -765,7 +769,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--listen", default="127.0.0.1:8191", help="host:port of the practice hub (default: %(default)s)")
     s.add_argument("--dir", default="~/.local/state/relay/practice", help="its config, tokens and log (default: %(default)s)")
     s.add_argument("--pace", type=float, default=0.3, help="real seconds per simulated round (default: %(default)s)")
-    s.add_argument("--page-origin", metavar="ORIGIN", help="let pages of this origin read the day (apps/j8.js uses it)")
+    s.add_argument("--page-origin", metavar="ORIGIN", help="let pages of this origin use the day's hub (apps/j8.js uses it)")
     s.set_defaults(func=cmd_practice)
 
     s = sub.add_parser("agent", help="run one machine's agent against the hub", epilog=AGENT_EPILOG,

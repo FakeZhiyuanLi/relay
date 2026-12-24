@@ -11,7 +11,6 @@ tokens.json
 *.sqlite3-*
 node_modules/
 approve-app.json
-apps/desktop/out/
 apps/*/.acde/
 apps/*/.acde.next/
 apps/*/acde.config.schema.json

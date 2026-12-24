@@ -1,15 +1,17 @@
 // The page. Everything the hub or a model wrote goes in as text, never as HTML.
-import { open } from 'acde:open'
-
 import * as api from './api.js'
 
 const REFRESH_MS = 1500
+const YES_AFTER_MS = 600 // so that the second half of a double click never says yes
 const byId = id => document.getElementById(id)
 const DECISIONS = { wait: 'Wait longer', skip: 'Skip for today', down: 'Let its services go down' }
 
 let view = null
 let drawnPlan = ''
 let noteHelp = null // the question the note is about
+let asking = null // what waits for the person's yes: { kind, body, ready }
+let sending = false
+let connected = false
 const helpCards = new Map() // help id -> its card, kept while it is open so a half-typed answer survives
 const allowed = new Set() // machines whose reboot the person ticked, for the version on screen
 
@@ -44,19 +46,56 @@ function rehearsal () {
   return `Dry run on ${dry.join(', ')}. ${real.length ? `Real on ${real.join(', ')}. ` : ''}`
 }
 
-/** Gets the command, then has Tabby type it. Tabby never presses Enter. */
-async function stage (kind, body, title) {
-  setNote('Opening Tabby…', body.help)
+/** Asks for a yes first. `body` keeps what was on screen then, so a yes never covers a newer plan. */
+function ask (kind, body, question, yes) {
+  if (sending) return
+  setNote(question, body.help)
+  const mine = asking = { kind, body: { run: view.run, ...body }, ready: false }
+  setTimeout(() => { mine.ready = true; drawFooter() }, YES_AFTER_MS)
+  byId('yes').textContent = yes
+  drawFooter()
+  byId('no').focus() // so that a held Enter changes nothing
+}
+
+async function send (kind, body) {
+  const { status } = view
+  sending = true
+  setNote('Sending…', body.help)
   try {
-    const command = await api.command(kind, { run: view.run, ...body })
-    await open('tabby', { kind: 'run', command, title })
-    setNote('Sent to Tabby. Read the command there, then press Enter to go ahead. If it is not there, press the button again.', body.help)
+    await api.send(kind, body)
+    setNote(view.status === status ? 'Sent.' : '', body.help)
   } catch (error) {
-    setNote(`Not sent: ${error.message}`, body.help)
+    setNote(error.unsure
+      ? 'It is not certain that this arrived. Wait until this window is up to date and look, before you try again.'
+      : `Not done: ${error.message}`, body.help)
+  } finally {
+    sending = false
+    drawFooter()
   }
 }
 
-function setNote (text, help = null) { noteHelp = help; byId('note').textContent = text }
+/** Shows a note, which also takes back an open question to the person. */
+function setNote (text, help = null) {
+  asking = null
+  noteHelp = help
+  byId('note').textContent = text
+  drawFooter()
+}
+
+function drawFooter () {
+  byId('note').className = asking ? 'asking' : ''
+  byId('yes').hidden = byId('no').hidden = !asking
+  byId('approve').hidden = asking !== null || view?.status !== 'approve'
+  byId('approve').disabled = sending || !connected
+  byId('yes').disabled = !connected || !asking?.ready
+  byId('footer').hidden = !view || (view.status !== 'approve' && view.helps.length === 0)
+}
+
+function askApproval () {
+  const machines = [...allowed]
+  const restarts = machines.length ? ` This also lets ${machines.join(' and ')} restart with containers running.` : ''
+  ask('approve', { version: view.version, allowReboot: machines }, `Approve plan ${view.version}? ${rehearsal() || 'The updates then start in this order.'}${restarts}`, 'Yes, approve')
+}
 
 function slotCard (slot) {
   const card = el('div', 'card slot')
@@ -74,7 +113,7 @@ function slotCard (slot) {
     const box = el('input')
     box.type = 'checkbox'
     box.checked = allowed.has(slot.machine)
-    box.addEventListener('change', () => { box.checked ? allowed.add(slot.machine) : allowed.delete(slot.machine) })
+    box.addEventListener('change', () => { box.checked ? allowed.add(slot.machine) : allowed.delete(slot.machine); if (asking?.kind === 'approve') setNote('') })
     label.append(box, ` Allow it to restart while ${slot.guests.join(', ') || 'its containers'} ${slot.guests.length === 1 ? 'is' : 'are'} running`)
     facts.append(el('div', 'warn', 'It will not update unless you allow this:'), label)
   }
@@ -90,20 +129,35 @@ function helpCard (help) {
   card.append(el('h2', '', `Question ${help.id}${help.from ? ` from ${help.from === 'channel' ? 'the hub' : help.from}` : ''}`), el('p', 'body', help.body))
   const choices = el('div', 'choices')
   const input = help.decisions.length ? null : el('input')
-  const send = (label, extra) => {
+  // The machine too: cards move up when a question closes, so a click can land on another card than intended.
+  const confirm = (body, question, yes = 'Yes, send') =>
+    ask('answer', { help: help.id, ...body }, `Question ${help.id}${help.machine ? `, ${help.machine}` : ''}: ${question}`, yes)
+  const choice = (label, clicked) => {
     const button = el('button', '', label)
     button.type = 'button'
-    button.addEventListener('click', () => stage('answer', { help: help.id, ...extra() }, `relay: answer ${help.id}`))
+    button.addEventListener('click', clicked)
     choices.append(button)
   }
-  for (const decision of help.decisions) send(DECISIONS[decision] ?? decision, () => ({ decision }))
-  if (help.reboot) send('Allow the restart', () => ({ allowReboot: true, text: input.value }))
+  for (const decision of help.decisions) {
+    const label = DECISIONS[decision] ?? decision
+    choice(label, () => confirm({ decision }, `${label}?`))
+  }
+  if (help.reboot) {
+    choice('Allow the restart', () => {
+      const text = input.value.trim()
+      confirm({ allowReboot: true, text }, `allow the restart with its containers running${text && `, and say “${text}”`}?`, 'Yes, allow it')
+    })
+  }
   if (input) {
     input.type = 'text'
     input.maxLength = 500
     input.setAttribute('aria-label', `Your answer to question ${help.id}`)
     choices.prepend(input)
-    send('Answer in Tabby', () => ({ text: input.value }))
+    choice('Answer…', () => {
+      const text = input.value.trim()
+      if (text) confirm({ text }, `send “${text}”?${help.reboot ? ' This does not allow the restart.' : ''}`)
+      else if (!sending) { setNote('Write an answer first.', help.id); input.focus() }
+    })
   }
   card.append(choices)
   return card
@@ -126,8 +180,7 @@ function draw () {
   byId('title').textContent = title
   byId('summary').textContent = rehearsal() + summary
   drawHelps()
-  byId('review').hidden = view.status !== 'approve'
-  byId('footer').hidden = view.status !== 'approve' && view.helps.length === 0
+  drawFooter()
   const plan = JSON.stringify([view.status, view.version, view.warnings, view.slots, view.services])
   if (plan === drawnPlan) return // leave the focus where it is
   drawnPlan = plan
@@ -142,18 +195,21 @@ async function refresh () {
     if (view && view.run !== next.run) { byId('helps').replaceChildren(); helpCards.clear() }
     if (view && (view.run !== next.run || view.version !== next.version || view.status !== next.status)) { allowed.clear(); drawnPlan = ''; setNote('') }
     view = next
+    connected = true
     draw()
     byId('problem').hidden = true
-    byId('review').disabled = false
   } catch (error) {
+    connected = false
+    drawFooter()
     byId('problem').textContent = error.message
     byId('problem').hidden = false
-    byId('review').disabled = true
     if (!view) byId('title').textContent = 'Not connected to relay'
   } finally {
     setTimeout(refresh, REFRESH_MS)
   }
 }
 
-byId('review').addEventListener('click', () => stage('approve', { version: view.version, allowReboot: [...allowed] }, `relay: approve plan ${view.version}`))
+byId('approve').addEventListener('click', askApproval)
+byId('yes').addEventListener('click', () => { if (asking && !sending) send(asking.kind, asking.body) })
+byId('no').addEventListener('click', () => { setNote(''); byId('approve').focus() })
 refresh()

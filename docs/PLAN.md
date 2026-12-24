@@ -91,8 +91,8 @@ after three rounds comes to me.
 ## Where I step in, and safety
 
 I step in twice by design: to approve the agreed schedule, which includes the vps1 and rack1 reboots, and to
-answer a Help message. I count every intervention. Each agent runs in its own Tabby tab, connected to its
-machine, so a waiting agent shows up as an amber tab.
+answer a Help message. I count every intervention. The approval app (`apps/`) shows both. The first plan was to
+use the Tabby terminal for this.
 
 - **Allowlist:** an agent may only list and apply updates, reboot, check services and roll back, on its own
   machine. No config edits, no data deletion, and nothing on another machine except outside checks.
@@ -113,8 +113,8 @@ missing is the channel they talk on and the agents themselves; that is this repo
    picks up from the log after its machine reboots.
 3. **A model queue on ms1:** one model server shared by five agents, with priorities. It logs tokens per
    second, wait times and failures.
-4. **Agent status in Tabby:** agents tell Tabby directly whether they are working, waiting or done, instead
-   of Tabby reading their screen. This is the first thing to cut if time runs short.
+4. **The approval app:** shows the plan, the progress and the questions, and sends my approval and answers. It
+   took the place of the agent status in Tabby that was planned here.
 
 ## Fixes from the dry run on the real machines (2026-12-17)
 

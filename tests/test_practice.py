@@ -105,6 +105,71 @@ class PracticeTest(unittest.TestCase):
             agent = HubClient(f"http://{d.listen}", json.load(f)["agents"]["rack2"], timeout=5.0)
         self.assertNotIn("results", agent.state())  # what an agent's model sees stays as it was
 
+    def _post(self, client, path, **asked):
+        """(status, the hub's text) of a POST with this client's token."""
+        try:
+            return 200, client._request("POST", path, asked)["message"]["type"]
+        except HubError as e:
+            return e.status, e.message
+
+    def test_the_app_approves_and_answers_and_nothing_else(self):
+        d = self.day("lost-machine")
+        d.wait_until_said("approve schedule version")
+        app = d.client("app")
+        state = app.state()
+        run, version = state["run"], state["approve_requested"]
+        self.assertIn("results", state)
+        self.assertTrue(any(m["type"] == "approve_request" for m in app.messages()["messages"]))
+        for refused in (lambda: app.send("stop"), lambda: app.send("answer", re=1, body="x"), lambda: app.log_action({}),
+                        lambda: app.model({}), app.actions, lambda: app.facts("rack2"),
+                        lambda: app._request("GET", "/report"), lambda: app._request("GET", "/events")):
+            with self.assertRaises(HubError) as e:
+                refused()
+            self.assertEqual(e.exception.status, 403)
+        # Versions and help ids start again in every run: the app must name the run it shows.
+        for asked in ({"version": version}, {"version": version, "run": "practice-old"}):
+            self.assertEqual(self._post(app, "/approve", **asked)[0], 409)
+        self.assertEqual(self._post(d.client("console"), "/approve", run=run, version=version)[0], 403)
+        self.assertEqual(self._post(d.client("console"), "/answer", run=run, help=1, body="x")[0], 403)
+        self.assertIsNone(app.state()["approved"])
+        self.assertEqual(self._post(app, "/approve", run=run, version=version), (200, "approved"))
+        d.wait_until_said("waiting for your answer to help")
+        [help_] = app.state()["helps"]
+        self.assertEqual(self._post(app, "/answer", run="practice-old", help=help_["id"], body="x", decision="skip")[0], 409)
+        for wrong in ({"help": "x", "body": "x"}, {"help": help_["id"], "decision": "skip"},
+                      {"help": help_["id"], "body": "x", "decision": "skip", "text": "y"}):
+            self.assertEqual(self._post(app, "/answer", run=run, **wrong)[0], 400)
+        self.assertEqual(self._post(app, "/answer", run=run, help=help_["id"], body="Skip it.", decision="skip"), (200, "answer"))
+        d.thread.join(LIMIT_S)
+        self.assertEqual([i["kind"] for i in d.result.interventions], ["approve", "answer"])
+
+    def test_a_tokens_file_from_before_the_app_had_its_own_gets_one(self):
+        d = self.day()
+        d.wait_until_said("approve schedule version")
+        config, path = os.path.join(self.dir, "relay.toml"), os.path.join(self.dir, "tokens.json")
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+        del old["app"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(old, f)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "relay tokens"):
+                main(["--config", config, "app-config", "--out", os.path.join(self.dir, "app.json")])
+            self.assertEqual(main(["--config", config, "tokens"]), 0)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            with open(path, encoding="utf-8") as f:
+                new = json.load(f)
+            self.assertEqual(main(["--config", config, "tokens"]), 1)  # now it is complete: only --force replaces it
+        self.assertEqual({k: v for k, v in new.items() if k != "app"}, old)
+        for broken in ("", "[]", "{}"):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(broken)
+            with self.assertRaisesRegex(SystemExit, "not a complete tokens file"):
+                main(["--config", config, "tokens"])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), broken)
+        self.assertGreaterEqual(len(new["app"]), 16)
+
     def _http(self, day, method, path, **headers):
         conn = http.client.HTTPConnection(day.listen, timeout=5.0)
         self.addCleanup(conn.close)
@@ -118,8 +183,8 @@ class PracticeTest(unittest.TestCase):
         day = self.day(page_origin=page)
         day.wait_until_said("waiting for you to approve")
         asked = self._http(day, "OPTIONS", "/state", Origin=page)
-        self.assertEqual((asked.status, asked.headers["Access-Control-Allow-Methods"]), (204, "GET"))
-        self.assertEqual(asked.headers["Access-Control-Allow-Headers"], "Authorization")
+        self.assertEqual((asked.status, asked.headers["Access-Control-Allow-Methods"]), (204, "GET, POST"))
+        self.assertEqual(asked.headers["Access-Control-Allow-Headers"], "Authorization, Content-Type")
         self.assertEqual(self._http(day, "GET", "/state", Origin=page).status, 401)  # a token is still needed
         self.assertEqual(self._http(day, "GET", "/state", Origin=page).headers["Access-Control-Allow-Origin"], page)
         host, port = day.listen.split(":")
@@ -173,18 +238,16 @@ class PracticeTest(unittest.TestCase):
         d.thread.join(LIMIT_S)
         self.assertEqual(d.result.outcome, "done")
 
-    def test_the_apps_settings_hold_the_console_token_only(self):
+    def test_the_apps_settings_hold_its_own_token_only(self):
         d = self.day()
         d.wait_until_said("approve schedule version")
         out = os.path.join(self.dir, "app.json")
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(main(["--config", os.path.join(self.dir, "relay.toml"), "app-config", "--out", out,
-                                   "--ssh", "hubhost"]), 0)
+            self.assertEqual(main(["--config", os.path.join(self.dir, "relay.toml"), "app-config", "--out", out]), 0)
         with open(out, encoding="utf-8") as f, open(os.path.join(self.dir, "tokens.json"), encoding="utf-8") as t:
             text, tokens = f.read(), json.load(t)
-        self.assertEqual(json.loads(text)["token"], tokens["console"])
-        self.assertEqual(json.loads(text)["hub"], f"http://{d.listen}")
-        for secret in [tokens["person"], *tokens["agents"].values()]:
+        self.assertEqual(json.loads(text), {"hub": f"http://{d.listen}", "token": tokens["app"]})
+        for secret in [tokens["person"], tokens["console"], *tokens["agents"].values()]:
             self.assertNotIn(secret, text)
         self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
 
