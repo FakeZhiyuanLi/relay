@@ -10,6 +10,10 @@ const SERVICES = [
   'com.apple.CoreServices.coreservicesd', 'com.apple.coreservices.launchservicesd'
 ]
 
+// The helper programs macOS starts for a window. Without the second, macOS asks for it again without end while the window
+// is in front: thousands of error lines a second, and a full core. Only a visible window shows that, --headless does not.
+const HELPERS = ['com.apple.MTLCompilerService', 'com.apple.ViewBridgeAuxiliary']
+
 /** The profile. `write` are the only folders it may write, `read` what it may read of the personal files (a folder with
  * all in it). `port` is the one it may connect to, and `only` the one program it may start (any, without it). `devtools`
  * also lets it listen, for acdev's debugger.
@@ -33,7 +37,7 @@ ${devtools ? `(allow network-bind network-inbound (local tcp "localhost:*") ${pa
 (deny signal)
 (allow signal (target same-sandbox))
 (deny mach-lookup)
-(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService") ${paths('global-name', SERVICES)})
+(allow mach-lookup ${paths('xpc-service-name', HELPERS)} ${paths('global-name', SERVICES)})
 `
 }
 
