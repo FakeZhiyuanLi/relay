@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { plainLine, Processes, show } from './processes.js'
-import { boxed, sandboxProfile } from './sandbox.js'
+import { ACDEV_SETTINGS, AUTOFILL_SETTING, boxed, sandboxProfile } from './sandbox.js'
 
 const here = dirname(realpathSync(fileURLToPath(import.meta.url)))
 const relay = dirname(here)
@@ -21,6 +21,13 @@ function freePort () {
     const server = createServer().once('error', reject)
     server.listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)) })
   })
+}
+
+/** Whether AutoFill is off for acdev's windows; see AUTOFILL_SETTING. */
+function autofillIsOff () {
+  try {
+    return execFileSync('/usr/bin/defaults', ['read', ACDEV_SETTINGS, AUTOFILL_SETTING], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === '0'
+  } catch { return false }
 }
 
 /** Resolves once the practice day's hub listens. */
@@ -35,6 +42,10 @@ export async function runOnJ8 ({ acdev: given, scenario, headless }) {
   if (process.platform !== 'darwin') throw new Error('the j8 build runs on macOS only, in its sandbox')
   if (!existsSync(given)) throw new Error(`${given} does not exist`)
   if (!existsSync(join(relay, 'relay', 'practice.py'))) throw new Error(`${relay} is not a copy of relay: the practice day runs from it`)
+  if (!headless && !autofillIsOff()) {
+    throw new Error('macOS AutoFill is on for acdev, which floods the terminal with errors in the sandbox. Turn it off once on this Mac:\n' +
+      `  defaults write ${ACDEV_SETTINGS} ${AUTOFILL_SETTING} -bool false`)
+  }
   const acdev = realpathSync(given)
   const run = realpathSync(mkdtempSync(join(tmpdir(), 'relay-j8-')))
   const [app, appOut, practice, box] = ['app', 'app-out', 'practice', 'box'].map(part => join(run, part))

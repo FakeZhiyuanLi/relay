@@ -10,9 +10,12 @@ const SERVICES = [
   'com.apple.CoreServices.coreservicesd', 'com.apple.coreservices.launchservicesd'
 ]
 
-// The helper programs macOS starts for a window. Without the second, macOS asks for it again without end while the window
-// is in front: thousands of error lines a second, and a full core. Only a visible window shows that, --headless does not.
-const HELPERS = ['com.apple.MTLCompilerService', 'com.apple.ViewBridgeAuxiliary']
+/** acdev's name in the macOS settings, and the setting that keeps AutoFill away from its windows. Without that, macOS asks
+ * for its AutoFill helper while the window is in front, and when the sandbox refuses, asks again without end: thousands of
+ * error lines a second, and a full core. The helper reaches passwords and contacts, so it stays refused. The name of the
+ * setting is macOS 27's. */
+export const ACDEV_SETTINGS = 'org.dopame.Acde'
+export const AUTOFILL_SETTING = 'NSAutoFillHeuristicsEnabled'
 
 /** The profile. `write` are the only folders it may write, `read` what it may read of the personal files (a folder with
  * all in it). `port` is the one it may connect to, and `only` the one program it may start (any, without it). `devtools`
@@ -37,7 +40,10 @@ ${devtools ? `(allow network-bind network-inbound (local tcp "localhost:*") ${pa
 (deny signal)
 (allow signal (target same-sandbox))
 (deny mach-lookup)
-(allow mach-lookup ${paths('xpc-service-name', HELPERS)} ${paths('global-name', SERVICES)})
+(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService") ${paths('global-name', SERVICES)})
+; Its own settings, read only. The two services serve everybody's, but keep to these rules.
+(allow user-preference-read (preference-domain "${ACDEV_SETTINGS}"))
+(allow mach-lookup (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.cfprefsd.daemon"))
 `
 }
 

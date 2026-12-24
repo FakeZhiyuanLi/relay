@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
-import { sandboxProfile } from '../sandbox.js'
+import { ACDEV_SETTINGS, sandboxProfile } from '../sandbox.js'
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'relay-j8-test-')))
 after(() => rmSync(root, { recursive: true, force: true }))
@@ -58,10 +58,17 @@ test('a page cannot open or signal other programs, or read their settings and ke
   assert.equal(allowed('/usr/bin/open', '-g', script), false)
   assert.equal(allowed('/bin/launchctl', 'submit', '-l', 'relay.j8.test', '--', '/usr/bin/true'), false)
   assert.equal(allowed('/usr/bin/security', 'list-keychains'), false)
-  assert.equal(allowed('/usr/bin/defaults', 'read', 'com.apple.dock'), false)
+  for (const settings of [['com.apple.dock'], ['com.apple.finder'], ['-g']]) assert.equal(allowed('/usr/bin/defaults', 'read', ...settings), false, settings[0])
+  assert.equal(allowed('/usr/bin/defaults', 'write', ACDEV_SETTINGS, 'relayTest', '1'), false)
   const other = spawn('/bin/sleep', ['30'])
   after(() => other.kill())
   assert.equal(allowed('/bin/kill', '-0', String(other.pid)), false)
+})
+
+// Only where acdev has settings: the test does not change yours.
+const acdevHasSettings = process.platform === 'darwin' && spawnSync('/usr/bin/defaults', ['read', ACDEV_SETTINGS]).status === 0
+test('acdev reads its own settings', { skip: !acdevHasSettings }, () => {
+  assert.equal(runs(profileFor(9), '/usr/bin/defaults', 'read', ACDEV_SETTINGS), true)
 })
 
 test('a page cannot start another program', mac, () => {
