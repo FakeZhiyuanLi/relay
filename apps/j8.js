@@ -68,7 +68,7 @@ export async function runOnJ8 ({ acdev: given, tabby, scenario, headless }) {
       return output.trim()
     }
     const version = await build('--version')
-    if (!version.startsWith('acdev 2.')) throw new Error(`${given} is ${version}; the j8 build needs acdev 2.x (tested with 2.2.1)`)
+    if (!version.startsWith('acdev 2.')) throw new Error(`${given} is ${version}; the j8 build needs acdev 2.x (tested with 2.2.1 and 2.2.2)`)
 
     // The app: the same page and logic, with j8/api.js in place of the backend.
     for (const part of ['index.html', 'icon.svg', 'lib', 'src']) cpSync(join(here, 'approve', part), join(app, 'web', part), { recursive: true })

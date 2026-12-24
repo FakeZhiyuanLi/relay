@@ -1,4 +1,4 @@
-// What Tabby's release needs to run on j8 (acdev 2.2.1). Remove each part once j8 or acdev no longer needs it.
+// What Tabby's release needs to run on j8 (acdev 2.2.1 and 2.2.2, j8 0.6.3). Remove each part once acdev no longer needs it.
 import { parseSync } from 'vite'
 
 // Tabby takes more than the 256 MB a page gets by default.
@@ -22,7 +22,8 @@ function parse (source, name) {
   return program
 }
 
-/** j8 loses `this` in `(object.method)(…)`, which webpack writes. Blanks those parentheses; offsets stay the same. */
+/** j8 before 0.7.1 loses `this` in `(object.method)(…)`, which webpack writes (0x00-Community/j8#163).
+ * Blanks those parentheses; offsets stay the same. */
 export function unwrapCalls (source, name = 'source.js') {
   const blanks = []
   const visit = node => {

@@ -50,8 +50,8 @@ The same app runs there, **with practice days only** and on macOS only:
 node apps/start.js --tabby PATH/tabby-acde-v1.0.238-acde.2.tar.gz --j8 PATH/acdev --scenario lost-machine
 ```
 
-`PATH/acdev` is the program from acdev 2.2.1's archive (the only version tested). Unpack it into a folder of its own: its
-installer can remove other versions. The command starts a practice day on this machine, builds the app, opens it, and ends
+`PATH/acdev` is the program from the archive of acdev 2.2.2 or 2.2.1 (the versions tested). Unpack it into a folder of its
+own: its installer can remove other versions. The command starts a practice day on this machine, builds the app, opens it, and ends
 the day when the window closes. Several can run at once. It never reads `~/.config/relay`.
 
 Why practice only: on acdev 2.x any script in a page can read files and start programs as you
@@ -77,11 +77,11 @@ pages can then also listen on the network.
 
 What differs from acdev 1.x:
 
-| On acdev 2.2.1 | What relay does |
+| On acdev 2.2.1 and 2.2.2 (both with j8 0.6.3) | What relay does |
 | --- | --- |
 | A backend has no network and no Node.js modules | `approve/j8/api.js` reads the hub from the page. Only a practice hub allows that (`--page-origin`) |
-| `(object.method)()` loses `this` in j8 | `desktop/tabby-j8.js` rewrites those calls in Tabby |
-| No WebAssembly | A stand-in in Tabby, which fails if an inline image is drawn |
+| `(object.method)()` loses `this` (fixed in j8 0.7.1, [j8#163](https://github.com/0x00-Community/j8/pull/163)) | `desktop/tabby-j8.js` rewrites those calls in Tabby |
+| No WebAssembly in a page | A stand-in in Tabby, which fails if an inline image is drawn |
 | Redraws without end in Tabby | Its translations no longer rewrite text that did not change |
 | 256 MB for a page | Tabby gets up to 2 GB; it takes about 1 to 1.7 GB |
 | Tabby's backend does not start | Left out. It serves only Tabby's own SSH client |
