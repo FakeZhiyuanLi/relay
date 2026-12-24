@@ -57,6 +57,16 @@ node apps/start.js --j8 PATH/acdev --scenario lost-machine
 installer can remove other versions. The command starts a practice day on this machine, builds the app, opens it, and ends
 the day when the window closes. Several can run at once. It never reads `~/.config/relay`.
 
+Once on each Mac, turn macOS AutoFill off for acdev; without that the command stops and says so:
+
+```sh
+defaults write org.dopame.Acde NSAutoFillHeuristicsEnabled -bool false
+```
+
+The sandbox below keeps acdev away from the AutoFill helper, which reaches passwords and contacts, and macOS would ask for it
+without end. This holds for every acdev app on that Mac; `defaults delete org.dopame.Acde NSAutoFillHeuristicsEnabled` undoes it.
+Tested on macOS 27. `--headless` needs no setting, and never shows this fault.
+
 Why practice only: on acdev 2.x any script in a page can read files and start programs as you
 ([libacde#107](https://github.com/0x00-Community/libacde/issues/107)). So acdev runs in a macOS sandbox (`sandbox.js`)
 that gives it:
@@ -65,7 +75,8 @@ that gives it:
   built app and acdev;
 - network: this practice day's hub, nothing else, and it cannot listen;
 - no other program and no terminal: it can neither start a command nor type one into the terminal you started it from;
-- the few system services a window needs. No clipboard, keychain, preferences, screenshots, or opening of other apps.
+- the few system services a window needs, and acdev's own settings to read. No clipboard, keychain, other settings,
+  screenshots, or opening of other apps.
 
 This is a second line of defence, not a guarantee. A script in a page can still:
 
