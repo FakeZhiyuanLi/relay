@@ -633,6 +633,57 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_debate(args: argparse.Namespace) -> int:
+    """One agent for each machine debates how an upgrade should go (relay/debate.py). Nothing is changed on any machine."""
+    import time as _time
+
+    from .debate import Debate, Refused
+    from .debate_page import page
+
+    path = expand(args.db)
+    if args.what != "open" and not os.path.exists(path):
+        raise FileNotFoundError(f"no debate at {path}")
+    store = Store(path)
+    if args.what == "open":
+        with open(expand(args.file), encoding="utf-8") as f:
+            q = json.load(f)
+        d = Debate.open(store, args.run or _time.strftime("debate-%Y%m%dT%H%M%SZ", _time.gmtime()), q["question"], q["machines"], q.get("public", ""),
+                        q.get("max_rounds", 3))
+        print(d.run)
+        return 0
+    d = Debate(store, args.run or store.latest_run() or "")
+    if args.what == "page":
+        with open(expand(args.file or "debate.html"), "w", encoding="utf-8") as f:
+            f.write(page(d))
+        return 0
+    if args.what == "status":
+        print(json.dumps({"run": d.run, "phase": d.phase, "round": d.round, "waiting_for": d.must_speak(), "plans": d.live(), "outcome": d.outcome}))
+        return 0
+    who = args.file or ""
+    if who not in d.machines:
+        raise ValueError(f"name the machine you speak for: {', '.join(d.names)}")
+    if args.what == "say":
+        try:
+            d.say(who, sys.stdin.read())
+        except Refused as e:
+            print(f"NOT ACCEPTED: {e}. Answer the same question again with `say`.")
+            return 0
+    end = _time.monotonic() + args.wait
+    while True:  # what I am asked next, once everybody has spoken
+        d.load()
+        if d.outcome is not None:
+            print(f"END. {d.log[-1]['body']} The debate is over.")
+            return 0
+        text = d.ask(who, d.seen_by(who))
+        if text:
+            print(text)
+            return 0
+        if _time.monotonic() > end:
+            print("THE OTHERS ARE STILL SPEAKING. Run `next` again.")
+            return 0
+        _time.sleep(0.3)
+
+
 def _revision() -> str:
     """The checkout's commit, with "+" if it has changes; "" outside a git checkout."""
     import subprocess
@@ -855,6 +906,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     s = sub.add_parser("router", help="forward the services' requests to the live copies and carry out checked moves")
     s.add_argument("--status", action="store_true", help="show where every service is, from the running router")
     s.set_defaults(func=cmd_router)
+
+    s = sub.add_parser("debate", help="one agent for each machine debates how an upgrade should go; changes nothing")
+    s.add_argument("what", choices=["open", "next", "say", "status", "page"])
+    s.add_argument("file", nargs="?", help="open: the question (JSON); next and say: the machine that speaks; page: the file to write")
+    s.add_argument("--db", default="~/.local/state/relay/debates.sqlite3")
+    s.add_argument("--run", help="the debate (default: the latest)")
+    s.add_argument("--wait", type=float, default=540.0, help="next and say: how long to wait for the others, in seconds")
+    s.set_defaults(func=cmd_debate)
 
     s = sub.add_parser("report", help="write a run's report page")
     s.add_argument("--run", help="run name (default: the latest)")
