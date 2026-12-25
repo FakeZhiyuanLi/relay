@@ -591,6 +591,19 @@ class Gate(unittest.TestCase):
         self.assertEqual(d._without_services(["podman containers: 1"]), [])
         self.assertEqual(d._without_services(["podman containers: 3", "incus:x"]), ["podman containers: 2", "incus:x"])
 
+    def test_a_measurement_stands_for_a_while(self):
+        from unittest import mock
+
+        from relay import drivers
+        d = RealDriver("rack2", loads(text("/tmp/x", 1, 2, 3, 4)), dry_run=True)
+        with mock.patch.object(d, "_measure", side_effect=[{"cpu": 1}, {"cpu": 2}]), mock.patch.object(drivers.time, "time") as now:
+            now.return_value = 1000.0
+            self.assertEqual(d._planning(), {"cpu": 1})
+            now.return_value += drivers.PLANNING_KEEP_S - 1
+            self.assertEqual(d._planning(), {"cpu": 1})
+            now.return_value += 2
+            self.assertEqual(d._planning(), {"cpu": 2})
+
     def test_without_a_router_the_agent_refuses_services_as_before(self):
         cfg = loads("""
 [[machine]]

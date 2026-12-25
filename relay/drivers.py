@@ -54,6 +54,7 @@ ATTEMPTS_SEP = "; earlier: "
 # rules.check_within_s, so the agent still has the rest to post its check_result before that deadline.
 CHECK_TIME_SHARE = 0.5
 CHECK_MIN_ATTEMPT_S = 1.0  # an attempt is not started with less time than this left
+PLANNING_KEEP_S = 300.0  # how long a machine's measured planning facts stand
 SERVICES_TIMEOUT_S = 15.0  # one systemctl question
 STARTING_MAX_S = 300.0  # how long after a boot the agent waits for systemd to finish starting services
 CHECK_TIMEOUT_S = 10.0  # one network attempt (tcp, http, https)
@@ -458,7 +459,17 @@ class RealDriver:
 
     def _planning(self) -> Dict[str, Any]:
         """What this machine can offer and what its services need, measured now, in the units the agents compare
-        (options mode): cpu, own load, runtimes, free memory; for its own services the requests a minute."""
+        (options mode): cpu, own load, runtimes, free memory; for its own services the requests a minute. Kept for
+        PLANNING_KEEP_S: a load that moves a little every second would ask the model again at every step, and agents
+        would post corrections to each other all day (a real run: 123 calls, four corrections from one helper)."""
+        kept = self._cache.get("planning")
+        if kept and time.time() - kept[0] < PLANNING_KEEP_S:
+            return dict(kept[1])
+        out = self._measure()
+        self._cache["planning"] = (time.time(), out)
+        return dict(out)
+
+    def _measure(self) -> Dict[str, Any]:
         now = time.strftime("%H:%M", time.gmtime())
         out: Dict[str, Any] = {"cpu": os.cpu_count() or 1, "measured_at": now}
         try:
