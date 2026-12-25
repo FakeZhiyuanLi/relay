@@ -392,6 +392,7 @@ class WholeDay(Base):
         kinds = [(m["from"], m["type"]) for m in msgs]
         self.assertLess(kinds.index(("rack2", "move_service")), kinds.index(("rack2", "going_down")))
         self.assertLess(kinds.index(("rack2", "back")), kinds.index(("rack2", "move_back")))
+        self.assertEqual([m["body"] for m in msgs if m["type"] == "help"], [])  # nobody is asked for a switch that works
         checks = [m for m in msgs if m["type"] == "check_result" and m["data"].get("service")]
         self.assertEqual([(m["from"], m["data"]["pass"]) for m in checks], [("ms1", True)] * 2)  # a third machine each time
         down = next(m for m in msgs if m["type"] == "going_down" and m["from"] == "rack2")
@@ -524,11 +525,13 @@ class ContainerCommands(unittest.TestCase):
 
         from relay import mover
         cfg = loads(text("/tmp/x", 1, 2, 3, 4).replace('data = "local"', 'data = "local"\nimage = "python:3-alpine"\ndata_dir = "/data"\nprogram = true\nmemory_mb = 128'))
-        with mock.patch.object(mover, "_run", return_value="") as run:
+        with mock.patch.object(mover, "_run", return_value="") as run, mock.patch.object(mover.shutil, "which", return_value="/x"):
             mover.Containers("podman").start(cfg.services[0], "100.1.2.3", 8123, "/home/u/relay-services/notes/data")
         argv = run.call_args[0][0]
+        self.assertEqual(argv[:3], ["systemd-run", "--user", "--scope"])  # or it would end with the agent's unit
+        argv = argv[argv.index("podman"):]
         self.assertEqual(argv[:6], ["podman", "run", "-d", "--name", "relay-svc-notes", "--restart"])
-        for pair in (("--userns", "keep-id"), ("-p", "100.1.2.3:8123:4"), ("--memory", "128m"), ("--pull", "never"),
+        for pair in (("--userns", "keep-id"), ("-e", "PORT=4"), ("-e", "DATA_DIR=/data"), ("-p", "100.1.2.3:8123:4"), ("--memory", "128m"), ("--pull", "never"),
                      ("-v", "/home/u/relay-services/notes/data:/data:Z"), ("--user", f"{os.getuid()}:{os.getgid()}")):
             self.assertIn(pair, list(zip(argv, argv[1:])))
         self.assertIn("/home/u/relay-services/notes/program:/app:ro,Z", argv)

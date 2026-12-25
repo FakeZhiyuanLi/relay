@@ -36,6 +36,8 @@ there. The router tries three times, then the agent must ask the person: the mac
 - Users wait as long as stopping, the last copy and starting take. The last copy reads all of the data on both sides,
   so a large service waits longer. There is no streaming replication.
 - HTTP only: no WebSockets, and a service with open connections that never end cannot be drained (the switch gives up).
+- The router opens a connection for each request. A computer has about 16,000 ports for them and frees one after 30
+  seconds (macOS), so it is for services with up to a few hundred requests a second.
 - The router is a single point: while it is down, its services cannot be reached.
 - If a machine dies unplanned, its services stay down until it is back: the copy elsewhere is old, and is not used.
 
@@ -71,7 +73,7 @@ program = true                 # ~/relay-services/notes/program is mounted at /a
 ```
 
 The machines copy from each other with `rsync` over `ssh` as the agents' account, so each must be able to log in to the
-others without a password. Containers run as that account with `--pull never`: an image comes from the machine the
+others without a password. A container gets `PORT` and `DATA_DIR` in its environment. Containers run as that account with `--pull never`: an image comes from the machine the
 service leaves, never from the internet during a move.
 
 `relay agent` without `--for-real` moves services too: dry is about packages and reboots. That makes a rehearsal.
@@ -84,5 +86,9 @@ ones, the slowest one, and whether every confirmed note is still there.
 - rsync skips files whose size and time in seconds match. A test run lost 24 confirmed notes to it: hence `--checksum`.
 - A copy whose port was taken by another program ended, and that program answered the health check in its place: users
   wrote 41 notes to a stranger. The mover now makes sure that its own copy is the one running.
+- On the first two real machines the service moved and came back without a failed request, and died when the agents'
+  units ended: systemd stopped the container with the agent that started it. Containers now get a scope of their own.
+- After a failed switch that held 700 requests, letting them all go at once overran the copy that had just started, and
+  half were refused. The router now passes on at most `upstream_max` at a time.
 - Every held request keeps its connection open, and macOS starts programs with 256 files: the router raises its limit.
 - An agent waited for the helper to take a slot. The state and the prompt now name the helpers.

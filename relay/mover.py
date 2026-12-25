@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import threading
@@ -71,11 +72,16 @@ class Containers:
             argv += ["--userns", "keep-id"]
         if sc.memory_mb:
             argv += ["--memory", f"{sc.memory_mb}m"]
+        argv += ["-e", f"PORT={sc.container_port or sc.port}"]  # as a plain process gets it
         if sc.data_dir:
-            argv += ["-v", f"{data}:{sc.data_dir}" + (":Z" if self.tool == "podman" else "")]
+            argv += ["-e", f"DATA_DIR={sc.data_dir}", "-v", f"{data}:{sc.data_dir}" + (":Z" if self.tool == "podman" else "")]
         if sc.program:  # the service's own files, read-only, beside its data
             argv += ["-v", f"{program_dir(data)}:/app:ro" + (",Z" if self.tool == "podman" else "")]
-        _run(argv + [sc.image] + list(sc.command), 60, f"{self.tool} run {sc.name}")
+        # podman leaves a small process (conmon) that keeps the container. Started from the agent's systemd unit it would
+        # belong to that unit, and systemd would stop the service together with the agent: give it a scope of its own.
+        own = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--description=relay service {sc.name}"]
+        _run((own if self.tool == "podman" and shutil.which("systemd-run") else []) + argv + [sc.image] + list(sc.command),
+             60, f"{self.tool} run {sc.name}")
 
     def has_image(self, image: str) -> bool:
         return subprocess.run([self.tool, "image", "inspect", image], stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0

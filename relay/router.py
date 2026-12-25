@@ -229,7 +229,8 @@ class Router:
         # Nothing was stored anywhere but in the old copy's data (the new one got no request): put it back.
         why = str(res.get("error") or "failed")
         step("undo")
-        self.command(to, service, "stop", r.step_s)
+        # Side by side: users wait for the old copy, and the new one may be on a machine that no longer answers.
+        threading.Thread(target=self.command, args=(to, service, "stop", r.step_s), daemon=True).start()
         back = self.command(frm, service, "start", r.step_s)
         if not back.get("ok") or not self._healthy_within(service, frm, r.step_s / 2):
             why += f"; and the old copy on {frm} did not start again: {back.get('error') or 'not healthy'}"
@@ -306,11 +307,13 @@ class Router:
         s = self.live[service]
         with self.cond:
             s.recent.append(time.time())
-            if s.holding:
+            if s.holding or s.inflight >= self.cfg.router.upstream_max:
                 s.held += 1
                 end = time.monotonic() + self.cfg.router.hold_s
                 try:
-                    while s.holding:
+                    # The second half lets a crowd that waited in a few at a time: all at once, they would fill the
+                    # connection queue of a copy that has only just started, and be refused.
+                    while s.holding or s.inflight >= self.cfg.router.upstream_max:
                         left = end - time.monotonic()
                         if left <= 0:
                             return None

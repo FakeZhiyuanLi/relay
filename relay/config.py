@@ -162,6 +162,7 @@ class RouterCfg:
     stop_s: int = 5  # a service gets this long to stop by itself
     upstream_s: int = 30
     connect_s: int = 5  # a copy that refuses connections is tried again this long
+    upstream_max: int = 64  # requests a service gets at once; the others wait here (hundreds may be let go together)
 
 
 @dataclass
@@ -453,10 +454,10 @@ def _validate_moves(cfg: Config) -> None:
             raise ConfigError(f"{a!r} must be HOST:PORT")
     if len(set(addrs)) != len(addrs):
         raise ConfigError("[router] listen and the services' listen must differ")
-    for k in ("prepare_s", "drain_s", "step_s", "hold_s", "stop_s", "upstream_s", "connect_s"):
+    for k in ("prepare_s", "drain_s", "step_s", "hold_s", "stop_s", "upstream_s", "connect_s", "upstream_max"):
         v = getattr(cfg.router, k)
         if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 86400:
-            raise ConfigError(f"[router] {k} must be a whole number of seconds, at least 1")
+            raise ConfigError(f"[router] {k} must be a whole number, at least 1")
     for m in cfg.machines:
         for k in ("address", "ssh", "services_dir"):
             v = getattr(m, k)
