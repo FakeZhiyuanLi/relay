@@ -35,7 +35,7 @@ PRIV = ["sudo", "-n", PRIV_PATH]
 # The relay-priv this code was written for: the installed /usr/local/sbin/relay-priv must have this sha256 for a
 # --for-real start. It is sha256(tools/relay-priv) of the same revision (a test asserts that they match), so a
 # deployed copy of the relay/ package alone, without tools/, still checks the installed file.
-RELAY_PRIV_SHA256 = "79e2e69f5a83c4cd3e63648773663885fa2ed060622bf8a6f0b4d528359880fd"
+RELAY_PRIV_SHA256 = "383694186edb7e7d85076e408b9a1d6912086a9b9ca3ae85c69a1a51b5e76fa9"
 # The checkout's own copy (only the test that keeps RELAY_PRIV_SHA256 current reads it).
 CHECKOUT_PRIV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "relay-priv")
 REBOOT_GRACE_S = 120.0  # how long a scheduled reboot may take to stop the agent

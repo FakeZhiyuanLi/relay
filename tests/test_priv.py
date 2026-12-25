@@ -819,6 +819,53 @@ class DnfFlow(unittest.TestCase):
         self.assertEqual(self.state.txn["excludes"], ["dbus-common", "libdnf5-plugin-x"])
         self.assertEqual(sorted(self.state.txn["plan"]["upgrade"]), ["glibc.x86_64"])
 
+    def nothing_to_do_when_empty(self):
+        """As dnf5 does: with nothing to upgrade it exits 0, says so, and stores no transaction."""
+        store = self.h.answers[("dnf5", "-y", "-q", "upgrade")]
+
+        def planned(argv):
+            out = store(argv)
+            if self.txn_json["rpms"]:
+                return out
+            rp.shutil.rmtree([a for a in argv if a.startswith("--store=")][0][len("--store="):])
+            return rp.Result(0, "Nothing to do.\n")
+        self.h.answers[("dnf5", "-y", "-q", "upgrade")] = planned
+
+    def test_an_up_to_date_machine_has_nothing_to_apply(self):
+        self.txn_json = {"version": "1.0", "rpms": []}
+        self.nothing_to_do_when_empty()
+        out = self.applied()
+        self.assertEqual((out["applied"], out["nothing_to_apply"], out["held"]), (0, True, []))
+        self.assertEqual(self.replays, [])
+
+    def test_when_every_pending_update_is_left_out_it_says_which_and_why(self):
+        # rack-laptop, 2026-12-25: warp-terminal (signature) and tailscale (no old copy) were all that was pending.
+        self.txn_json = {**TXN, "rpms": [r for r in TXN["rpms"] if rp.nevra_name(r["nevra"]) in ("glibc", "dbus-common")]}
+        base = self.txn_json["rpms"]
+        self.h.answers[("rpmkeys", "-K")] = lambda argv: rp.Result(1 if "/new/packages/dbus-common" in argv[-1] else 0)
+        for url in [u for u in self.h.remote if "glibc" in u]:
+            del self.h.remote[url]
+        store = self.h.answers[("dnf5", "-y", "-q", "upgrade")]
+
+        def planned(argv):
+            left = {a[len("--exclude="):] for a in argv if a.startswith("--exclude=")}
+            self.txn_json = {**TXN, "rpms": [r for r in base if rp.nevra_name(r["nevra"]) not in left]}
+            return store(argv)
+        self.h.answers[("dnf5", "-y", "-q", "upgrade")] = planned
+        self.nothing_to_do_when_empty()
+        with self.assertRaises(rp.Fail) as e:
+            rp.cmd_apply(self.h, self.state)
+        self.assertEqual(e.exception.code, "rollback_not_ready")
+        self.assertEqual({x["name"]: x["reason"] for x in e.exception.detail["held"]},
+                         {"dbus-common": rp.UNSIGNED, "glibc": "no verified copy of the installed version"})
+        self.assertEqual(self.replays, [])
+
+    def test_no_stored_transaction_without_dnf5_saying_why_is_a_failure(self):
+        self.h.answers[("dnf5", "-y", "-q", "upgrade")] = rp.Result(0, "")
+        with self.assertRaises(rp.Fail) as e:
+            rp.cmd_stage(self.h, self.state)
+        self.assertEqual(e.exception.code, "plan_failed")
+
     def test_a_package_that_stays_in_the_plan_although_left_out_refuses_the_change(self):
         self.bad_signature("dbus-common", honours_excludes=False)
         with self.assertRaises(rp.Fail) as e:

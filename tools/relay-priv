@@ -884,6 +884,8 @@ class Dnf:
         if os.path.lexists(new):
             shutil.rmtree(new)
         r = self.h.run(["dnf5", "-y", "-q", "upgrade", "--store=" + new] + self._opts(txn), None)
+        if r.rc == 0 and not os.path.exists(new) and "Nothing to do" in r.out + r.err:
+            return {"rpms": []}  # up to date, or everything pending is left out: dnf5 stores no transaction then
         if r.rc != 0 or not os.path.exists(os.path.join(new, "transaction.json")):
             raise Fail("plan_failed", rc=r.rc)
         with open(os.path.join(new, "transaction.json")) as f:
@@ -1256,7 +1258,7 @@ def _ensure_staged(host: Host, state: State, mgr) -> dict:
     state.set_state("staged")
     if txn["held"] and not txn["plan"]["upgrade"] and not txn["plan"]["install"] and not txn["plan"]["remove"]:
         raise Fail("rollback_not_ready", held=txn["held"][:50],
-                   detail="no pending update could be staged for a rollback: nothing was applied")
+                   detail="every pending update was left out (held says why): nothing was applied")
     return txn
 
 
