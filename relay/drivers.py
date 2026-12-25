@@ -35,7 +35,7 @@ PRIV = ["sudo", "-n", PRIV_PATH]
 # The relay-priv this code was written for: the installed /usr/local/sbin/relay-priv must have this sha256 for a
 # --for-real start. It is sha256(tools/relay-priv) of the same revision (a test asserts that they match), so a
 # deployed copy of the relay/ package alone, without tools/, still checks the installed file.
-RELAY_PRIV_SHA256 = "d1a123f7adf54e237e5afaf0c863f7c35af1162e46f574594337f3950a19ba07"
+RELAY_PRIV_SHA256 = "79e2e69f5a83c4cd3e63648773663885fa2ed060622bf8a6f0b4d528359880fd"
 # The checkout's own copy (only the test that keeps RELAY_PRIV_SHA256 current reads it).
 CHECKOUT_PRIV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "relay-priv")
 REBOOT_GRACE_S = 120.0  # how long a scheduled reboot may take to stop the agent
@@ -43,6 +43,7 @@ LIST_REUSE_S = 300.0  # a same-boot listing this young is reused instead of runn
 GUESTS_CACHE_S = 60.0  # how long a guest probe is reused (counted from the end of the probe)
 GUESTS_PROBE_BUDGET_S = 30.0  # the slow guest listings stop after this long; what they did not check is guests_unknown
 GUESTS_COUNT_TIMEOUT_S = 5.0  # each cheap process count (pgrep), outside the listings' budget: it always runs
+MAX_FAILED = 30  # failed services named in a status or a record
 MAX_GUESTS = 20
 # A failing outside check is tried this many more times, this many seconds apart, before it counts as failed
 # (rules.check_retries / rules.check_retry_s override them).
@@ -53,6 +54,8 @@ ATTEMPTS_SEP = "; earlier: "
 # rules.check_within_s, so the agent still has the rest to post its check_result before that deadline.
 CHECK_TIME_SHARE = 0.5
 CHECK_MIN_ATTEMPT_S = 1.0  # an attempt is not started with less time than this left
+SERVICES_TIMEOUT_S = 15.0  # one systemctl question
+STARTING_MAX_S = 300.0  # how long after a boot the agent waits for systemd to finish starting services
 CHECK_TIMEOUT_S = 10.0  # one network attempt (tcp, http, https)
 CHECK_CMD_TIMEOUT_S = 300.0  # one cmd: attempt
 PREFLIGHT_TRIES = 3
@@ -263,6 +266,27 @@ def probe_guests(manager: str, budget: float = GUESTS_PROBE_BUDGET_S) -> Dict[st
     return {"guests": guests[:MAX_GUESTS], "guests_unknown": unknown}
 
 
+def failed_services() -> Optional[List[str]]:
+    """The systemd units that are failed now, the system's and this account's ("user:" before the name), names
+    only. None when systemd did not answer for either: unknown, never "none failed"."""
+    out: List[str] = []
+    for prefix, argv in (("", ["systemctl"]), ("user:", ["systemctl", "--user"])):
+        p = _try_run(argv + ["--failed", "--no-legend", "--plain", "--no-pager"], SERVICES_TIMEOUT_S)
+        if p.returncode != 0:
+            return None
+        out += [prefix + line.split()[0][:100] for line in p.stdout.splitlines() if line.split()]
+    return sorted(set(out))
+
+
+def still_starting() -> bool:
+    """systemd has not finished starting this boot's services (asked only in the first STARTING_MAX_S)."""
+    booted = boot_time()
+    if booted is None or time.time() - booted > STARTING_MAX_S:
+        return False
+    p = _try_run(["systemctl", "is-system-running"], SERVICES_TIMEOUT_S)
+    return p.stdout.strip() in ("initializing", "starting")
+
+
 def _int_or_none(v: Any) -> Optional[int]:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
@@ -416,7 +440,8 @@ class RealDriver:
                 "count": out.get("count", 0), "packages": out.get("packages", [])[:20],
                 "reboot_required": bool(out.get("reboot_required")), "manager": out.get("manager"),
                 "held_back": out.get("relay_holds", []), "running_guests": guests, "guests": list(guests),
-                "restart_expected": True, "priv_ok": True, "listed_at": time.time(), "boot": boot_time()})
+                "restart_expected": True, "priv_ok": True, "listed_at": time.time(), "boot": boot_time(),
+                **self._failed("failed_services")})
         last = self._cache.get("last_list")
         if last and not last.get("list_error") and last.get("boot") == boot_time() \
                 and time.time() - float(last.get("listed_at") or 0) < LIST_REUSE_S:
@@ -526,7 +551,8 @@ class RealDriver:
                     "reboot_required": ds["reboot_pending"], **({"would_restart": True} if restart else {})}
         if self.manager == "macos":
             return {"ok": False, "person_step": True, "error": PERSON_STEP}
-        return self._change("apply")
+        before = self._failed("failed_services_before")  # what the agent compares with after the reboot
+        return {**self._change("apply"), **before}
 
     # The agent passes the person's allowance and the schedule version to reboot (for the dry note).
     reboot_takes_allowance = True
@@ -649,8 +675,18 @@ class RealDriver:
                             "tools/relay-priv")
         return out
 
+    def _failed(self, key: str) -> Dict[str, Any]:
+        """{key: the failed services}, or nothing when systemd did not answer. Only for a real run on Linux."""
+        failed = failed_services() if self._privileged() else None
+        return {} if failed is None else {key: failed[:MAX_FAILED]}
+
     def _status_extras(self, res: Dict[str, Any]) -> Dict[str, Any]:
-        """booted_at, the person step and the guests, beside any status."""
+        """booted_at, the person step, the guests and the failed services, beside any status."""
+        if self._privileged():
+            failed = self._failed("failed_services")
+            res.update(failed or {"failed_services_unknown": True})
+            if still_starting():
+                res["starting"] = True
         booted = boot_time()
         if booted is not None:
             res["booted_at"] = booted

@@ -780,6 +780,62 @@ class DnfFlow(unittest.TestCase):
         self.h.repos = {"updates": False}  # a repo that asks for no signature: digests only
         self.assertTrue(rp.cmd_stage(self.h, self.state)["ok"])
 
+    def bad_signature(self, *names, honours_excludes=True):
+        """These packages fail rpmkeys -K; dnf5 leaves out what --exclude names, as the real one does."""
+        self.h.answers[("rpmkeys", "-K")] = lambda argv: rp.Result(
+            1 if "/new/" in argv[-1] and any(os.path.basename(argv[-1]).startswith(n + "-") for n in names) else 0)
+        store = self.h.answers[("dnf5", "-y", "-q", "upgrade")]
+
+        def planned(argv):
+            out = {a[len("--exclude="):] for a in argv if a.startswith("--exclude=")} if honours_excludes else set()
+            self.txn_json = {**TXN, "rpms": [r for r in TXN["rpms"] if rp.nevra_name(r["nevra"]) not in out]}
+            return store(argv)
+        self.h.answers[("dnf5", "-y", "-q", "upgrade")] = planned
+
+    def test_one_package_with_a_bad_signature_is_left_out_and_the_rest_is_applied(self):
+        self.bad_signature("dbus-common")
+        out = rp.cmd_stage(self.h, self.state)
+        self.assertEqual(out["held"], [{"name": "dbus-common", "reason": rp.UNSIGNED}])
+        txn = self.state.txn
+        self.assertEqual(sorted(txn["plan"]["upgrade"]), ["glibc.x86_64"])
+        self.assertFalse([n for n in txn["new_files"] if "dbus" in n])  # never among the files the replay installs
+        self.rpms = set(OLD)
+        real = self.h.answers[("dnf5", "-y", "replay")]
+
+        def replay(argv):
+            out = real(argv)
+            self.rpms = (set(NEW) - {"dbus-common-1.16.7-1.fc45.noarch"}) | {"dbus-common-1.16.6-1.fc45.noarch"}
+            return out
+        self.h.answers[("dnf5", "-y", "replay")] = replay
+        self.assertEqual(self.applied()["held"], out["held"])
+        self.assertIn("--exclude=dbus-common", self.replays[0])
+
+    def test_a_package_left_out_for_its_signature_stays_out_when_another_has_no_old_copy(self):
+        self.bad_signature("libdnf5-plugin-x")
+        for url in [u for u in self.h.remote if "dbus" in u]:
+            del self.h.remote[url]
+        out = rp.cmd_stage(self.h, self.state)
+        self.assertEqual(sorted(x["name"] for x in out["held"]), ["dbus-common", "libdnf5-plugin-x"])
+        self.assertEqual(self.state.txn["excludes"], ["dbus-common", "libdnf5-plugin-x"])
+        self.assertEqual(sorted(self.state.txn["plan"]["upgrade"]), ["glibc.x86_64"])
+
+    def test_a_package_that_stays_in_the_plan_although_left_out_refuses_the_change(self):
+        self.bad_signature("dbus-common", honours_excludes=False)
+        with self.assertRaises(rp.Fail) as e:
+            rp.cmd_stage(self.h, self.state)
+        self.assertEqual(e.exception.code, "unsigned_or_corrupt")
+
+    def test_more_than_a_few_bad_signatures_refuse_the_whole_change(self):
+        extra = [{"nevra": f"app{i}-2-1.fc45.x86_64", "action": "Install", "reason": "User",
+                  "repo_id": "@stored_transaction(updates)", "package_path": f"./packages/app{i}-2-1.fc45.x86_64.rpm"}
+                 for i in range(rp.MAX_UNSIGNED + 1)]
+        self.txn_json = {**TXN, "rpms": TXN["rpms"] + extra}
+        self.h.answers[("rpmkeys", "-K")] = lambda argv: rp.Result(1 if "/app" in argv[-1] else 0)
+        with self.assertRaises(rp.Fail) as e:
+            rp.cmd_stage(self.h, self.state)
+        self.assertEqual(e.exception.code, "unsigned_or_corrupt")
+        self.assertEqual(self.replays, [])
+
     def test_an_epoch_package_applies_without_a_false_failure_and_the_replay_keeps_the_options(self):
         self.applied()
         self.assertIn("--setopt=installonly_limit=0", self.replays[0])
@@ -957,6 +1013,8 @@ class Driver(unittest.TestCase):
     def fake_run(self, argv, timeout=120.0):
         import subprocess
         self.calls.append(argv)
+        if argv[0] == "systemctl":  # the failed-services question: no failed unit, and no answer used up
+            return subprocess.CompletedProcess(argv, 0, "", "")
         rc, out, err = self.answers.pop(0) if self.answers else (0, "{}", "")
         return subprocess.CompletedProcess(argv, rc, out, err)
 

@@ -617,6 +617,20 @@ A rollback that did not work keeps the change open. When relay-priv's `rollback`
 a help instead. The report never shows such a machine as "Pass after rollback" or `old_packages` (Report,
 below).
 
+**Services that fail after the change.** The outside checks see only the ports and pages they are given: on the
+first real run (2026-12-25) both passed while a unit on rack2 had crashed at the boot. So for a real run on Linux
+the driver names the failed systemd units, the system's and the agent account's (`user:` before the name), in
+`list_updates` and `status` (`failed_services`), and records them just before the apply
+(`failed_services_before`). `back` waits while systemd is still starting services (`starting`, at most the first
+five minutes of the boot), and it is refused while a unit is failed that was not failed before the change. The agent
+then posts a help; the runtime fills `data.failed_services` and starts the body with the names. The person answers:
+keep the updates (the agent posts `back`) or roll back (it posts `rollback` and runs it). Only an answer to a help
+that named every such unit counts, and a unit that recovers needs none. Kept failures are in the back's
+`failed_services`, its body and a banner in the report. When systemd does not answer, the back says that the
+services could not be checked. A service that stopped without failing (such as a container with no restart
+policy) is not seen. relay never rolls back for a failed unit on its own: a crashed helper and a dead web server look
+the same from here, and the person knows which it is.
+
 **Guests.** relay-priv applies updates whether or not containers or VMs run, but its `reboot` refuses
 (`guests_running`) while Incus instances, Podman containers or Docker containers run, unless the person created
 `/var/lib/relay-priv/allow-reboot` as root. Only a reboot that finds guests running uses the file up (relay-priv

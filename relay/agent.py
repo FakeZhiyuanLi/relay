@@ -750,6 +750,9 @@ class Agent:
                          "refused. Post help with the refusal's text (only the person's allowance lifts the block: "
                          f"relay answer HELP_ID --allow-reboot) and wait for the answer; {how}. If reboot answers "
                          "guests_running, post help naming the guests it lists (an allowance covers one reboot).")
+            if not self._dry:
+                lines.append("back is refused while a service is failed that was not before your change: post help "
+                             "naming it and ask whether to keep the updates or roll back (post rollback, then run it).")
             lines.append("If apply_updates failed after changing the machine (changed true, partly applied), do not "
                          "post back: post rollback and run it (step 6), or post help if you cannot.")
         return "".join("\n   " + x for x in lines)
@@ -1474,6 +1477,67 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         outcome = st.get("change_outcome")
         return failed or (st.get("change") == "applied" and isinstance(outcome, str) and outcome not in ("", "ok"))
 
+    def _failed_before(self) -> Optional[List[str]]:
+        """The services that were already failed before this machine's change: as its newest apply recorded them just
+        before it ran, else as the run's first list_updates did (the survey's). A list made after the change never
+        counts, also not after a rollback opened a new span. None: not known."""
+        def named(rec: Dict[str, Any], action: str, key: str) -> Optional[List[str]]:
+            res = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+            v = res.get(key) if rec.get("action") == action else None
+            return [str(x) for x in v] if isinstance(v, list) else None
+
+        recs = self._own_records()
+        found = [named(r, "apply_updates", "failed_services_before") for r in reversed(recs)]
+        found += [named(r, "list_updates", "failed_services") for r in recs]
+        return next((v for v in found if v is not None), None)
+
+    def _new_failures(self, state: Dict[str, Any]) -> List[str]:
+        """Services failed now that were not failed before this machine's change. With nothing known from before,
+        every failed one counts: the person decides, not a guess."""
+        now = (self._last_status or {}).get("failed_services")
+        start = self._span_start(state)
+        if not isinstance(now, list) or not now or start is None:
+            return []
+        before = self._failed_before() or []
+        return sorted({str(x) for x in now} - set(before))
+
+    def _failures_answered(self, start_id: int, failed: List[str]) -> bool:
+        """The person answered a help of this span that named all of these services (data.failed_services is filled
+        by the runtime). An answer to a help about something else does not count."""
+        asked = {m["id"] for m in self.inbox
+                 if m.get("type") == "help" and m.get("from") == self.machine and m["id"] >= start_id
+                 and set(failed) <= {str(x) for x in ((m.get("data") or {}).get("failed_services") or [])}}
+        return any(m.get("type") == "answer" and m.get("from") == "person" and m.get("re") in asked for m in self.inbox)
+
+    def _services_gate(self, state: Dict[str, Any]) -> None:
+        """back waits until the boot is over, and for the person when a service that worked before the change is
+        failed after it: the outside checks see only the ports and pages they are given."""
+        st = self._last_status or {}
+        if st.get("starting"):
+            raise ActionError(f"{self.machine} is still starting its services: wait 15 seconds, then post back")
+        failed = self._new_failures(state)
+        start = self._span_start(state)
+        if failed and start is not None and not self._failures_answered(start["id"], failed):
+            raise ActionError(
+                f"services on {self.machine} are failed that were not before your change: {', '.join(failed[:8])}. Do not "
+                "post back yet: post help to the person naming them and asking whether to keep the updates or roll "
+                "back, and wait for the answer. Keep: post back. Roll back: post rollback, then run rollback")
+
+    def _help_failures(self, raw: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+        """A help posted while new failures hold back `back` names them, whatever the model wrote: in
+        data.failed_services (the gate looks for the answer to such a help) and first in the body."""
+        if not self._in_down_span(state) or (self._last_status or {}).get("reboot_required"):
+            return raw
+        failed = self._new_failures(state)
+        data = dict(raw.get("data")) if isinstance(raw.get("data"), dict) else {}
+        said = data.pop("failed_services", None)
+        if not failed:
+            return raw if said is None else {**raw, "data": {**data, "reported": {"failed_services": said}}}
+        data["failed_services"] = failed
+        body = (f"[relay records: failed on {self.machine} since its change, not before: {', '.join(failed[:8])}. "
+                f"Answer whether to keep the updates or roll back.] {str(raw.get('body') or '').strip()}")
+        return {**raw, "data": data, "body": _clip_bytes(body, BODY_KEEP)}
+
     def _back_gate(self, state: Dict[str, Any]) -> None:
         """back while down. Reads only what the model saw this turn (no driver call: decide() reads nothing new).
 
@@ -1522,6 +1586,7 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
             if not (self.me.restart_with_apply and (res.get("restarts") or res.get("would_restart"))):
                 raise ActionError("your machine still needs a reboot (your_machine_now.reboot_required is true): "
                                   "reboot first, then post back")
+        self._services_gate(state)
 
     def _back_facts(self, raw: Dict[str, Any], state: Dict[str, Any], act: Dict[str, Any]) -> Dict[str, Any]:
         """back reports what the agent's own records show for this span, not the model's account: the data is
@@ -1567,6 +1632,10 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
             facts["new"] = ares["new"]
         if isinstance(ares.get("held"), list):
             facts["held"] = len(ares["held"])
+            named = [{"name": str(h.get("name"))[:80], "reason": str(h.get("reason") or "")[:80]}
+                     for h in ares["held"] if isinstance(h, dict) and h.get("name")][:10]
+            if named:
+                facts["held_packages"] = named
         elif _count(ares.get("held")) is not None:
             facts["held"] = ares["held"]
         if apply is not None and not apply.get("ok") and not person:
@@ -1601,6 +1670,11 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
                                               else (lres.get("error") or "list_updates failed"))
             if lerr:
                 facts["list_error"] = str(lerr)[:200]
+        failed = self._new_failures(state)
+        if failed:  # let through by the person's answer
+            facts["failed_services"] = failed
+        elif st.get("failed_services_unknown"):
+            facts["failed_services_unknown"] = True
         if dry:
             facts["status_simulated"] = True
         all_lists = [r for r in self._own_records() if r.get("action") == "list_updates" and r.get("ok", True)]
@@ -1642,6 +1716,12 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         what = _back_what(change, facts, ares, rbres, dry, restarted, rebooted)
         if facts.get("list_error"):
             what += f"; its newest list failed ({facts['list_error'][:80]})"
+        if facts.get("held_packages"):
+            what += f"; left out: {', '.join(h['name'] for h in facts['held_packages'][:6])}"
+        if failed:
+            what += f"; failed since the change, kept by the person: {', '.join(failed[:6])}"
+        elif facts.get("failed_services_unknown"):
+            what += "; its services could not be checked"
         if dry:
             prefix = f"[dry run: nothing installed] [relay records: {me} down {when}, back after {dur}; {what}]"
         else:
@@ -1692,7 +1772,7 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
             if raw.get("type") == "going_down":
                 self._change_gate("going_down", state)
             if raw.get("type") == "help":
-                raw = self._help_guests(raw, state)
+                raw = self._help_failures(self._help_guests(raw, state), state)
             if raw.get("type") == "back" and self._in_down_span(state):
                 self._back_gate(state)
                 raw = self._back_facts(raw, state, act)
@@ -2262,5 +2342,8 @@ def _trim(result: Dict[str, Any], limit: int = 2000) -> Dict[str, Any]:
     if len(text) <= limit:
         return result
     out = {k: v for k, v in result.items() if not isinstance(v, (list, dict))}
+    # What the back gate compares and the back message names must survive a long package list.
+    out.update({k: result[k] for k in ("failed_services", "failed_services_before", "held") if k in result
+                and len(json.dumps(result[k], default=str)) <= limit})
     out["truncated"] = True
     return out

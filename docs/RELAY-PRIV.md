@@ -107,7 +107,11 @@ hash matches the signed index, else from the distribution's archive: Launchpad f
   must match the installed ones;
 - an rpm must carry the installed package's header digest (`SHA256HEADER`), checked with `rpmkeys`.
 
-New packages from a repository that asks for signatures must be signed. A package with no verified copy is
+New packages from a repository that asks for signatures must be signed. On Fedora, a package whose new version
+fails its signature or digest check is never installed: it is `held` for this change and the rest is planned
+again (first real run, 2026-12-25: one app signed with a key the machine did not have had refused all 544
+updates). More than three such packages, or every package of the plan, still refuse the whole change
+(`unsigned_or_corrupt`): that is a bad mirror or a missing key, not one odd package. A package with no verified copy is
 held for this change and the rest is planned again (up to three times); it is reported as `held`. If
 nothing can be staged, nothing is applied (`rollback_not_ready`).
 
@@ -218,6 +222,7 @@ root, `relay-priv rollback` can be run again, or the person repairs the packages
 | `busy` | Another relay-priv call, the daily upgrade or another package manager is running |
 | `transaction_open` | A change is open: in your slot, reboot if required and post back |
 | `rollback_not_ready` | No installed version the plan replaces could be staged and verified |
+| `unsigned_or_corrupt` | More than three packages (or all of them) fail their signature or digest check: nothing was applied |
 | `index_refresh_failed` | The package index could not be refreshed (a mirror is unreachable) |
 | `apply_failed` | The package manager failed; `changed` says whether anything changed, `not_as_planned` lists changes outside the plan |
 | `nothing_to_roll_back` | No open change (it was closed, or already rolled back) |
