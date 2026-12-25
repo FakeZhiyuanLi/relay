@@ -400,6 +400,24 @@ class WholeDay(Base):
         self.assertNotIn("ms1", [m["from"] for m in msgs if m["type"] in ("survey", "propose", "agree", "going_down")])
 
 
+class OneSlot(WholeDay):
+    """Only rack2 is patched, so nothing keeps the agents busy after its service's last check. On the first real
+    restart they left before the router had read that check, and the service stayed away from home."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.machine("rack-laptop").patched = False
+
+    def up(self, hub_state=None):
+        seen = []
+
+        def late():  # the router learns everything two seconds after the channel does
+            seen.append((time.monotonic(), hub_state()))
+            old = [s for t, s in seen if t <= time.monotonic() - 2]
+            return old[-1] if old else {}
+        super().up(late)
+
+
 class Choosing(WholeDay):
     """Options mode: where the services go is the agents' choice, from facts each machine measures."""
 

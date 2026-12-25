@@ -571,8 +571,14 @@ def services_home(st: Dict[str, Any], driver: Any) -> bool:
         return False
     if getattr(driver, "mover", None) is None:
         return True
-    w = driver.mover.serving()
-    return bool(w.get("traffic_settled") or w.get("switch_failed"))
+    try:
+        where = driver.mover.where()
+    except (OSError, ValueError, KeyError):
+        return False
+    # Against the channel's own word, not the router's idea of it: the router reads the channel once a second, and in
+    # that second it still calls the old place right. Agents that left then took their movers with them.
+    return all(v.get("gave_up") or (v["live"] == st["services"][n]["host"] and not v["switching"])
+               for n, v in where.items() if n in st["services"])
 
 
 def cmd_router(args: argparse.Namespace) -> int:

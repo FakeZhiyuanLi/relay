@@ -90,5 +90,7 @@ ones, the slowest one, and whether every confirmed note is still there.
   units ended: systemd stopped the container with the agent that started it. Containers now get a scope of their own.
 - After a failed switch that held 700 requests, letting them all go at once overran the copy that had just started, and
   half were refused. The router now passes on at most `upstream_max` at a time.
+- On the first real restart the service stayed up but did not come home: the agents ended their run in the second before
+  the router had read the last check. They now stay until the router's place is the channel's.
 - Every held request keeps its connection open, and macOS starts programs with 256 files: the router raises its limit.
 - An agent waited for the helper to take a slot. The state and the prompt now name the helpers.
