@@ -166,7 +166,14 @@ def apply_opened_change(rec: Dict[str, Any]) -> bool:
     return any(isinstance(x, str) and x in OPEN_STATES for x in states)
 
 # Helps whose answer must carry a decision the channel acts on.
-DECISION_HELPS = ("overdue", "timeout", "no_checker") + tuple(SERVICE_HELPS)
+DECISION_HELPS = ("overdue", "timeout", "no_checker", "condition") + tuple(SERVICE_HELPS)
+
+
+def help_decisions(reason: Any) -> Tuple[str, ...]:
+    """The decisions the person can give to a help of this reason."""
+    return ("confirmed", "skip") if reason == "condition" else SERVICE_HELPS.get(reason, ("wait", "skip"))
+
+
 DECISIONS = ("wait", "skip", "down")
 MAX_REASKS = 3  # overdue checks the channel asks for after a skip while down before it leaves it to the person
 
@@ -739,6 +746,8 @@ class Referee(ServiceRules):
                          f"{'' if o['needs_machine'] else f' (the job does not need {m})'}.")
             lines.append(text)
             prev = m
+        for c in self.cfg.conditions:
+            lines.append(f"Before {c.before} starts you will be asked to confirm: {_short(c.text.strip(), 300)}")
         prod = [m for m, r in rows.items() if r["production"]]
         if prod:
             lines.append("Production: " + "; ".join(
@@ -964,7 +973,7 @@ class Referee(ServiceRules):
         if msg["data"].get("allow_reboot") is True and info.get("reason") != "agent":
             return Refusal("cite", "data.allow_reboot answers a help from a machine's agent: it allows that machine's "
                            "reboot while containers or VMs run", msg["re"])
-        allowed = SERVICE_HELPS.get(info.get("reason"), ("wait", "skip"))
+        allowed = help_decisions(info.get("reason"))
         if info.get("reason") in DECISION_HELPS and msg["data"].get("decision") not in allowed:
             return Refusal("cite", "this help needs a decision: data.decision " + " or ".join(f'"{d}"' for d in allowed),
                            msg["re"])
@@ -1029,6 +1038,9 @@ class Referee(ServiceRules):
             holder = next((m for m, x in fixed.items() if x == slot), None)
             if me not in fixed and holder is not None:
                 return Refusal("fixed_slot", f"the person fixed slot {slot} for {holder}", msg["re"])
+        start = self.cfg.machine(me).start
+        if start and msg["data"].get("start") != start:
+            return Refusal("fixed_start", f"the agreed plan starts {me} at {start} UTC: propose with data.start \"{start}\"", msg["re"])
         holder = s.leases.get(slot)
         if holder is not None and holder != me:
             claim_id = s.claims[holder]["id"]
@@ -1113,6 +1125,10 @@ class Referee(ServiceRules):
                 f"slot {my_slot} opens after {', '.join(waiting)} pass{'es' if len(waiting) == 1 else ''} its check",
                 msg["re"],
             )
+        unmet = self.unconfirmed(m)
+        if unmet:
+            return Refusal("condition", f"the person has not confirmed what must be true before {m} starts: "
+                           + "; ".join(_short(self.cfg.conditions[i].text, 120) for i, _ in unmet), unmet[0][1])
         start = self.start_at(m)
         now = getattr(self, "_now", None)
         if start is not None and now is not None and now < start - START_GRACE_S:
@@ -1142,6 +1158,12 @@ class Referee(ServiceRules):
         if r:
             return r
         return self._one_down(m, msg["re"])
+
+    def unconfirmed(self, m: str) -> List[Tuple[int, int]]:
+        """The conditions before m's slot that the person has not confirmed yet: (index in the config, help id)."""
+        s = self.state
+        keys = [(i, s.open_helps.get(("condition", f"{m}:condition-{i}"))) for i, c in enumerate(self.cfg.conditions) if c.before == m]
+        return [(i, h) for i, h in keys if h is not None]
 
     def _check_back(self, msg: Dict[str, Any]) -> Optional[Refusal]:
         r = self._owner(msg)
@@ -1525,6 +1547,8 @@ class Referee(ServiceRules):
                 s.skipped_down[m] = "lost" if seen.get("reachable") is False and seen.get("id", 0) > s.down_id.get(m, 0) else "down"
             s.phase[m] = SKIPPED
             s.skip_id[m] = msg["id"]
+            for i, h in self.unconfirmed(m):  # nothing left to confirm
+                s.moot_helps[s.open_helps.pop(("condition", f"{m}:condition-{i}"))] = f"{m} is skipped today"
             s.overdue.pop(m, None)
             # An open overdue check of a machine skipped while down stays open: its result can still show the
             # machine is lost. Every other request is moot.
@@ -1558,6 +1582,8 @@ class Referee(ServiceRules):
             return p == FAILED
         if kind == "check":
             return p == AWAITING_CHECK
+        if info.get("reason") == "condition":
+            return p == PENDING
         svc = self._help_current_service(info)
         return bool(svc)
 
@@ -1734,6 +1760,12 @@ class Referee(ServiceRules):
                                            f"{m} is back. Check it from outside and post check_result with evidence."))
         if mtype == "timeout":
             out.extend(self._react_timeout(msg))
+        if mtype == "approved":  # asked at once, so there is time to make them true
+            for i, c in enumerate(self.cfg.conditions):
+                out.append(draft("help", [PERSON, c.before], re=msg["id"],
+                                 body=f"Before {c.before} starts: {c.text.strip()} Answer with data.decision \"confirmed\" once this is so, or \"skip\" "
+                                      f"to leave {c.before} out today. {c.before} does not start before.",
+                                 data={"reason": "condition", "machine": c.before, "kind": f"condition-{i}"}))
         if s.svc:
             out.extend(self._react_service(msg, asked=any(d["type"] == "help" for d in out)))
         if mtype == "answer":
@@ -1988,6 +2020,7 @@ class Referee(ServiceRules):
             "approved": s.approved,
             "open_slot": self.open_slot(),
             "fixed_slots": self.fixed_slots(),
+            **({"fixed_starts": fs} if (fs := {m.name: m.start for m in self.cfg.machines if m.start}) else {}),
             "phases": dict(s.phase),
             "down_reason": dict(s.down_reason),
             "down": self.down(),

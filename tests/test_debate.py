@@ -23,7 +23,7 @@ MACHINES = {
 def plan(first="a", web="to:b", **more):
     order = [first] + [n for n in NAMES if n != first]
     do = {"a": ("update_restart", {"web": web, "db": "down"}), "b": ("update_restart", {"wiki": "down"}), "c": ("update_restart", {}), "d": ("wait", {}), "e": ("update", {})}
-    return {"steps": [{"machine": n, "do": do[n][0], "when": "tonight", "services": do[n][1], "why": "because"} for n in order], "safeguards": ["a backup"], **more}
+    return {"steps": [{"machine": n, "do": do[n][0], "when": "tonight 23:00", "services": do[n][1], "why": "because"} for n in order], "safeguards": ["a backup"], **more}
 
 
 def opened(max_rounds=3, store=None):

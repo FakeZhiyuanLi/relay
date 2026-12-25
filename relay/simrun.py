@@ -345,6 +345,8 @@ def default_decision(help_msg: Dict[str, Any], state: Dict[str, Any], earlier: i
     data = help_msg.get("data") or {}
     if planned_down(help_msg):
         return "down"
+    if data.get("reason") == "condition" and help_msg.get("from") == "channel":
+        return "confirmed"
     if help_msg.get("from") != "channel" or data.get("reason") not in (
             "overdue", "timeout", "no_checker", "services_held", "move", "services_away"):
         return None
@@ -481,6 +483,8 @@ class AutoPerson:
                         body = f"Wait {mins} more minutes for {who} to take its services back."
                     elif decision == "skip":
                         body = f"Skip {who} for today: its slot is released."
+                    elif decision == "confirmed":
+                        body = f"Confirmed for {who}."
                     elif (m["data"] or {}).get("kind") == "check":
                         body = f"Ask for {who}'s check again."
                     else:

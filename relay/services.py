@@ -272,6 +272,8 @@ class ServiceRules:
             out["depends_on"] = list(sc.depends_on)
         if sc.colocate:
             out["colocate"] = True
+        if sc.move_to:
+            out["move_to"] = sc.move_to
         return out
 
     # ----------------------------------------------------------------- check
@@ -327,6 +329,9 @@ class ServiceRules:
         why = self._target_problem(name, to)
         if why:
             return Refusal("move_target", why, msg["re"])
+        agreed = next((x.move_to for x in self.cfg.services if x.name == name), "")
+        if agreed and agreed not in ("down", to) and to != v["home"] and agreed not in v["failed_on"] + v["declined"]:
+            return Refusal("move_target", f"the agreed plan sends {name} to {agreed}", msg["re"])
         if to in v["failed_on"]:
             return Refusal("move_failed", f"{name} failed its check on {to} today; choose another machine", msg["re"])
         if to in v["declined"]:

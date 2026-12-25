@@ -914,7 +914,8 @@ your slot takes.""")
         return ("\nThe person fixed these slots before the day: " + ", ".join(f"{m} slot {x}" for m, x in fixed.items())
                 + f" ({held})"
                 + (f". {self.machine} claims slot {fixed[self.machine]}." if self.machine in fixed
-                   else f". The other machines claim slots 1-{free}."))
+                   else f". The other machines claim slots 1-{free}.")
+                + (f" The agreed plan starts {self.machine} at {self.me.start} UTC: propose with data.start \"{self.me.start}\"." if self.me.start else ""))
 
     def _jobs_line(self) -> str:
         """The scheduled jobs this machine must stay up for (a rule the channel enforces)."""

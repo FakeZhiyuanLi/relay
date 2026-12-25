@@ -17,8 +17,7 @@ from .channel import Channel, ConfigMismatch, new_run_name
 from .client import HubClient, HubError
 from .config import ConfigError, expand, load
 from .hub import Hub, Tokens
-from .rules import ALLOW_FILE, DECISION_HELPS, allow_file_text, guests_text as rules_guests_text
-from .services import SERVICE_HELPS
+from .rules import ALLOW_FILE, DECISION_HELPS, allow_file_text, guests_text as rules_guests_text, help_decisions
 from .store import Store
 
 
@@ -146,7 +145,7 @@ def cmd_tokens(args: argparse.Namespace) -> int:
 def decision_choices(reason: str) -> str:
     """The decisions a help of this reason takes, as relay answer --decision lists them (down only for services
     that hold a machine up)."""
-    return "|".join(SERVICE_HELPS.get(reason, ("wait", "skip")))
+    return "|".join(help_decisions(reason))
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -656,6 +655,16 @@ def cmd_debate(args: argparse.Namespace) -> int:
         with open(expand(args.file or "debate.html"), "w", encoding="utf-8") as f:
             f.write(page(d))
         return 0
+    if args.what == "carry":
+        from .carry import carry
+
+        with open(expand(args.config), encoding="utf-8") as f:
+            base = f.read()
+        text, told = carry(d, base, args.plan, args.utc_offset)
+        with open(expand(args.file or "relay-plan.toml"), "x", encoding="utf-8") as f:
+            f.write(text)
+        print("\n".join(told))
+        return 0
     if args.what == "status":
         print(json.dumps({"run": d.run, "phase": d.phase, "round": d.round, "waiting_for": d.must_speak(), "plans": d.live(), "outcome": d.outcome}))
         return 0
@@ -834,8 +843,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     s = sub.add_parser("answer", help="answer a help message")
     s.add_argument("help_id", type=int)
     s.add_argument("text", nargs="?", help=f'the answer (with --allow-reboot it may be left out: "{ANSWER_ALLOW_TEXT}")')
-    s.add_argument("--decision", choices=["wait", "skip", "down"],
-                   help="for a machine that is late or did not act in time: wait longer, or skip it for today; for "
+    s.add_argument("--decision", choices=["wait", "skip", "down", "confirmed"],
+                   help="for a condition before a machine's start: confirmed, or skip the machine today; for a machine that is late or did not act in time: wait longer, or skip it for today; for "
                         "a machine's services that hold it up in its slot (services_held, also the machine's own "
                         "planned down): down lets them go down with it")
     s.add_argument("--allow-reboot", action="store_true",
@@ -908,8 +917,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.set_defaults(func=cmd_router)
 
     s = sub.add_parser("debate", help="one agent for each machine debates how an upgrade should go; changes nothing")
-    s.add_argument("what", choices=["open", "next", "say", "status", "page"])
-    s.add_argument("file", nargs="?", help="open: the question (JSON); next and say: the machine that speaks; page: the file to write")
+    s.add_argument("what", choices=["open", "next", "say", "status", "page", "carry"])
+    s.add_argument("file", nargs="?", help="open: the question (JSON); next and say: the machine that speaks; page: the file to write; carry: the run's config to write")
+    s.add_argument("--plan", metavar="MACHINE", help="carry: whose plan the person chose, when the agents did not agree")
+    s.add_argument("--utc-offset", type=float, metavar="HOURS", help="carry: the time zone of the plan's times (default: this machine's)")
     s.add_argument("--db", default="~/.local/state/relay/debates.sqlite3")
     s.add_argument("--run", help="the debate (default: the latest)")
     s.add_argument("--wait", type=float, default=540.0, help="next and say: how long to wait for the others, in seconds")

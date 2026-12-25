@@ -22,6 +22,7 @@ how long each service would be down. It has no opinion.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -31,14 +32,15 @@ from .store import Store
 HUB = "channel"
 PHASES = ("facts", "propose", "challenge", "answer", "vote")
 DO = ("update_restart", "update", "wait")
+CLOCK = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 SAY, POINT, MAX_FACTS, MAX_POINTS = 700, 400, 12, 4
 MOVED_MINUTES = 0.1  # what a moved service's users wait in all: two switches of a few seconds, as measured
 
 FORMS = {
     "facts": '{"say": "what matters most about your machine for this upgrade", "facts": ["one checkable fact each, at most 12", "..."]}',
     "propose": '{"say": "why this plan", "plan": {"steps": [{"machine": "name", "do": "update_restart | update | wait", "when": "e.g. tonight '
-               '23:00 PST", "services": {"service name": "down | up | to:machine"}, "why": "one sentence"}], "safeguards": ["what to check or '
-               'prepare, at most 6"]}, "cites": ["fact ids it rests on"]}',
+               '23:00 PST; a clock time unless it waits", "services": {"service name": "down | up | to:machine"}, "why": "one sentence"}], "safeguards": [{"before": '
+               '"the machine that must not start until the owner has confirmed this, or null", "what": "what to check or prepare"}, "at most 6"]}, "cites": ["fact ids it rests on"]}',
     "challenge": '{"say": "your view of the plans as a whole", "points": [{"plan": "whose plan", "problem": "what goes wrong", "change": "what '
                  'would fix it", "cites": ["fact ids"]}]}',
     "answer": '{"say": "what you changed, or why not", "answers": [{"to": "point id", "accept": true, "because": "one or two sentences"}], '
@@ -295,12 +297,22 @@ class Debate:
                     raise Refused(f"{name} cannot stay up on {m} while {m} restarts: it is down, or it moves")
             if do == "update_restart" and set(mine) - set(fate):
                 raise Refused(f"{m} restarts, so say what happens to each of its services: {', '.join(sorted(set(mine) - set(fate)))} missing")
+            if do != "wait" and not CLOCK.search(str(s.get("when", ""))):
+                raise Refused(f"{m}: when must name a clock time, for example \"tonight 23:00 PST\"")
             out.append({"machine": m, "do": do, "when": _text(s.get("when", ""), f"{m}: when", 80, empty=do == "wait"),
                         "services": {n: fate[n] for n in mine if n in fate}, "why": _text(s.get("why"), f"{m}: why", POINT)})
         guards = plan.get("safeguards") or []
         if not isinstance(guards, list) or len(guards) > 6:
             raise Refused("plan.safeguards must be a list of at most 6 texts")
-        return {"steps": out, "safeguards": [_text(g, "a safeguard", POINT) for g in guards]}
+        return {"steps": out, "safeguards": [self._safeguard(g, [s["machine"] for s in out if s["do"] != "wait"]) for g in guards]}
+
+    @staticmethod
+    def _safeguard(g: Any, busy: List[str]) -> Any:
+        if not isinstance(g, dict):
+            return _text(g, "a safeguard", POINT)
+        if g.get("before") is not None and g["before"] not in busy:
+            raise Refused(f"a safeguard's before must be null or a machine that is updated: {', '.join(busy)}")
+        return {"before": g.get("before"), "what": _text(g.get("what"), "a safeguard's what", POINT)}
 
     def estimate(self, plan: Dict[str, Any]) -> Dict[str, Any]:
         """How long each service would be down, from the machines' measured restarts. Sums for the debate, not a promise."""
@@ -439,7 +451,13 @@ def plan_lines(plan: Dict[str, Any]) -> List[str]:
     for i, s in enumerate(plan["steps"], 1):
         svc = ", ".join(f"{n} {'to ' + w[3:] if w.startswith('to:') else w}" for n, w in s["services"].items())
         out.append(f"    {i}. {s['machine']}: {s['do'].replace('_', ' and ')}" + (f", {s['when']}" if s["when"] else "") + (f" [{svc}]" if svc else "") + f". {s['why']}")
-    return out + [f"    Safeguard: {g}" for g in plan["safeguards"]]
+    return out + [f"    Safeguard: {guard_line(g)}" for g in plan["safeguards"]]
+
+
+def guard_line(g: Any) -> str:
+    if isinstance(g, str):
+        return g
+    return (f"Before {g['before']} starts, confirmed by the owner: " if g["before"] else "") + g["what"]
 
 
 def _json(text: str) -> Dict[str, Any]:

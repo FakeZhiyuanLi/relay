@@ -58,6 +58,7 @@ class Machine:
     ssh: str = ""  # how the other machines reach it to copy a service from it ("": its name; "local": same host)
     services_dir: str = "~/relay-services"
     port_offset: int = 0  # added to the services' ports here, where another program holds them
+    start: str = ""  # "HH:MM" UTC: the plan the person approved fixes this machine's start ("": its agent may name one)
 
 
 @dataclass
@@ -147,6 +148,16 @@ class Service:
     program: bool = False  # its code is in the service's `program` folder, mounted read-only at /app
     memory_mb: int = 0
     load_per_100: float = 0.0  # cpu units per 100 requests a minute, if known (agents weigh it)
+    move_to: str = ""  # where the agreed plan sends it in its home's slot: a machine, or "down" ("": the host decides)
+
+
+@dataclass
+class Condition:
+    """Something the person confirms before a machine may start its slot. The channel asks right after the approval and
+    refuses the machine's going_down until every one of them is confirmed; "skip" leaves the machine out for today."""
+
+    before: str
+    text: str
 
 
 @dataclass
@@ -215,6 +226,7 @@ class Config:
     rules: Rules = field(default_factory=Rules)
     jobs: List[Job] = field(default_factory=list)
     services: List[Service] = field(default_factory=list)
+    conditions: List[Condition] = field(default_factory=list)
     router: RouterCfg = field(default_factory=RouterCfg)
     model: ModelCfg = field(default_factory=ModelCfg)
     labmon: LabMonCfg = field(default_factory=LabMonCfg)
@@ -283,7 +295,7 @@ def _take(section: Dict[str, Any], cls: Any, where: str) -> Any:
 
 
 def from_dict(raw: Dict[str, Any]) -> Config:
-    allowed = {"machine", "rules", "model", "labmon", "hub", "console", "job", "service", "router"}
+    allowed = {"machine", "rules", "model", "labmon", "hub", "console", "job", "service", "router", "condition"}
     extra = sorted(set(raw) - allowed)
     if extra:
         raise ConfigError("unknown sections: " + ", ".join(extra))
@@ -297,11 +309,15 @@ def from_dict(raw: Dict[str, Any]) -> Config:
     services_raw = raw.get("service") or []
     if not isinstance(services_raw, list):
         raise ConfigError("[[service]] must be a list of tables")
+    conditions_raw = raw.get("condition") or []
+    if not isinstance(conditions_raw, list):
+        raise ConfigError("[[condition]] must be a list of tables")
     cfg = Config(
         machines=machines,
         rules=_take(raw.get("rules", {}), Rules, "rules"),
         jobs=[_take(j, Job, "job") for j in jobs_raw],
         services=[_take(s, Service, "service") for s in services_raw],
+        conditions=[_take(c, Condition, "condition") for c in conditions_raw],
         router=_take(raw.get("router", {}), RouterCfg, "router"),
         model=_take(raw.get("model", {}), ModelCfg, "model"),
         labmon=_take(raw.get("labmon", {}), LabMonCfg, "labmon"),
@@ -353,8 +369,17 @@ def validate(cfg: Config) -> None:
             raise ConfigError(f"{m.name}: patched must be true or false")
         if m.runtime not in ("", "podman", "docker", "process"):
             raise ConfigError(f"{m.name}: runtime must be podman or docker")
-        if not m.patched and (m.name in cfg.rules.last_slots or m.name in cfg.rules.pin_starts):
+        if not m.patched and (m.name in cfg.rules.last_slots or m.name in cfg.rules.pin_starts or m.start):
             raise ConfigError(f"{m.name}: a helper (patched = false) has no slot to fix")
+        if m.start and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", m.start):
+            raise ConfigError(f"{m.name}: start must be HH:MM (UTC)")
+        if m.start and cfg.rules.service_guidance == "options":
+            raise ConfigError(f"{m.name}: start needs [rules] service_guidance \"guided\"")
+    for c in cfg.conditions:
+        if c.before not in cfg.slotted:
+            raise ConfigError(f"condition: {c.before!r} takes no slot in this run")
+        if not isinstance(c.text, str) or not 1 <= len(c.text.strip()) <= 500:
+            raise ConfigError(f"condition before {c.before}: text must have 1 to 500 characters")
     _validate_moves(cfg)
     snames = [s.name for s in cfg.services]
     if len(set(snames)) != len(snames):
@@ -364,6 +389,8 @@ def validate(cfg: Config) -> None:
             raise ConfigError(f"bad service name {s.name!r}")
         if s.home not in names:
             raise ConfigError(f"service {s.name}: home {s.home!r} is not a machine")
+        if s.move_to and (s.move_to not in names + ["down"] or s.move_to == s.home or not s.movable):
+            raise ConfigError(f"service {s.name}: move_to must be \"down\" or another machine than its home, for a movable service")
         if not isinstance(s.movable, bool):
             raise ConfigError(f"service {s.name}: movable must be true or false")
         if not isinstance(s.size, int) or isinstance(s.size, bool) or s.size < 1:

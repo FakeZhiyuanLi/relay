@@ -369,6 +369,7 @@ CONSOLE_JS = r"""'use strict';
       // T1: after approval only the answer allows the reboot (approve is refused once a version is approved).
       items.push('Answer help #' + h.id + ': relay answer ' + h.id + ' "…"' +
         (h.reason === 'services_held' ? ' --decision down|wait|skip' :
+         h.reason === 'condition' ? ' --decision confirmed|skip' :
          ['overdue', 'timeout', 'no_checker', 'move', 'services_away'].includes(h.reason) ? ' --decision wait|skip' : '') +
         (guests && !allowed.includes(asked.from) ? ' (' + guestsText(asked.from, state.approved || state.approve_requested, !!state.approved, h.id) + ')' : ''));
     });

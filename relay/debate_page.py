@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 from typing import Any, Dict, List
 
-from .debate import HUB, Debate
+from .debate import HUB, Debate, guard_line
 
 TITLES = {"facts": "What each machine told", "propose": "Five plans, made without seeing each other", "challenge": "Challenges", "answer": "Answers and changed plans",
           "vote": "Votes"}
@@ -43,7 +43,7 @@ def page(d: Debate, refresh: bool = False) -> str:
             + f"</td><td>{_e(s['why'])}</td></tr>" for i, s in enumerate(p["steps"], 1))
         return (f'<div class=wide><table><tr><th></th><th>Machine</th><th>What</th><th>Its services</th><th>Why</th></tr>{rows}</table></div>'
                 f'<p class=meta>By the hub\'s sum: {_e(d.sum_line(e))}.</p>'
-                + ("<p class=meta>Before and after:</p><ul>" + "".join(f"<li>{_e(g)}</li>" for g in p["safeguards"]) + "</ul>" if p["safeguards"] else ""))
+                + ("<p class=meta>Before and after:</p><ul>" + "".join(f"<li>{_e(guard_line(g))}</li>" for g in p["safeguards"]) + "</ul>" if p["safeguards"] else ""))
 
     out = []
     o = d.outcome
