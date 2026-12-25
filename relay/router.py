@@ -33,7 +33,6 @@ from .hub import _raise_nofile
 from .practice import write_private
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade"}
-MAX_REQUEST = 32 * 1024 * 1024
 MOVER_GONE_S = 40.0  # a mover asks for work at least this often (its question waits up to COMMAND_WAIT_S)
 COMMAND_WAIT_S = 20.0
 UNHEALTHY_TRIES = 3  # failed health probes in a row before the live copy is started again
@@ -407,9 +406,9 @@ def _proxy(router: Router, service: str) -> Any:
 
         def _forward(self) -> None:
             n = self.headers.get("Content-Length")
-            if self.headers.get("Transfer-Encoding") or (n is not None and (not n.isdigit() or int(n) > MAX_REQUEST)):
+            if self.headers.get("Transfer-Encoding") or (n is not None and (not n.isdigit() or int(n) > router.cfg.router.max_request_mb * 1024 * 1024)):
                 self.close_connection = True
-                self._answer(413, "send a body of at most 32 MB with Content-Length")
+                self._answer(413, f"send a body of at most {router.cfg.router.max_request_mb} MB with Content-Length")
                 return
             body = self.rfile.read(int(n)) if n else None
             t0 = time.monotonic()

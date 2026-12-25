@@ -35,6 +35,8 @@ there. The router tries three times, then the agent must ask the person: the mac
   and never sent twice.
 - Users wait as long as stopping, the last copy and starting take. The last copy reads all of the data on both sides,
   so a large service waits longer. There is no streaming replication.
+- A request body may have up to `max_request_mb` (32); each one waits in the router's memory during a switch. A service
+  that takes few connections at once needs a lower `upstream_max` (Python's `http.server` queues five).
 - HTTP only: no WebSockets, and a service with open connections that never end cannot be drained (the switch gives up).
 - The router opens a connection for each request. A computer has about 16,000 ports for them and frees one after 30
   seconds (macOS), so it is for services with up to a few hundred requests a second.

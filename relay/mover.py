@@ -30,6 +30,7 @@ from .router import COMMAND_WAIT_S, probe
 
 SSH = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 PREFIX = "relay-svc-"
+CATATONIT = ("/usr/libexec/podman/catatonit", "/usr/libexec/catatonit/catatonit", "/usr/bin/catatonit")  # podman's --init
 
 
 class MoveError(RuntimeError):
@@ -71,6 +72,10 @@ class Containers:
                 "--security-opt", "no-new-privileges", "--user", uid, "-p", f"{address}:{port}:{sc.container_port or sc.port}"]
         if self.tool == "podman":
             argv += ["--userns", "keep-id"]
+        if self.tool == "docker" or any(os.path.exists(p) for p in CATATONIT):
+            # A program that does not handle SIGTERM ignores it as a container's first process, and every stop would
+            # last until the kill while users wait. A small init in front of it passes the signal on.
+            argv += ["--init"]
         if sc.memory_mb:
             argv += ["--memory", f"{sc.memory_mb}m"]
         argv += ["-e", f"PORT={sc.container_port or sc.port}"]  # as a plain process gets it

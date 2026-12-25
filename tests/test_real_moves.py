@@ -300,6 +300,12 @@ class Switching(Base):
         self.assertNotIn("hold_at_s", self.live().history[0])
         self.assertEqual(self.get("/health")[1], "rack2")
 
+    def test_a_request_larger_than_allowed_is_refused_and_one_within_is_passed_on(self):
+        self.cfg.router.max_request_mb = 1
+        self.up()
+        for size, want in ((900_000, 201), (1_200_000, 413)):
+            self.assertIn(self.get("/notes", "POST", {"id": f"s{size}", "text": "x" * size})[0], (want, 0) if want == 413 else (want,))
+
     def test_a_restarted_router_remembers_where_the_service_is(self):
         self.up()
         self.want("rack-laptop")
@@ -637,6 +643,10 @@ class ContainerCommands(unittest.TestCase):
             self.assertIn(pair, list(zip(argv, argv[1:])))
         self.assertIn("/home/u/relay-services/notes/program:/app:ro,Z", argv)
         self.assertNotIn("--privileged", argv)
+        for there in (True, False):
+            with mock.patch.object(mover, "_run", return_value="") as run, mock.patch.object(mover.os.path, "exists", return_value=there):
+                mover.Containers("podman").start(cfg.services[0], "100.1.2.3", 8123, "/x/data")
+            self.assertEqual("--init" in run.call_args[0][0], there)
 
 
 class LastCopy(unittest.TestCase):
