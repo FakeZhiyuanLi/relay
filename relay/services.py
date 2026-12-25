@@ -130,6 +130,9 @@ class ServiceRules:
         if not v["movable"]:
             return []
         out = []
+        agreed = next((x.move_to for x in self.cfg.services if x.name == name), "")
+        if agreed == "down" and v["host"] == v["home"]:
+            return []  # the agreed plan lets it go down with its home: the channel asks the person
         for t in self.names:
             if t == v["host"]:
                 continue

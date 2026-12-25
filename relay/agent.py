@@ -915,7 +915,9 @@ your slot takes.""")
                 + f" ({held})"
                 + (f". {self.machine} claims slot {fixed[self.machine]}." if self.machine in fixed
                    else f". The other machines claim slots 1-{free}.")
-                + (f" The agreed plan starts {self.machine} at {self.me.start} UTC: propose with data.start \"{self.me.start}\"." if self.me.start else ""))
+                + (f" The agreed plan starts {self.machine} at {self.me.start} UTC: propose with data.start \"{self.me.start}\"." if self.me.start else "")
+                + (f" The person must confirm {n} condition{'s' if n > 1 else ''} before {self.machine} may start (the channel asks them): while help_open lists "
+                   "such a question, wait; do not ask yourself." if (n := sum(c.before == self.machine for c in self.cfg.conditions)) else ""))
 
     def _jobs_line(self) -> str:
         """The scheduled jobs this machine must stay up for (a rule the channel enforces)."""

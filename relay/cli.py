@@ -639,6 +639,8 @@ def cmd_debate(args: argparse.Namespace) -> int:
     from .debate import Debate, Refused
     from .debate_page import page
 
+    if args.what in ("serve", "join"):
+        return _debate_live(args)
     path = expand(args.db)
     if args.what != "open" and not os.path.exists(path):
         raise FileNotFoundError(f"no debate at {path}")
@@ -691,6 +693,48 @@ def cmd_debate(args: argparse.Namespace) -> int:
             print("THE OTHERS ARE STILL SPEAKING. Run `next` again.")
             return 0
         _time.sleep(0.3)
+
+
+def _debate_live(args: argparse.Namespace) -> int:
+    """`relay debate serve`: the hub of a debate; `relay debate join MACHINE`: that machine's agent, run on the machine itself."""
+    import time as _time
+
+    from .debate_live import DebateHub, GaveUp, take_part
+    from .llm import HubModel
+
+    cfg = load(args.config)
+    if args.what == "join":
+        from .local_facts import measure
+
+        if args.file not in cfg.names or not args.token_file:
+            raise ValueError(f"name the machine this runs on ({', '.join(cfg.names)}) and give --token-file")
+        wrong, _ = host_check(cfg, args.file)
+        if wrong:
+            raise ValueError(wrong)  # its facts would be another machine's
+        with open(expand(args.token_file), encoding="utf-8") as f:
+            token = f.read().strip()
+        host, port = _split_listen(cfg.hub.listen)
+        client = HubClient(args.hub or f"http://{host}:{port}", token, timeout=90)
+        try:
+            print(f"relay debate {args.file}: {take_part(client, HubModel(client), measure(), lambda s: _say(f'relay debate {args.file}: {s}', sys.stdout))}", flush=True)
+        except GaveUp as e:
+            print(f"relay debate {args.file}: gave up: {e}", file=sys.stderr, flush=True)
+            return 1
+        return 0
+    with open(expand(args.file), encoding="utf-8") as f:
+        question = json.load(f)
+    store = Store(args.db)
+    run = args.run or _time.strftime("debate-%Y%m%dT%H%M%SZ", _time.gmtime())
+    hub = DebateHub(cfg, store, run, Tokens.load(cfg.hub.tokens), question)
+    bound = hub.serve(*_split_listen(cfg.hub.listen))
+    print(f"relay {__version__}: debate {run} on http://{bound[0]}:{bound[1]}, model {cfg.model.name}, budget ${cfg.model.budget_usd:.2f}", flush=True)
+    done = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    signal.signal(signal.SIGINT, lambda *_: done.set())
+    done.wait()
+    hub.shutdown()
+    store.close()
+    return 0
 
 
 def _revision() -> str:
@@ -917,8 +961,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.set_defaults(func=cmd_router)
 
     s = sub.add_parser("debate", help="one agent for each machine debates how an upgrade should go; changes nothing")
-    s.add_argument("what", choices=["open", "next", "say", "status", "page", "carry"])
-    s.add_argument("file", nargs="?", help="open: the question (JSON); next and say: the machine that speaks; page: the file to write; carry: the run's config to write")
+    s.add_argument("what", choices=["open", "next", "say", "status", "page", "carry", "serve", "join"])
+    s.add_argument("file", nargs="?", help="open: the question (JSON); next and say: the machine that speaks; page: the file to write; carry: the run's config to write; serve: the "
+                   "question (JSON), for agents that run on their own machines; join: the machine this runs on")
+    s.add_argument("--token-file", help="join: the file with this machine's token")
     s.add_argument("--plan", metavar="MACHINE", help="carry: whose plan the person chose, when the agents did not agree")
     s.add_argument("--utc-offset", type=float, metavar="HOURS", help="carry: the time zone of the plan's times (default: this machine's)")
     s.add_argument("--db", default="~/.local/state/relay/debates.sqlite3")
