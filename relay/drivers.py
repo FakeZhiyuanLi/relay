@@ -474,7 +474,7 @@ class RealDriver:
             where = self.mover.where()
         except Exception:
             where = {}
-        svcs = {s.name: {"users": [[now, round(where[s.name]["requests_10min"] / 10)]], "load_per_100": s.load_per_100}
+        svcs = {s.name: {"users": [[now, round(where[s.name]["requests_per_min"])]], "load_per_100": s.load_per_100}
                 for s in self.cfg.services if s.home == self.machine and s.name in where}
         if svcs:
             out["services"] = svcs

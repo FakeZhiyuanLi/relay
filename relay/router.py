@@ -66,6 +66,13 @@ class Live:
         self.next_start = 0.0
         self.history: List[Dict[str, Any]] = []  # switches, with what each step took
         self.recent: List[float] = []  # request times of the last ten minutes
+        self.since = time.time()  # when this router began to count them
+
+
+    def per_minute(self, now: float) -> float:
+        """Requests a minute, now: over the last two minutes, or since the router started if that is less."""
+        window = min(120.0, now - self.since)
+        return round(sum(1 for t in self.recent if t > now - window) * 60 / window, 1) if window >= 5 else 0.0
 
 
 class Router:
@@ -297,7 +304,7 @@ class Router:
                 want = ((self.hub.get("services") or {}).get(n) or {}).get("host") or s.live
                 out[n] = {"live": s.live, "wanted": want, "epoch": s.epoch, "healthy": s.healthy, "switching": s.switching,
                           "error": s.error, "gave_up": want != s.live and s.tries >= MAX_SWITCH_TRIES and not s.switching,
-                          "requests_10min": len(s.recent), "history": s.history[-20:]}
+                          "requests_per_min": s.per_minute(now), "history": s.history[-20:]}
             return {"services": out, "movers": {m: self.connected(m) for m in self.cfg.names}}
 
     # ---------------------------------------------------------------- requests

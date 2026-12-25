@@ -17,6 +17,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -142,7 +143,9 @@ class Processes:
             time.sleep(0.02)
         if self._pid(sc.name):
             os.kill(pid, signal.SIGKILL)
-            time.sleep(0.2)
+            end = time.monotonic() + 5  # a busy machine takes its time
+            while self._pid(sc.name) and time.monotonic() < end:
+                time.sleep(0.02)
         if self._pid(sc.name):
             raise MoveError(f"{sc.name} is still running")
 
@@ -213,20 +216,39 @@ class Mover:
         for sub in (["program"] if sc.program else []) + (["data"] if sc.data_dir or self.me.runtime == "process" else []):
             mine = os.path.join(self.base, sc.name, sub)
             os.makedirs(mine, mode=0o700, exist_ok=True)
-            out = _run(["rsync", "-a", "--delete", "--stats", *(["--checksum"] if last else []), "-e", " ".join(SSH[:1] + SSH[2:]), self._source(source, theirs + "/" + sub), mine + "/"],
-                       timeout, f"copying {sc.name}'s {sub} from {source}")
+            for attempt in range(1 if last else 3):
+                try:
+                    out = _run(["rsync", "-a", "--delete", "--stats", *(["--checksum"] if last else []), "-e", " ".join(SSH[:1] + SSH[2:]), self._source(source, theirs + "/" + sub), mine + "/"],
+                               timeout, f"copying {sc.name}'s {sub} from {source}")
+                    break
+                except MoveError:  # the service writes meanwhile: a file changed or went away under rsync
+                    if last or attempt == 2:
+                        raise
+                    time.sleep(0.3)
             m = re.search(r"Total (?:transferred file size|file size): ([\d,.]+)", out)
             total += int(re.sub(r"[^\d]", "", m.group(1))) if m else 0
         return {"copy_s": round(time.monotonic() - t0, 3), "bytes": total}
+
+    def _launch(self, sc: Service) -> None:
+        """Start this machine's copy, whose earlier one was stopped. Nothing may answer on its port before that: another
+        program there would pass for the copy, and users' writes would go to it and be lost."""
+        addr, end = self.cfg.service_addr(sc.name, self.machine), time.monotonic() + 3
+        while True:
+            try:
+                socket.create_connection(addr, timeout=1).close()
+            except OSError:
+                break
+            if time.monotonic() >= end:  # a moment for the stopped copy's port to be let go
+                raise MoveError(f"something else answers on {sc.name}'s port ({addr[1]}) on {self.machine}")
+            time.sleep(0.1)
+        self.rt.start(sc, *addr, self.data(sc.name))
 
     def _healthy(self, sc: Service, seconds: float) -> None:
         end, said = time.monotonic() + seconds, None
         while time.monotonic() < end:
             ok, said = probe(self.cfg.service_addr(sc.name, self.machine), sc.health, 2.0)
             if ok:
-                # The answer must be this copy's: another program on its port would answer just as well, and users'
-                # writes would go to it. A copy that could not get its port has ended (or ends in a moment).
-                time.sleep(0.3)
+                # The port was free before the start (_launch). A copy that lost it since then has ended.
                 if sc.name in self.rt.running():
                     return
                 raise MoveError(f"something else answers on {sc.name}'s port on {self.machine}: the copy itself ended")
@@ -250,7 +272,7 @@ class Mover:
                     if service not in self.rt.running():
                         os.makedirs(self.data(service), mode=0o700, exist_ok=True)
                         self.rt.stop(sc, r.stop_s)  # a stopped container of that name
-                        self.rt.start(sc, *self.cfg.service_addr(service, self.machine), self.data(service))
+                        self._launch(sc)
                     self._healthy(sc, r.step_s * 0.8)
                     return {"ok": True}
                 if op in ("prepare", "take", "trial") and source:
@@ -259,7 +281,7 @@ class Mover:
                     self.rt.stop(sc, 1)  # a trial copy: nothing of it is kept
                     out = self._copy(sc, source, r.step_s * 0.6 if op == "take" else r.prepare_s, last=op == "take")
                     if op != "prepare":
-                        self.rt.start(sc, *self.cfg.service_addr(service, self.machine), self.data(service))
+                        self._launch(sc)
                         self._healthy(sc, r.step_s * 0.8)
                     return {"ok": True, **out}
                 return {"ok": False, "error": f"unknown step {op}"}

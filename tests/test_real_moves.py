@@ -462,6 +462,76 @@ command = ["{sys.executable}", "{NOTES}"]
         self.assertEqual(planning["runtimes"], ["process"])
 
 
+class RightPlace(Choosing):
+    """Two services, two places with room for one each: the busy one fits only the big machine. Who is busy, and how big
+    each machine is, no agent is told: the host measures its services, each machine offers what it has, in notes."""
+
+    def setUp(self):
+        super().setUp()
+        for m in ("rack2", "rack-laptop", "ms1"):
+            self.cfg.machine(m).patched = m == "rack2"
+            self.cfg.machine(m).capacity = 2 if m == "rack2" else 1
+
+    def test_the_service_leaves_before_its_home_goes_down_and_comes_back(self):
+        for busy, quiet in (("notes", "wiki"), ("wiki", "notes")):
+            with self.subTest(busy=busy):
+                self.place(busy, quiet)
+                self.down()
+                self.setUp()
+
+    def place(self, busy, quiet):
+        case = self
+
+        class Sharing(ScriptedModel):
+            """Tells the others its planning facts, and puts its services by theirs (what a good model should do)."""
+
+            def __init__(self, cpu):
+                super().__init__("clean")
+                self.cpu = cpu
+
+            def decide(self, ctx):
+                me, st, p = ctx["machine"], ctx["state"], ctx["status"].get("planning") or {}
+                if st["approved"] is None and me in ((st.get("notes_window") or {}).get("waiting_for") or []):
+                    data = {"offer": {"cpu": self.cpu, "own_load": p["own_load"], "runtimes": p["runtimes"]}}
+                    if p.get("services"):
+                        data["forecast"] = p["services"]
+                    return json.dumps({"action": "post", "args": {"type": "note", "to": ["all"], "body": "my facts", "data": data}, "why": "x"})
+                case.notes.update({m["from"]: m["data"] for m in ctx["recent"] if m["type"] == "note"})
+                return super().decide(ctx)
+
+            def _target(self, ctx, name, v):
+                users = {n: f["users"][0][1] for n, f in case.notes["rack2"]["forecast"].items()}
+                cpu = {m: n["offer"]["cpu"] for m, n in case.notes.items() if m != "rack2"}
+                order = sorted(cpu, key=cpu.get, reverse=users[name] == max(users.values()))
+                return next((m for m in order if m in ctx["state"]["targets"].get(name, [])), None)
+        self.notes = {}
+        real_up, stop = self.up, threading.Event()
+        self.addCleanup(stop.set)
+
+        def up(state):
+            real_up(state)
+
+            def load(name, every):
+                host, port = self.router.services[name].listen.split(":")
+                while not stop.wait(every):
+                    try:
+                        with socket.create_connection((host, int(port)), timeout=5) as s:
+                            s.sendall(b"GET /health HTTP/1.0\r\n\r\n")
+                            s.recv(100)
+                    except OSError:
+                        pass
+            for name, every in ((busy, 0.03), (quiet, 0.5)):
+                threading.Thread(target=load, args=(name, every), daemon=True).start()
+            time.sleep(6)
+        self.up = up
+        msgs = self.day(rack2=Sharing(12), rack_laptop=Sharing(8), ms1=Sharing(24))
+        stop.set()
+        sent = {m["data"]["service"]: m["data"]["to"] for m in msgs if m["type"] == "move_service"}
+        self.assertEqual(sent, {busy: "ms1", quiet: "rack-laptop"}, self.notes)
+        rate = {n: f["users"][0][1] for n, f in self.notes["rack2"]["forecast"].items()}
+        self.assertGreater(rate[busy], 5 * rate[quiet])
+
+
 class NeverDownWithUsers(WholeDay):
     """The channel says the service moved, but its users did not: the machine must not go down under them."""
 
@@ -557,6 +627,17 @@ class ContainerCommands(unittest.TestCase):
 
 
 class LastCopy(unittest.TestCase):
+    def test_a_file_that_changes_under_the_first_copy_is_no_failure_but_the_last_copy_must_be_whole(self):
+        from unittest import mock
+
+        from relay import mover
+        with tempfile.TemporaryDirectory() as d:
+            m = Mover("rack-laptop", loads(text(d, 1, 2, 3, base_port())), "t")
+            for op, calls, ok in (("prepare", 2, True), ("take", 1, False)):
+                bad = [mover.MoveError("rsync failed (24): some files vanished"), "Total file size: 3 B"]
+                with mock.patch.object(mover, "_run", side_effect=bad) as run, mock.patch.object(m.rt, "start"):
+                    self.assertEqual((m.do(op, "notes", "rack2")["ok"], run.call_count), (ok, calls), op)
+
     def test_another_program_on_the_port_is_not_taken_for_the_copy(self):
         import http.server
         with tempfile.TemporaryDirectory() as d:

@@ -85,7 +85,8 @@ ones, the slowest one, and whether every confirmed note is still there.
 
 - rsync skips files whose size and time in seconds match. A test run lost 24 confirmed notes to it: hence `--checksum`.
 - A copy whose port was taken by another program ended, and that program answered the health check in its place: users
-  wrote 41 notes to a stranger. The mover now makes sure that its own copy is the one running.
+  wrote 41 notes to a stranger. The mover now makes sure that nothing answers on the port before it
+  starts a copy (a first fix, which looked only afterwards, failed on a busy machine).
 - On the first two real machines the service moved and came back without a failed request, and died when the agents'
   units ended: systemd stopped the container with the agent that started it. Containers now get a scope of their own.
 - After a failed switch that held 700 requests, letting them all go at once overran the copy that had just started, and
