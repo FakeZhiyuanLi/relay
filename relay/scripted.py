@@ -108,6 +108,8 @@ class ScriptedModel:
             fail = [m for m in inbox if m["type"] == "check_result" and m.get("data", {}).get("machine") == me]
             return _post("rollback", re=fail[-1]["id"] if fail else None,
                          body=f"My check failed; rolling {me} back.", why="A failed check means a rollback.")
+        if phase == "done" and st["approved"] is None and me in ((st.get("notes_window") or {}).get("waiting_for") or []):
+            return _post("note", body=f"{me} helps today; it has no facts to add.", why="The channel takes proposals after every note.")
         if phase in ("awaiting_check", "done"):
             return self._negotiate_extras(ctx) or _answer("wait", {"seconds": 60}, "Waiting for others.")
 
