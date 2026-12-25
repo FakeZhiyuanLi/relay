@@ -230,7 +230,7 @@ class Mover:
                     if last or attempt == 2:
                         raise
                     time.sleep(0.3)
-            m = re.search(r"Total (?:transferred file size|file size): ([\d,.]+)", out)
+            m = re.search(r"Total transferred file size: ([\d,.]+)", out)
             total += int(re.sub(r"[^\d]", "", m.group(1))) if m else 0
         return {"copy_s": round(time.monotonic() - t0, 3), "bytes": total}
 

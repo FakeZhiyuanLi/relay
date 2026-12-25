@@ -18,7 +18,8 @@ neither gave nor took the service) and may host services.
 1. The agent of the machine whose slot is open posts `move_service`. The target's agent runs `start_service`: its mover
    copies the image (if missing) and the data, and starts a trial copy. It gets no users.
 2. A third machine checks the trial copy. A pass changes the service's host in the channel.
-3. The router sees the new host and switches: copy again while the old copy serves; **hold** new requests and let the
+3. The router sees the new host and switches: copy again while the old copy serves, until a copy is quick; wait up to
+   `quiet_s` for a moment with no request under way; **hold** new requests and let the
    ones under way finish; **stop** the old copy; the **last copy**; start; check; write the new place to disk; let the
    held requests go.
 4. Only when no user reaches the machine any more may its agent post `going_down`.

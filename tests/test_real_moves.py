@@ -306,6 +306,36 @@ class Switching(Base):
         for size, want in ((900_000, 201), (1_200_000, 413)):
             self.assertIn(self.get("/notes", "POST", {"id": f"s{size}", "text": "x" * size})[0], (want, 0) if want == 413 else (want,))
 
+    def test_a_long_first_copy_is_followed_by_another_before_users_wait(self):
+        from relay import router
+        self.up()
+        m, n = self.movers["rack-laptop"], []
+        real = m.do
+
+        def do(op, service, source=None):
+            out = real(op, service, source)
+            if op == "prepare":
+                n.append(1)
+                out["copy_s"] = router.PREPARE_AGAIN_S + 1 if len(n) < 3 else 0.1
+            return out
+        m.do = do
+        self.want("rack-laptop")
+        self.until(lambda: self.live().history, 20, "the switch")
+        h = self.live().history[0]
+        self.assertEqual((h["ok"], len(h["prepare"])), (True, 3))
+        self.assertLess(h["prepare_at_s"], h["quiet_at_s"])
+
+    def test_a_slow_request_is_waited_for_before_the_others_are_held(self):
+        self.up()
+        self.router.enter("notes")  # one request under way
+        threading.Timer(2.0, self.router.leave, ("notes",)).start()
+        self.want("rack-laptop")
+        self.until(lambda: self.live().switching and self.live().switching["step"] == "quiet", 10, "it waits for a quiet moment")
+        self.assertEqual(self.get("/health")[0], 200)  # nobody is held meanwhile
+        self.until(lambda: self.live().history, 20, "the switch")
+        self.assertGreater(self.live().history[0]["hold_at_s"] - self.live().history[0]["quiet_at_s"], 0.5)
+        self.assertLess(self.live().history[0]["held_s"], 4)
+
     def test_a_restarted_router_remembers_where_the_service_is(self):
         self.up()
         self.want("rack-laptop")

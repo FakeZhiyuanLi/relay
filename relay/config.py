@@ -156,6 +156,7 @@ class RouterCfg:
     listen: str = ""  # where movers and `relay router --status` reach it
     state: str = "~/.local/state/relay/router.json"
     prepare_s: int = 1800  # the copy made while the old one still serves
+    quiet_s: int = 10  # before it holds requests it waits this long for a moment with none under way
     drain_s: int = 10  # requests under way get this long to finish
     step_s: int = 20  # stopping, the last copy and starting: each at most this long
     hold_s: int = 60  # a request waits at most this long during a switch
@@ -455,7 +456,7 @@ def _validate_moves(cfg: Config) -> None:
             raise ConfigError(f"{a!r} must be HOST:PORT")
     if len(set(addrs)) != len(addrs):
         raise ConfigError("[router] listen and the services' listen must differ")
-    for k in ("prepare_s", "drain_s", "step_s", "hold_s", "stop_s", "upstream_s", "connect_s", "upstream_max", "max_request_mb"):
+    for k in ("prepare_s", "quiet_s", "drain_s", "step_s", "hold_s", "stop_s", "upstream_s", "connect_s", "upstream_max", "max_request_mb"):
         v = getattr(cfg.router, k)
         if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 86400:
             raise ConfigError(f"[router] {k} must be a whole number, at least 1")

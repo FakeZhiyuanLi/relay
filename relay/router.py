@@ -38,6 +38,8 @@ COMMAND_WAIT_S = 20.0
 UNHEALTHY_TRIES = 3  # failed health probes in a row before the live copy is started again
 RETRY_SWITCH_S = 20.0  # a switch that failed is tried again after this long, at most MAX_SWITCH_TRIES times
 MAX_SWITCH_TRIES = 3
+PREPARE_TIMES = 4  # copies made while the old copy serves, until one takes no longer than PREPARE_AGAIN_S
+PREPARE_AGAIN_S = 5.0
 START_AGAIN_S = 15.0
 
 
@@ -198,10 +200,20 @@ class Router:
             return False
 
         step("prepare")
-        res = self.command(to, service, "prepare", r.prepare_s, source=frm)
-        if not res.get("ok"):
-            return give_up(f"prepare: {res.get('error')}")
-        took["prepare"] = {k: res[k] for k in ("copy_s", "bytes") if k in res}
+        took["prepare"] = []
+        for _ in range(PREPARE_TIMES):
+            res = self.command(to, service, "prepare", r.prepare_s, source=frm)
+            if not res.get("ok"):
+                return give_up(f"prepare: {res.get('error')}")
+            took["prepare"].append({k: res[k] for k in ("copy_s", "bytes") if k in res})
+            if res.get("copy_s", 0) <= PREPARE_AGAIN_S:
+                break  # what changed during a long copy would be copied while users wait: copy again first
+
+        step("quiet")
+        with self.cond:
+            end = time.monotonic() + r.quiet_s
+            while s.inflight and time.monotonic() < end:  # one slow transfer would make everybody wait for its end
+                self.cond.wait(max(0.01, end - time.monotonic()))
 
         step("hold")
         with self.cond:
