@@ -150,7 +150,7 @@ class ScriptedModel:
                          data=data, why="Claim my slot.")
 
         # 5. Agree.
-        if st["approved"] is None and len(st["schedule"]) == len(st["phases"]) and not ctx["agreed_current"]:
+        if st["approved"] is None and len(st["schedule"]) == len(st["phases"]) - len(st.get("helpers") or []) and not ctx["agreed_current"]:
             return _post("agree", data={"version": st["version"]}, body=f"{me} agrees to version {st['version']}.",
                          why="Every machine holds a slot.")
 

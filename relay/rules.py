@@ -337,7 +337,8 @@ class State:
         self.approve_requested: Optional[int] = None
         self.approved: Optional[int] = None
         self.approved_ts: Optional[float] = None
-        self.phase: Dict[str, str] = {m: PENDING for m in names}
+        # A helper (patched = false) takes no slot: it is done from the start.
+        self.phase: Dict[str, str] = {m: PENDING if cfg.machine(m).patched else DONE for m in names}
         self.down_reason: Dict[str, Optional[str]] = {m: None for m in names}
         self.check_attempts: Dict[str, int] = {m: 0 for m in names}
         self.failed_checks: Dict[str, int] = {m: 0 for m in names}
@@ -975,7 +976,7 @@ class Referee(ServiceRules):
     def fixed_slots(self) -> Dict[str, int]:
         """Slots the person fixed in the config (`last_slots`): machine -> slot, the last slots in order."""
         fixed = self.cfg.rules.last_slots
-        first = len(self.names) - len(fixed) + 1
+        first = len(self.cfg.slotted) - len(fixed) + 1
         return {m: first + i for i, m in enumerate(fixed)}
 
     def notes_window(self, now: Optional[float] = None) -> Optional[Tuple[List[str], Optional[float]]]:
@@ -1017,6 +1018,10 @@ class Referee(ServiceRules):
                            msg["re"])
         slot = msg["data"]["slot"]
         me = msg["from"]
+        if me not in self.cfg.slotted:
+            return Refusal("owner_only", f"{me} is a helper: it is not patched in this run and takes no slot", msg["re"])
+        if slot > len(self.cfg.slotted):
+            return Refusal("cite", f"this run has slots 1 to {len(self.cfg.slotted)}", msg["re"])
         fixed = self.fixed_slots()
         if fixed:
             if me in fixed and slot != fixed[me]:
@@ -1748,10 +1753,10 @@ class Referee(ServiceRules):
                         f"{m} was skipped while down. Check it from outside and post check_result: if it is "
                         "unreachable it counts as lost, and the machines it holds back can go on."))
         if mtype == "agree" and s.approved is None and s.approve_requested != s.version:
-            if len(s.leases) == len(self.names) and all(s.agreed.get(m) == s.version for m in self.names):
+            if len(s.leases) == len(self.cfg.slotted) and all(s.agreed.get(m) == s.version for m in self.cfg.slotted):
                 warnings = self.warnings()
                 lines, brief = self.approval_brief()
-                body = "\n".join([f"All {len(self.names)} agents agreed on schedule version {s.version}."] + lines
+                body = "\n".join([f"All {len(self.cfg.slotted)} agents agreed on schedule version {s.version}."] + lines
                                   + ([f"Note: {'; '.join(warnings)}."] if warnings else []))
                 if len(body) > BRIEF_MAX:
                     body = body[:BRIEF_MAX - 60] + "... (the rest is in data.machines and data.warnings)"
@@ -1992,6 +1997,7 @@ class Referee(ServiceRules):
             # Done, but on the old packages: rolled back and the re-check passed. Its updates stay pending.
             "rolled_back": sorted(m for m in self.names if s.phase[m] == DONE and s.rollbacks[m] > 0),
             "skipped": sorted(m for m in self.names if s.phase[m] == SKIPPED),
+            **({"helpers": self.cfg.helpers} if self.cfg.helpers else {}),
             "lost": self.lost(),
             "skipped_down": dict(s.skipped_down),
             "after_skip": list(s.after_skip),
@@ -2026,6 +2032,7 @@ class Referee(ServiceRules):
                 "service_checks": [{"id": rid, "machine": r["machine"], "service": r["service"], "checker": r["checker"]}
                                    for rid, r in sorted(s.service_checks.items()) if r["open"]],
                 "room": {m: max(0, self.push_room(m)) for m in self.names if self.capacity(m) > 0},
+                "services_settled": self.services_settled(),
                 "moves_closed": self.moves_closed(),
                 "targets": {n: self.move_targets(n) for n, v in self.state.svc.items() if v["movable"]},
                 "waivers": {m: list(v) for m, v in s.waivers.items()},

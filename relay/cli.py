@@ -479,10 +479,10 @@ def cmd_agent(args: argparse.Namespace) -> int:
     if args.machine not in cfg.names:
         print(f"relay: {args.machine} is not a machine in the config", file=sys.stderr)
         return 2
-    if cfg.services:
-        # The real driver cannot start a service copy or check one; an agent asked to would crash mid-run.
-        print("relay: [[service]] entries are for the simulation only; the real driver cannot move services",
-              file=sys.stderr)
+    if cfg.services and not cfg.real_services:
+        # Without a router the real driver cannot move a service; an agent asked to would fail mid-run.
+        print("relay: these [[service]] entries are for the simulation only: moving services for real needs [router] listen "
+              "and a listen address for each service", file=sys.stderr)
         return 2
     # Flags added later are read with getattr: callers (and tests) may build the Namespace without them.
     for_real = bool(getattr(args, "for_real", False))
@@ -491,6 +491,9 @@ def cmd_agent(args: argparse.Namespace) -> int:
     token_file = getattr(args, "token_file", None)
     if not token_file and not preflight_only:
         print("relay: --token-file is required (only --preflight-only runs without it)", file=sys.stderr)
+        return 2
+    if for_real and not cfg.machine(args.machine).patched:
+        print(f"relay: {args.machine} is a helper (patched = false): start its agent without --for-real", file=sys.stderr)
         return 2
     if person_step:
         why = _dry_person_step_error("" if for_real else drivers.detect_manager(), for_real)
@@ -523,6 +526,13 @@ def cmd_agent(args: argparse.Namespace) -> int:
     client = HubClient(args.hub or f"http://{host}:{port}", token, timeout=90)
     model = ScriptedModel(args.scripted) if args.scripted else HubModel(client)
     mode = "FOR REAL" if for_real else ("dry run, person step" if person_step else "dry run")
+    if cfg.real_services:
+        from .mover import Mover
+
+        driver.mover = Mover(args.machine, cfg, token, router_url=getattr(args, "router", None),
+                             say=lambda s: _say(f"relay {s}", sys.stdout))
+        driver.mover.start()
+        mode += "; services move for real" if not for_real else ""
     agent = None
     errors = 0
     while True:
@@ -535,7 +545,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             if conflict:  # T2: before this agent acts on the run (even its closing relay-priv done)
                 _say(f"relay agent {args.machine}: {conflict}")
                 return EXIT_MODE
-            if st["stopped"] or all(p in ("done", "skipped") for p in st["phases"].values()):
+            if st["stopped"] or (all(p in ("done", "skipped") for p in st["phases"].values()) and services_home(st, driver)):
                 agent._close_if_done(st)  # this machine's change, if its check passed last
                 _say(f"relay agent {args.machine}: run {'stopped' if st['stopped'] else 'finished'}", sys.stdout)
                 return 0
@@ -550,6 +560,53 @@ def cmd_agent(args: argparse.Namespace) -> int:
             errors += 1
             _say(f"relay agent {args.machine}: {e}; retrying")
             _time.sleep(min(60, 2 ** min(errors, 6)))
+
+
+def services_home(st: Dict[str, Any], driver: Any) -> bool:
+    """Every service is where the channel wants it for good, and its users too (the router gave up counts: the person
+    was told). Until then every agent stays: it copies, checks and stops for the others."""
+    if not st.get("services"):
+        return True
+    if not st.get("services_settled", True):
+        return False
+    if getattr(driver, "mover", None) is None:
+        return True
+    w = driver.mover.serving()
+    return bool(w.get("traffic_settled") or w.get("switch_failed"))
+
+
+def cmd_router(args: argparse.Namespace) -> int:
+    """Forward the services' requests and carry out checked moves, until stopped; or show where every service is."""
+    import urllib.request
+
+    from .router import Router
+
+    cfg = load(args.config)
+    if not cfg.real_services:
+        print("relay: the config has no [router] listen, or a service without listen", file=sys.stderr)
+        return 2
+    raw = _tokens_raw(cfg.hub.tokens)
+    if args.status:
+        req = urllib.request.Request(f"http://{cfg.router.listen}/services", headers={"Authorization": "Bearer " + raw["person"]})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            print(json.dumps(json.loads(r.read()), indent=2))
+        return 0
+    tokens = Tokens(raw["agents"], raw["person"], raw.get("console", ""), raw.get("app", ""))
+    host, port = _split_listen(cfg.hub.listen)
+    hub = HubClient(args.hub or f"http://{host}:{port}", raw["person"], timeout=5)
+    router = Router(cfg, tokens.who, hub.state, say=lambda s: _say(f"{time.strftime('%H:%M:%SZ', time.gmtime())} {s}", sys.stdout))
+    router.serve()
+    for s in cfg.services:
+        if s.listen:
+            _say(f"relay router: {s.name} at http://{s.listen}, live on {router.live[s.name].live}", sys.stdout)
+    signal.signal(signal.SIGTERM, lambda *_: router.stop.set())
+    try:
+        while not router.stop.wait(1.0):
+            pass
+    except KeyboardInterrupt:
+        pass
+    router.close()
+    return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -788,6 +845,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--wait", type=float, default=25.0, help="longest wait for a new message, in seconds")
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(func=cmd_agent)
+
+    s = sub.add_parser("router", help="forward the services' requests to the live copies and carry out checked moves")
+    s.add_argument("--status", action="store_true", help="show where every service is, from the running router")
+    s.set_defaults(func=cmd_router)
 
     s = sub.add_parser("report", help="write a run's report page")
     s.add_argument("--run", help="run name (default: the latest)")

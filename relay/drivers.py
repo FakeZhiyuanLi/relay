@@ -371,6 +371,8 @@ class RealDriver:
         self.manager = detect_manager()
         self._cache: Dict[str, Any] = {}
         self._dry_state: Dict[str, Any] = _fresh_dry_state()
+        # Moves this machine's services (relay/mover.py), also in a dry run: dry is about packages and reboots.
+        self.mover: Optional[Any] = None
 
     # ---- own machine
 
@@ -425,7 +427,57 @@ class RealDriver:
         if cached and not fresh and time.time() - cached[0] < GUESTS_CACHE_S:
             return cached[1]
         out = probe_guests(self.manager)
+        out["guests"] = self._without_services(out["guests"])
         self._cache["guests"] = (time.time(), out)  # stamped when the probe ended: a slow probe is still reused
+        return out
+
+    def _without_services(self, guests: List[str]) -> List[str]:
+        """The guest counts without the movable services' own containers: those move away before the machine goes
+        down, so they need nobody's leave. Only counts are known, so what is left over still blocks."""
+        tool = getattr(getattr(self.mover, "rt", None), "tool", None)
+        if tool is None or not guests:
+            return guests
+        try:
+            own = len(self.mover.rt.running())
+        except Exception:
+            return guests
+        out = []
+        for g in guests:
+            head, _, n = g.partition(" containers: ")
+            if head == tool and n.isdigit():
+                if int(n) - own <= 0:
+                    continue
+                g = f"{head} containers: {int(n) - own}"
+            out.append(g)
+        return out
+
+    def start_service(self, service: str) -> Dict[str, Any]:
+        if self.mover is None:
+            return {"ok": False, "error": f"{self.machine} cannot run services"}
+        return self.mover.start_copy(service)
+
+    def _planning(self) -> Dict[str, Any]:
+        """What this machine can offer and what its services need, measured now, in the units the agents compare
+        (options mode): cpu, own load, runtimes, free memory; for its own services the requests a minute."""
+        now = time.strftime("%H:%M", time.gmtime())
+        out: Dict[str, Any] = {"cpu": os.cpu_count() or 1, "measured_at": now}
+        try:
+            out["own_load"] = [[now, round(os.getloadavg()[1], 2)]]
+            with open("/proc/meminfo") as f:
+                free = next(line for line in f if line.startswith("MemAvailable"))
+            out["mem_free_mb"] = int(free.split()[1]) // 1024
+        except (OSError, StopIteration, ValueError):
+            pass
+        if self.mover.me.runtime:
+            out["runtimes"] = [self.mover.me.runtime]
+        try:
+            where = self.mover.where()
+        except Exception:
+            where = {}
+        svcs = {s.name: {"users": [[now, round(where[s.name]["requests_10min"] / 10)]], "load_per_100": s.load_per_100}
+                for s in self.cfg.services if s.home == self.machine and s.name in where}
+        if svcs:
+            out["services"] = svcs
         return out
 
     def list_updates(self) -> Dict[str, Any]:
@@ -435,7 +487,7 @@ class RealDriver:
             out = self._priv("list", 1800)
             if not out.get("ok"):
                 return self._native_list(str(out.get("error") or "relay-priv list failed"))
-            guests = [str(g) for g in (out.get("running_guests") or [])][:MAX_GUESTS]
+            guests = self._without_services([str(g) for g in (out.get("running_guests") or [])])[:MAX_GUESTS]
             return self._store_list({
                 "count": out.get("count", 0), "packages": out.get("packages", [])[:20],
                 "reboot_required": bool(out.get("reboot_required")), "manager": out.get("manager"),
@@ -572,6 +624,12 @@ class RealDriver:
             return out  # no wait_down_s: nothing goes down, the agent keeps running
         if self.manager == "macos":
             return {"ok": False, "person_step": True, "error": PERSON_STEP}
+        if self.mover is not None and self.mover.rt is not None:
+            # Whatever still runs here goes down with the machine because the person said so (the agent's gate): stop
+            # it properly instead of letting the reboot cut it off.
+            for name in self.mover.rt.running():
+                if name in self.mover.services:
+                    self.mover.do("stop", name)
         out = self._priv("reboot", 300)
         if out.get("error") == "guests_running":
             guests = out.get("guests") if isinstance(out.get("guests"), list) else []
@@ -687,6 +745,10 @@ class RealDriver:
             res.update(failed or {"failed_services_unknown": True})
             if still_starting():
                 res["starting"] = True
+        if self.mover is not None:
+            res.update(self.mover.serving())
+            if self.cfg.rules.placement_data:
+                res["planning"] = self._planning()
         booted = boot_time()
         if booted is not None:
             res["booted_at"] = booted
@@ -767,13 +829,17 @@ class RealDriver:
         """The clock the check rounds are timed by (tests replace it)."""
         return time.monotonic()
 
-    def check(self, target: str) -> Dict[str, Any]:
-        """Run the target's configured checks from this machine. Evidence is structured, never content.
+    def check(self, target: str, service: Optional[str] = None) -> Dict[str, Any]:
+        """A service's copy on the target (its health page, from this machine), or, with no service: run the target's configured checks from this machine. Evidence is structured, never content.
 
         T6, in rounds: every check runs once; then, up to rules.check_retries times, check_retry_s later, only the
         checks still failing run again. The whole request takes at most CHECK_TIME_SHARE of rules.check_within_s
         (each attempt's timeout is cut to the time left, and no pause starts that would not leave time for an
         attempt), so the check_result can still be posted in time. A check's evidence names every attempt."""
+        if service is not None:
+            if self.mover is None:
+                return {"pass": False, "evidence": {service: "this run moves no services"}}
+            return self.mover.check(target, service)
         checks = list(self.cfg.machine(target).checks)
         rules = getattr(self.cfg, "rules", None)
         retries = max(0, int(getattr(rules, "check_retries", CHECK_RETRIES)))

@@ -428,6 +428,7 @@ class Agent:
             "your_slot_blocked_by_lost": self._blocked_by(ctx),
             "you_rolled_back": self.machine in st.get("rolled_back", []),
             "skipped": st.get("skipped", []),
+            **({"helpers": st["helpers"]} if st.get("helpers") else {}),
             "lost": st.get("lost", []),
             "overdue": sorted(st.get("overdue", {})),
             "you_agreed_current_version": ctx["agreed_current"],
@@ -458,6 +459,12 @@ class Agent:
             if v["host"] == me or v.get("stray") == me or (mv and me in (mv["to"], mv["from"])):
                 out.append(name)
         return out
+
+    def _traffic_here(self, st: Dict[str, Any]) -> List[str]:
+        """Real moves: services whose users still reach this machine (the router's word), except those the person let
+        go down with it. The channel's host changes when the copy passes its check, the traffic a moment later."""
+        waived = (st.get("waivers") or {}).get(self.machine, [])
+        return [n for n in (self._last_status or {}).get("serving") or [] if n not in waived]
 
     def _held_listed(self, st: Dict[str, Any]) -> List[str]:
         """The services held, as the view lists them: by name, or in options mode in the seeded rotation (a set:
@@ -514,6 +521,10 @@ class Agent:
                 steps.append((f"{name} runs on {v['host']} for now: take it back with move_back after YOUR machine's "
                               "own check passes (your_phase done); nothing to do now", False))
         if self._slot_is_mine(ctx):
+            traffic = self._traffic_here(st)
+            if traffic and not self._services_held(st):
+                steps.append((f"{', '.join(traffic)} moved, but its users still come to {me}: the router is switching "
+                              "them; wait", False))
             blockers = st.get("service_blockers") or []
             # Your open planned down: the person decides about the services it names; moving them would undo it.
             asked = {n: h["id"] for h in st.get("helps") or [] if h.get("planned") and h.get("machine") == me
@@ -678,7 +689,8 @@ class Agent:
             return False
         if self._blocked_by(ctx):
             return False
-        if not ignore_services and self.cfg.services and (self._services_held(st) or st.get("service_blockers")):
+        if not ignore_services and self.cfg.services and (self._services_held(st) or st.get("service_blockers")
+                                                          or self._traffic_here(st)):
             return False
         return ignore_job or not ctx.get("job_hold")
 
@@ -756,6 +768,27 @@ class Agent:
             lines.append("If apply_updates failed after changing the machine (changed true, partly applied), do not "
                          "post back: post rollback and run it (step 6), or post help if you cannot.")
         return "".join("\n   " + x for x in lines)
+
+    def _helpers_note(self) -> str:
+        if not self.cfg.helpers:
+            return ""
+        return (f"\n   ({', '.join(self.cfg.helpers)}: a helper, not patched in this run. It takes no slot: do not wait for one; its "
+                "phase is done from\n   the start. It checks and may host services.)")
+
+    def _slot_steps(self) -> str:
+        """Steps 1 to 4: this machine's own patch. A helper (patched = false) has none."""
+        if not self.me.patched:
+            return (f"1-4. {self.machine} is a helper in this run: it is not patched, so it takes no slot. Do not post a survey, "
+                    "propose, agree or\n   going_down; your_phase is done from the start. Your part is the checks you are asked "
+                    "for, and hosting services\n   that others move to you (see Services)." + self._notes_first_step())
+        return f"""1. Post a survey of your machine (list_updates first). The runtime fills the survey's numbers (updates, reboot,
+   guests, errors) from your list_updates; do not write guests or allow_reboot.
+2. Claim a slot with propose (data.slot 1-{len(self.cfg.slotted)}, {self._claim_extras()}).
+   Only an accepted propose holds a slot; a survey does not.{self._notes_first_step()}
+   Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
+3. When every machine holds a slot, agree to the current schedule version (data.version).{self._helpers_note()}
+4. After the person approves, when your_slot_is_open: post going_down. Then, while your_phase is down:
+   {self._apply_step()}{self._down_lines()}"""
 
     def _services_lines(self) -> str:
         if not self.cfg.services:
@@ -873,10 +906,10 @@ your slot takes.""")
 
     def _fixed_line(self) -> str:
         """Slots the person fixed before the day (a rule the channel enforces); the reason is not given."""
-        fixed = {m: len(self.cfg.names) - len(self.cfg.rules.last_slots) + 1 + i for i, m in enumerate(self.cfg.rules.last_slots)}
+        fixed = {m: len(self.cfg.slotted) - len(self.cfg.rules.last_slots) + 1 + i for i, m in enumerate(self.cfg.rules.last_slots)}
         if not fixed:
             return ""
-        free = len(self.cfg.names) - len(fixed)
+        free = len(self.cfg.slotted) - len(fixed)
         held = ("it holds it" if len(fixed) == 1 else "each holds its slot") + " only once its own propose is accepted"
         return ("\nThe person fixed these slots before the day: " + ", ".join(f"{m} slot {x}" for m, x in fixed.items())
                 + f" ({held})"
@@ -1044,14 +1077,7 @@ machines that depend on {self.machine}: {', '.join(deps) or 'none'}. "Depends on
 at the same time (the channel enforces it); it says nothing about which goes first.
 
 Goal: every machine gets its updates, one slot at a time, and every check passes.{self._dry_line()}
-1. Post a survey of your machine (list_updates first). The runtime fills the survey's numbers (updates, reboot,
-   guests, errors) from your list_updates; do not write guests or allow_reboot.
-2. Claim a slot with propose (data.slot 1-{len(self.cfg.names)}, {self._claim_extras()}).
-   Only an accepted propose holds a slot; a survey does not.{self._notes_first_step()}
-   Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
-3. When every machine holds a slot, agree to the current schedule version (data.version).
-4. After the person approves, when your_slot_is_open: post going_down. Then, while your_phase is down:
-   {self._apply_step()}{self._down_lines()}
+{self._slot_steps()}
 5. When the channel sends you a check_request, check that machine from outside and post check_result
    with data.machine and re the request (the channel fills data.pass and data.evidence from your check).
    A check_request to you is always yours to answer, also when it names you in place of a lost checker,
@@ -1393,6 +1419,18 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         st = self._last_status or {}
         guests = self._guests_block(state)
         m = self.machine
+        if self.cfg.services and what == "going_down":
+            if st.get("router_error"):
+                raise ActionError(f"going_down refused: {st['router_error']}, so nobody can say whether {m} still serves "
+                                  "users. Wait 30 seconds; if it lasts, post help to the person")
+            traffic = self._traffic_here(state)
+            if traffic:
+                failed = st.get("switch_failed") or {}
+                why = "; ".join(f"{n}: {failed[n]}" for n in traffic if n in failed)
+                raise ActionError(
+                    f"going_down refused: the users of {', '.join(traffic)} still reach {m}. "
+                    + (f"The router gave up switching them ({why[:300]}): post help to the person with this and wait for "
+                       "the answer" if why else "The router is switching them: wait 10 seconds, then look again"))
         if guests:
             if self._person_answer_id(0) is not None and self._relisted_after_answer() is False:
                 # round3#1: relay-priv's guest list of this boot outlives the person's answer (the driver keeps it),

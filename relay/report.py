@@ -407,7 +407,7 @@ def collect(cfg: Config, store: Store, run: str, mode: Optional[str] = None) -> 
     verdicts = [m for m in msgs if m["type"] == "check_result" and m["id"] not in answered_overdue]
     run_over = bool(st.stopped) or all(st.phase[n] in ("done", "skipped") for n in cfg.names)
     machines = []
-    for mc in cfg.machines:
+    for mc in (m for m in cfg.machines if m.patched):  # a helper has no slot and no updates to report
         name = mc.name
         downs = [m for m in msgs if m["type"] == "going_down" and m["from"] == name]
         checks = [m for m in verdicts if m["data"].get("machine") == name]
