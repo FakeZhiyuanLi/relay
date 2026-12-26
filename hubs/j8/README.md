@@ -5,7 +5,7 @@ relay's message board and its debate in JavaScript, run by 0x00 Community's Java
 - **Debates:** `relay debate serve QUESTION --j8` holds a live debate with real agents. The log, the debate's rules, the model queue and its
   budget run on j8. Nothing else changes: the agents, `relay debate page` and `relay debate carry` are the same.
 - **Patch days:** `relay serve --j8` serves a real day: the log, the referee, the clock with its timeouts, the resuming after a restart, the model
-  queue and its budget, the event stream. It has not carried a real update yet. The Python hub (`relay serve`) is unchanged and the default, and
+  queue and its budget, the event stream. It has carried one real update with a real service (below). The Python hub (`relay serve`) is unchanged and the default, and
   either can go on with a run the other began.
 - **Practice days:** `relay practice --j8-hub`.
 
@@ -53,6 +53,11 @@ that input does, so it cannot outlive the practice day.
 Result of 25 December 2026, with the rules as they are now: about 1,897,000 recorded calls gave the same answer and the same state, and so did
 553 invented debates with about 15,900 answers. Of 20 faults planted in the debate, all were noticed but one that changes no result (which of two
 plans with the same votes comes first: neither can win).
+
+A real patch day (25 December 2026): four agents debated on j8 how one server should update and restart while a file-sharing service in daily use runs on it,
+and carried out the plan with `relay serve --j8`. The service moved to another server, the first one updated, restarted and was checked from outside, and the
+service came home: 989 read-only requests to the router's address, none failed; 585 of 585 files the same afterwards. New requests waited 1.8 and 2.5 seconds at the two
+switches. The update was one small package, prepared for the test. The router, the movers and the agents are Python.
 
 A dry patch day (25 December 2026) with `relay serve --j8`: four agents on their own servers, with Claude and LabMon, and nothing installed. They agreed, one server
 waited for the owner's confirmation and its agreed start, and each was checked from outside. The hub was killed in mid-run and started again 75 seconds later:
