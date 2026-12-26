@@ -253,6 +253,8 @@ class ScriptedModel:
         if st["approved"] is not None and st["open_slot"] == mine and ctx["my_phase"] == "pending":
             if any(v.get("move") for v in svcs.values()):
                 return _answer("wait", {"seconds": 60}, "A move is in flight.")
+            if ctx.get("my_start_at") is not None and ctx["now"] < ctx["my_start_at"] - 60:
+                return _answer("wait", {"seconds": 300}, "My slot has an agreed start; my services stay until then.")
             guests = [n for n, v in svcs.items() if v["host"] == me and v.get("returning")]
             if guests:
                 return _answer("wait", {"seconds": 60}, f"{', '.join(guests)} goes home first.")

@@ -147,6 +147,27 @@ class PatchDay(unittest.TestCase):
             res, log = day(text, scenario="service-migration")
             self.assertEqual(res.outcome, "done", res.stop_reason)
             self.assertEqual([m["data"]["to"] for m in log if m["type"] == "move_service" and m["from"] == "rack2"], [to] if to else [])
+            self.assertTrue(all(m["at"][11:16] >= "05:59" for m in log if m["type"] in ("move_service", "going_down")))  # 22:00 there
+
+    def test_services_do_not_leave_before_the_agreed_start(self):
+        base = SERVICE_CONFIGS["service-migration"]
+        svc = {s["name"]: s["home"] for s in _loads(base)["service"]}
+        machines = {m: {"facts": ["x"], "services": [{"name": s, "can_go": ["rack-laptop"]} for s, h in svc.items() if h == m and h == "rack2"]} for m in NAMES}
+        text, _ = carry(debate(steps("rack2", services={"rack2": {"env-faas": "to:rack-laptop"}}), machines=machines), base, utc_offset=16)
+        clock = [1.8e9 - 1.8e9 % 86400 + 4 * 3600]  # 04:00 UTC; the plan starts at 06:00
+        ch = helpers.Channel(loads(text), Store(":memory:"), "r", clock=lambda: clock[0])
+
+        def post(who, kind, **data):
+            return ch.post({"type": kind, "to": ["all"], "body": "b", "data": data}, who)
+        post("rack2", "propose", slot=1, start="06:00")
+        v = ch.state()["version"]
+        post("rack2", "agree", version=v)
+        ch.post({"type": "approved", "to": ["all"], "body": "", "data": {"version": v}}, "person")
+        self.assertEqual(ch.state()["targets"]["env-faas"], ["rack-laptop"])  # known in advance, so nobody is asked for a way out
+        early = post("rack2", "move_service", service="env-faas", to="rack-laptop")
+        self.assertEqual(early["message"]["data"]["rule"], "move_early")
+        clock[0] += 2 * 3600
+        self.assertTrue(post("rack2", "move_service", service="env-faas", to="rack-laptop")["accepted"])
 
 
 class Refusals(unittest.TestCase):

@@ -136,7 +136,7 @@ class ServiceRules:
         for t in self.names:
             if t == v["host"]:
                 continue
-            probe = {"from": v["host"], "type": "move_service", "re": None, "data": {"service": name, "to": t}}
+            probe = {"from": v["host"], "type": "move_service", "re": None, "data": {"service": name, "to": t}, "probe": True}
             if self._check_move_service(probe) is None:
                 out.append(t)
         return out
@@ -286,7 +286,7 @@ class ServiceRules:
         return name if name in self.state.svc else None
 
     def _check_move_service(self, msg: Dict[str, Any]) -> Optional[Any]:
-        from .rules import Refusal
+        from .rules import START_GRACE_S, Refusal, _hhmm
         s = self.state
         name, me, to = msg["data"]["service"], msg["from"], msg["data"].get("to")
         v = s.svc[name]
@@ -328,6 +328,12 @@ class ServiceRules:
             mine = (s.claims.get(me) or {}).get("slot")
             return Refusal("move_early", f"{me} moves services out when its own slot opens (open slot "
                            f"{self.open_slot()}, yours {mine}); a guest goes home once its home is done",
+                           msg["re"])
+        start, now = self.start_at(me), getattr(self, "_now", None)
+        if (s.phase.get(me) == "pending" and not going_home and not msg.get("probe") and start is not None and now is not None
+                and now < start - START_GRACE_S):
+            # Its agreed start counts for the whole slot, so also for the moves that come before going_down.
+            return Refusal("move_early", f"{me}'s slot starts at {_hhmm(start)} UTC as agreed: its services leave from then on, not before; it is {_hhmm(now)} UTC",
                            msg["re"])
         why = self._target_problem(name, to)
         if why:
