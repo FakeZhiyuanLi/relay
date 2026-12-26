@@ -23,7 +23,11 @@ impl Drop for Hub {
 
 impl Hub {
     fn start(js: &Path, stdin: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_relay-hub-j8")).arg("--js").arg(js).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        Self::start_with(js, stdin, &[])
+    }
+
+    fn start_with(js: &Path, stdin: &str, more: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_relay-hub-j8")).arg("--js").arg(js).args(more).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut input = child.stdin.take().unwrap();
         input.write_all(stdin.as_bytes()).unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -345,4 +349,42 @@ fn a_first_line_that_is_too_long() {
     assert_eq!(hub.line(), four_mb.to_string());
     let mut hub = Hub::start(&dir, &"a".repeat(four_mb + 1));
     assert_eq!(hub.line(), "the first line of stdin is longer than 4 MB");
+}
+
+#[test]
+fn the_helper_answers_in_any_order_and_its_end_leaves_nobody_waiting() {
+    let main = "import { startup, helper, print } from 'relay:host';\n\
+        startup();\n\
+        print((await Promise.all(['\"a\"', '\"b\"'].map(helper))).join(' '));\n\
+        print(String(await helper('\"end\"')) + ' ' + String(await helper('\"late\"')) + ' ' + String(await helper('two\\nlines')));\n";
+    // Answers the second question first, does not answer the third, and ends.
+    let script = "read a; read b; echo noise; echo \"${b}2\"; echo \"${a}1\"; read c";
+    let mut hub = Hub::start_with(&module("helper", main), "{}\n", &["--helper", "/bin/sh", "-c", script]);
+    assert_eq!(hub.line(), "\"a\"1 \"b\"2");
+    assert_eq!(hub.line(), "null null null");
+    assert!(hub.ends().success());
+}
+
+#[test]
+fn without_a_helper_there_is_no_answer_and_a_wrong_one_is_an_error() {
+    let main = "import { helper, print } from 'relay:host'; print(String(await helper('1')));";
+    let mut hub = Hub::start(&module("no-helper", main), "{}\n");
+    assert_eq!(hub.line(), "null");
+    let mut hub = Hub::start_with(&module("bad-helper", main), "{}\n", &["--helper", "/no/such/program"]);
+    assert!(!hub.ends().success());
+    assert!(hub.stderr().contains("the helper does not start"));
+}
+
+#[test]
+fn the_largest_body_is_what_listen_was_told() {
+    let main = "import { listen, next, reply, print } from 'relay:host'; print(String(listen('127.0.0.1', 0, 200000)));\n\
+        for (;;) { const r = JSON.parse(await next(-1)); reply(r.id, 200, '{}', r.problem ?? String(r.body.length)); }";
+    let mut hub = Hub::start(&module("large-body", main), "{}\n");
+    let port = hub.line().parse().unwrap();
+    for (size, answer) in [(200_000, "200000"), (200_001, "the body is larger than the limit")] {
+        let mut client = Client::new(port);
+        client.send(format!("POST / HTTP/1.1\r\nContent-Length: {size}\r\n\r\n").as_bytes());
+        client.send(&vec![b'x'; size]);
+        assert_eq!(client.answer(false).body, answer);
+    }
 }

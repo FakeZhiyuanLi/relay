@@ -725,13 +725,22 @@ def _debate_live(args: argparse.Namespace) -> int:
         question = json.load(f)
     store = Store(args.db)
     run = args.run or _time.strftime("debate-%Y%m%dT%H%M%SZ", _time.gmtime())
-    hub = DebateHub(cfg, store, run, Tokens.load(cfg.hub.tokens), question)
+    tokens = Tokens.load(cfg.hub.tokens)
+    if args.j8:
+        from .debate_j8 import J8DebateHub
+
+        with open(expand(cfg.hub.tokens), encoding="utf-8") as f:
+            hub: Any = J8DebateHub(cfg, args.db, run, json.load(f), question)
+    else:
+        hub = DebateHub(cfg, store, run, tokens, question)
     bound = hub.serve(*_split_listen(cfg.hub.listen))
-    print(f"relay {__version__}: debate {run} on http://{bound[0]}:{bound[1]}, model {cfg.model.name}, budget ${cfg.model.budget_usd:.2f}", flush=True)
+    print(f"relay {__version__}: debate {run} on http://{bound[0]}:{bound[1]}{' (the hub on j8)' if args.j8 else ''}, model {cfg.model.name}, budget ${cfg.model.budget_usd:.2f}", flush=True)
     done = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: done.set())
     signal.signal(signal.SIGINT, lambda *_: done.set())
-    done.wait()
+    while not done.wait(1.0):
+        if args.j8:
+            hub.check()
     hub.shutdown()
     store.close()
     return 0
@@ -968,6 +977,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("what", choices=["open", "next", "say", "status", "page", "carry", "serve", "join"])
     s.add_argument("file", nargs="?", help="open: the question (JSON); next and say: the machine that speaks; page: the file to write; carry: the run's config to write; serve: the "
                    "question (JSON), for agents that run on their own machines; join: the machine this runs on")
+    s.add_argument("--j8", action="store_true", help="serve: run the hub on j8 (hubs/j8; build it first)")
     s.add_argument("--token-file", help="join: the file with this machine's token")
     s.add_argument("--plan", metavar="MACHINE", help="carry: whose plan the person chose, when the agents did not agree")
     s.add_argument("--utc-offset", type=float, metavar="HOURS", help="carry: the time zone of the plan's times (default: this machine's)")

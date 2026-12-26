@@ -18,9 +18,16 @@ CREATE TABLE IF NOT EXISTS actions (
   record TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS actions_run ON actions (run, agent, id);
+CREATE TABLE IF NOT EXISTS model_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL, agent TEXT NOT NULL, priority INTEGER NOT NULL, queued REAL NOT NULL,
+  started REAL, ended REAL, prompt_tokens INTEGER, completion_tokens INTEGER, status TEXT NOT NULL, error TEXT, model TEXT,
+  cache_read_tokens INTEGER, cache_write_tokens INTEGER, cost_usd REAL
+);
 CREATE TABLE IF NOT EXISTS runs (run TEXT PRIMARY KEY, started TEXT NOT NULL, config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS alive (run TEXT PRIMARY KEY, ts REAL NOT NULL);
 `;
+const CALL_FIELDS = ['started', 'ended', 'prompt_tokens', 'completion_tokens', 'status', 'error', 'model', 'cache_read_tokens',
+  'cache_write_tokens', 'cost_usd'];
 const COLUMNS = 'id, run, at, ts, sender, recipients, type, re, body, data, why, expects, reasoning';
 
 export class Store {
@@ -91,6 +98,20 @@ export class Store {
     return rows.map(([id, r, at, ts, sender, to, type, re, body, data, why, expects, reasoning]) => ({ id, run: r, at, ts,
       from: sender, to: JSON.parse(to), type, re, body, data: loads(data), why,
       expects: expects ? JSON.parse(expects) : null, reasoning }));
+  }
+
+  model_call_start(run, agent, priority, queued) {
+    return this.db.sql("INSERT INTO model_calls (run, agent, priority, queued, status) VALUES (?, ?, ?, ?, 'queued')", [run, agent, priority, queued]).last_id;
+  }
+
+  model_call_update(id, fields) {
+    const keys = CALL_FIELDS.filter((k) => fields[k] !== undefined);
+    this.db.sql(`UPDATE model_calls SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, [...keys.map((k) => fields[k]), id]);
+  }
+
+  /** What the run's model calls cost so far, so a hub that serves it again keeps its budget. */
+  model_cost_usd(run) {
+    return this.db.sql('SELECT COALESCE(SUM(cost_usd), 0) FROM model_calls WHERE run = ?', [run]).rows[0][0];
   }
 
   reject(run, at, sender, error, excerpt) {

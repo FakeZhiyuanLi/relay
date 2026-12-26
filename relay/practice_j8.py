@@ -39,14 +39,15 @@ def config_data(cfg: Config) -> Dict[str, Any]:
 class J8Process:
     """The hub program, for as long as this object (or this process) lives. `start` is its first line of input."""
 
-    def __init__(self, program: str, start: Dict[str, Any]) -> None:
+    def __init__(self, program: str, start: Dict[str, Any], helper: Optional[List[str]] = None, env: Optional[Dict[str, str]] = None) -> None:
+        """`helper`: the command the program may ask things of; it and the program get `env`."""
         if not os.path.exists(program):
             raise ValueError(f"{program} does not exist; build it: cd hubs/j8 && cargo build --release --locked")
         self._driver = secrets.token_urlsafe(24)
         self._http: Optional[http.client.HTTPConnection] = None
         self.host = start["listen"][0]
-        self._process = subprocess.Popen([program, "--js", os.path.join(HERE, "js")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         env={"LANG": "en_US.UTF-8"}, text=True, encoding="utf-8", bufsize=1,
+        self._process = subprocess.Popen([program, "--js", os.path.join(HERE, "js"), *(["--helper", *helper] if helper else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         env={"LANG": "en_US.UTF-8", **(env or {})}, text=True, encoding="utf-8", bufsize=1,
                                          start_new_session=True)  # Ctrl-C is for this process, which ends the program
         self._process.stdin.write(json.dumps({**start, "driver": self._driver}) + "\n")
         self._process.stdin.flush()

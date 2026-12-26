@@ -1,7 +1,12 @@
 # The hub on j8 (a trial)
 
-relay's hub with its rules in JavaScript, run by 0x00 Community's JavaScript engine [j8](https://github.com/0x00-Community/j8).
-**For practice days only.** A real day runs on the Python hub (`relay serve`), which is unchanged, and so are the agents.
+relay's message board and its debate in JavaScript, run by 0x00 Community's JavaScript engine [j8](https://github.com/0x00-Community/j8).
+
+- **Debates:** `relay debate serve QUESTION --j8` holds a live debate with real agents. The log, the debate's rules, the model queue and its
+  budget run on j8. Nothing else changes: the agents, `relay debate page` and `relay debate carry` are the same.
+- **Patch days:** practice days only. A real day runs on the Python hub (`relay serve`), which is unchanged.
+
+The agents on the machines stay in Python.
 
 ```sh
 cd hubs/j8 && cargo build --release --locked        # once; Rust 1.100 was used
@@ -17,6 +22,8 @@ with the [approval app](../../apps/README.md#on-j8).
 | --- | --- |
 | `js/` | The hub: the referee's rules (`rules.js`, `services.js`), the message checks (`protocol.js`), the log (`store.js`, `channel.js`) and the HTTP API (`server.js`). A port of the Python files with the same names, function by function. `PORT.md` has the conventions |
 | `src/` | `relay-hub-j8`, a small Rust program: it embeds j8 and gives the JavaScript what an engine does not have, namely an HTTP server, SQLite, the clock and a safe comparison of tokens. `HOST.md` specifies it |
+| `js/debate.js`, `js/debate_server.js`, `js/models.js` | The debate (a port of `relay/debate.py`), its HTTP side (`relay/debate_live.py`) and the model queue with the budget (`ModelQueue` in `relay/hub.py`) |
+| `../../relay/debate_j8.py`, `../../relay/model_helper.py` | Starts the program for a debate; the helper that calls Claude for it, with Anthropic's own library. The sign-in stays in the helper: the JavaScript sees questions, answers and prices |
 | `../../relay/practice_j8.py` | The simulation's side: it starts the program and drives it over HTTP |
 | `test/` | The comparison with the Python hub |
 
@@ -31,19 +38,30 @@ that input does, so it cannot outlive the practice day.
 - `tests/test_practice.py`: the practice-day tests, run on both hubs.
 - `test/record.py`, `test/fuzz.py`, `test/fuzz_services.py`: record every call to the channel, with the Python hub's answer and the
   referee's whole state after it: from relay's own test suite, and from invented days in which everybody acts at random.
+- `test/fuzz_debate.py`: holds invented debates on both hubs at once. Both must take or refuse every answer with the same words, ask every
+  machine the same thing after each, and end with the same log. `tests/test_debate_j8.py` has the live debate's own tests, on j8.
 - `test/replay.py`: gives the same calls to the hub on j8 and compares every answer. `test/replay.mjs` does it in Node.js,
   without the Rust program. `test/protocol_diff.py` compares the message checks alone.
 
-Result (24 December 2026, j8 0.7.1, Apple M-series Mac): about 1,207,000 recorded calls gave the same answer and the same state on
+Result of 25 December 2026, with the rules as they are now: about 1,897,000 recorded calls gave the same answer and the same state, and so did
+553 invented debates with about 15,900 answers. Of 20 faults planted in the debate, all were noticed but one that changes no result (which of two
+plans with the same votes comes first: neither can win).
+
+First result (24 December 2026, j8 0.7.1, Apple M-series Mac): about 1,207,000 recorded calls gave the same answer and the same state on
 j8, and all 18 scenarios gave the same log on both hubs. To see whether the comparison notices mistakes, small faults were planted in
 the JavaScript, one at a time: 55 of the last 60 were noticed. An independent review then found what recorded days could not show, such as a
 number (`1e999`) that ended the hub; those cases are fixed and part of the tests. A call took 1 to 2.5 ms over HTTP; the hub used 30 to 55 MB.
 
 ## What it does not have
 
-The model queue, LabMon's facts, the console page, the report page and the event stream. A practice day needs none of them.
+On a patch day: the model queue (debates have it), LabMon's facts, the console page, the report page and the event stream. A practice day needs none
+of them; a real day would.
+
+macOS's firewall holds connections from other machines until its owner allows the program (`relay-hub-j8`), and may ask again after a new build.
 
 ## Known differences
+
+In a debate: the words after "the answer is not one JSON object:" are the JSON parser's own. An answer nested more than 20 levels deep is refused.
 
 What a message may contain:
 

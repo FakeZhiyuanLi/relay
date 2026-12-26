@@ -2,7 +2,7 @@
 import { startup, listen, next, reply, print, exit } from 'relay:host';
 
 startup();
-print(String(listen('127.0.0.1', 0)));
+print(String(listen('127.0.0.1', 0, 65536)));
 const JSON_TYPE = '{"Content-Type": "application/json"}';
 const held = [];
 

@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use j8::frame::{Error, ErrorKind, Scope, Value};
 use j8::{Glue, IntoJs};
 
-use crate::{json, server, sql};
+use crate::{helper, http, json, server, sql};
 
 const MAX_STARTUP: u64 = 4 * 1024 * 1024;
 
@@ -65,7 +65,8 @@ impl RelayHost {
         thrown(a, STARTUP.wait().clone().map_err(str::to_owned))
     }
 
-    fn listen(a: &mut Scope<'_, '_>, host: &str, port: f64) -> Result<f64, Error> {
+    fn listen(a: &mut Scope<'_, '_>, host: &str, port: f64, max_body: f64) -> Result<f64, Error> {
+        http::set_max_body(max_body);
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked just before")]
         let bound = if port.fract() == 0.0 && (0.0..=65535.0).contains(&port) { server::listen(host, port as u16) } else { Err(format!("{port} is not a port number")) };
         thrown(a, bound.map(f64::from))
@@ -77,6 +78,11 @@ impl RelayHost {
         }
         let request = server::Next::new(wait_ms);
         Glue::spawn(a, async move { Glue::settle(OrNull(request.await)) })
+    }
+
+    fn helper<'scope>(a: &mut Scope<'scope, '_>, question: &str) -> Result<Value<'scope>, Error> {
+        let answer = helper::Answer::to(question);
+        Glue::spawn(a, async move { Glue::settle(OrNull(answer.await)) })
     }
 
     fn reply(a: &mut Scope<'_, '_>, id: f64, status: f64, headers_json: &str, body: String) -> Result<(), Error> {

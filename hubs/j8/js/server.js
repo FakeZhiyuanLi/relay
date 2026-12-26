@@ -26,11 +26,16 @@ export class Server {
   async serve() {
     for (;;) {
       const now = this.host.mono();
-      const left = this.waiting.length ? Math.max(0, Math.min(...this.waiting.map((w) => w.until)) - now) : -1;
-      const text = await this.host.next(left);
+      const until = this.next_deadline();
+      const text = await this.host.next(until === Infinity ? -1 : Math.max(0, until - now));
       if (text !== null) this.handle(JSON.parse(text));
       this.wake();
     }
+  }
+
+  /** When something has to be done even if no request comes (by the host's mono()). */
+  next_deadline() {
+    return Math.min(Infinity, ...this.waiting.map((w) => w.until));
   }
 
   /** Answer the long polls that have messages now, or whose time is over. */
@@ -57,9 +62,13 @@ export class Server {
       work();
     } catch (e) {
       if (e instanceof ChannelClosed) return this.send(req, 503, { error: e.message });
-      this.host.warn(`relay: ${name} failed: ${e.stack || e}`);
-      this.send(req, 500, { error: 'internal error' });
+      this.failed(req, name, e);
     }
+  }
+
+  failed(req, name, e) {
+    this.host.warn(`relay: ${name} failed: ${e.stack || e}`);
+    this.send(req, 500, { error: 'internal error' });
   }
 
   send(req, status, payload) {
@@ -232,7 +241,7 @@ function view({ referee }) {
 }
 
 /** urllib.parse.parse_qs, the first value of each name, for names and values that matter here (ASCII ones). */
-function parse_query(query) {
+export function parse_query(query) {
   const out = new Map();
   const text = (s) => {
     try {
@@ -251,7 +260,7 @@ function parse_query(query) {
 }
 
 /** float(text), and 0 for what it refuses. */
-function seconds(text) {
+export function seconds(text) {
   const t = strip(text).toLowerCase();
   if (/^\+?inf(inity)?$/.test(t)) return Infinity;
   return /^[+-]?(\d+(_\d+)*(\.(\d+(_\d+)*)?)?|\.\d+(_\d+)*)(e[+-]?\d+(_\d+)*)?$/.test(t) ? Number(t.replaceAll('_', '')) : 0;

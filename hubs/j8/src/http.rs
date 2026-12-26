@@ -13,12 +13,24 @@
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Read as _};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::json;
 
 pub const MAX_HEAD: usize = 32 * 1024; // the request line and the headers, with their line ends
 pub const MAX_HEADERS: usize = 100;
-pub const MAX_BODY: usize = 64 * 1024;
+pub const MAX_BODY: usize = 64 * 1024; // unless `listen` is told otherwise
+const LARGEST_BODY: f64 = (4 * 1024 * 1024) as f64;
+
+static BODY_LIMIT: AtomicUsize = AtomicUsize::new(MAX_BODY);
+
+/// Sets the largest body; anything that is not a size from 1 byte to 4 MB is ignored.
+pub fn set_max_body(bytes: f64) {
+    if (1.0..=LARGEST_BODY).contains(&bytes) {
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked just before")]
+        BODY_LIMIT.store(bytes as usize, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Request {
@@ -133,8 +145,9 @@ pub fn read_request(input: &mut impl BufRead, go_on: impl FnOnce() -> io::Result
     let mut close = old || values("connection").flat_map(|v| v.split(',')).any(|v| v.trim().eq_ignore_ascii_case("close"));
     let mut problem = None;
     let mut body = String::new();
-    if length > MAX_BODY {
-        problem = Some("the body is larger than 65536 bytes");
+    let limit = BODY_LIMIT.load(Ordering::Relaxed);
+    if length > limit {
+        problem = Some(if limit == MAX_BODY { "the body is larger than 65536 bytes" } else { "the body is larger than the limit" });
         close = true; // what follows is the body, not a request
     } else {
         if !old && values("expect").any(|v| v.eq_ignore_ascii_case("100-continue")) {

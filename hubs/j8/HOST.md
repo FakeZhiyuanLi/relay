@@ -6,7 +6,10 @@ rusqlite 0.37 bundled; no other crates). It is a trial for practice days. The mo
 - `startup()` → string: the first line of the program's stdin (one JSON object, up to 4 MB: config and tokens). When
   stdin later reaches its end, the process exits with code 0 at once: the parent is gone. (So a killed parent never
   leaves a hub behind.)
-- `listen(host, port)` → number: starts the HTTP server; the bound port. Throws an Error with a clear text on failure.
+- `listen(host, port, max_body)` → number: starts the HTTP server; the bound port. Throws an Error with a clear text on failure. `max_body`: the largest
+  body in bytes, up to 4 MB.
+- `helper(text)` → Promise<string|null>: asks the program that `--helper COMMAND...` names; `text` is one line of JSON. The helper reads lines
+  `NUMBER JSON` and answers with the same number, in any order. null when there is no helper or it has ended. It ends when its stdin does.
 - `next(wait_ms)` → Promise<string|null>: the next HTTP request as JSON `{"id": n, "method": "GET", "target": "/state?x=1",
   "headers": {"authorization": "...", ...lower-case names...}, "body": "..."}`, and `"problem": "..."` in place of a body over 64 KB or not in UTF-8 (JavaScript answers those too, after
   its token check; after a body that is too long the connection closes); null once wait_ms passed with none

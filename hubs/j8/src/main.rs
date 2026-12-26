@@ -1,8 +1,9 @@
-//! `relay-hub-j8 --js DIR`: runs DIR/main.js as an ES module on j8, with the machine access of `relay:host` (host.rs).
+//! `relay-hub-j8 --js DIR [--helper COMMAND...]`: runs DIR/main.js as an ES module on j8, with the machine access of `relay:host` (host.rs).
 //!
 //! The JavaScript runs on one thread (j8's loop thread). The HTTP connections, the clock for `next(wait_ms)` and the
 //! reader of stdin have threads of their own and never touch JavaScript.
 
+mod helper;
 mod host;
 mod http;
 mod json;
@@ -76,12 +77,16 @@ impl Platform for HubPlatform {
     }
 }
 
-/// The path of main.js, from the arguments.
+/// The path of main.js, from the arguments. Starts the helper when they name one.
 fn main_file() -> PathBuf {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [flag, dir] if flag == "--js" => PathBuf::from(dir).join("main.js"),
-        _ => fail("usage: relay-hub-j8 --js DIR"),
+        [flag, dir, helper, command @ ..] if flag == "--js" && helper == "--helper" && !command.is_empty() => {
+            helper::start(command).unwrap_or_else(|e| fail(&format!("the helper does not start: {e}")));
+            PathBuf::from(dir).join("main.js")
+        }
+        _ => fail("usage: relay-hub-j8 --js DIR [--helper COMMAND...]"),
     }
 }
 

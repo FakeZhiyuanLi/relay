@@ -195,6 +195,8 @@ class Debate:
         try:
             if isinstance(answer, str):
                 answer = _json(answer)
+            if not isinstance(answer, dict):
+                raise Refused("the answer must be a JSON object")
             with self.store.transaction():
                 self.load()
                 if who not in self.must_speak():
@@ -216,7 +218,7 @@ class Debate:
     def _cites(self, v: Any, what: str, needed: bool = True) -> List[str]:
         if not isinstance(v, list) or (needed and not v):
             raise Refused(f"{what} must cite at least one fact id, for example {next(iter(self.facts), 'rack1.1')}")
-        unknown = [x for x in v if x not in self.facts]
+        unknown = [x for x in v if not isinstance(x, str) or x not in self.facts]
         if unknown:
             raise Refused(f"{what} cites {', '.join(map(str, unknown))}, which nobody told; the facts are {', '.join(self.facts)}")
         return list(dict.fromkeys(v))
@@ -246,7 +248,7 @@ class Debate:
     def _take_answer(self, who: str, a: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
         asked = {p["id"] for p in self.open_points(who)}
         answers = a.get("answers")
-        if not isinstance(answers, list) or not all(isinstance(x, dict) for x in answers) or {x.get("to") for x in answers} != asked or len(answers) != len(asked):
+        if not isinstance(answers, list) or not all(isinstance(x, dict) and isinstance(x.get("to"), str) for x in answers) or {x.get("to") for x in answers} != asked or len(answers) != len(asked):
             raise Refused(f"answers must take up each of these points once: {', '.join(sorted(asked)) or 'none (an empty list)'}")
         out = []
         for x in answers:

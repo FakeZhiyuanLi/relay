@@ -1,6 +1,6 @@
 [package]
 name = "relay-hub-j8"
-description = "A trial relay hub: the hub rules in JavaScript, run by j8. Practice days only."
+description = "relay's hub on j8: the message board and the debate in JavaScript. A trial; patch days are practice days only."
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
