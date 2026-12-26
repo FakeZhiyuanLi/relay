@@ -15,7 +15,7 @@ Backlog on 2026-12-14:
 | Machine | Role | Pending updates | Reboot |
 | --- | --- | --- | --- |
 | rack1 (Ubuntu 26.04) | Monitoring hub (LabMon), backups, production services | 144 packages | Required |
-| vps1 (Ubuntu 24.04) | Public websites and the LCP Sync server | 85 packages | Required |
+| vps1 (Ubuntu 24.04) | Public websites and a sync server | 85 packages | Required |
 | rack2 (Fedora 44) | On-demand development environments | 485 packages | Not reported |
 | rack-laptop (Fedora 44) | Development workstation, containers | 488 packages | Not reported (up 69 days) |
 | ms1 (Mac Studio, macOS 27.2.1) | Coding agents; runs the model and the relay hub | macOS 27.3, Xcode tools, 2 Homebrew | Required for macOS |

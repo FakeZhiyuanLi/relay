@@ -2,7 +2,7 @@
 # Tokens live in their own file (relay tokens creates it), never in this file.
 
 [hub]
-listen = "100.120.134.59:8190"   # ms1's tailnet address only
+listen = "100.64.0.1:8190"   # ms1's tailnet address only
 db = "~/.local/state/relay/relay.sqlite3"
 tokens = "~/.config/relay/tokens.json"
 
@@ -37,7 +37,7 @@ budget_usd = 25.0          # required: the hub refuses model calls once the run 
 
 [labmon]
 command = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "rack1", "~/.local/bin/labmon"]
-project = "30a375fab63c4bacadce56c377aa96cb"
+project = ""
 note = true          # not written by relay yet: the person adds the run's LabMon note
 cache_s = 30
 
@@ -81,7 +81,7 @@ name = "rack1"
 # hostname = "..."          # rack1's host name (hostname -s): fill in
 production = true
 checked_by = "vps1"
-checks = ["http://rack1.tailde9d6d.ts.net:8187/healthz", "tcp:rack1:22"]
+checks = ["http://rack1.example.ts.net:8187/healthz", "tcp:rack1:22"]
 depends_on = ["vps1", "ms1"]
 
 [[machine]]
@@ -89,7 +89,7 @@ name = "vps1"
 # hostname = "..."          # vps1's host name (hostname -s): fill in
 production = true
 checked_by = "rack1"
-checks = ["tcp:vps1:22", "tcp:vps1:443", "https://labmon.betanine.dev/", "https://docs.labmon.betanine.dev/"]
+checks = ["tcp:vps1:22", "tcp:vps1:443", "https://www.example.org/", "https://docs.example.org/"]
 depends_on = ["ms1"]
 
 [[machine]]
@@ -110,7 +110,7 @@ depends_on = ["ms1"]
 name = "ms1"
 # hostname = "..."          # ms1's LocalHostName (scutil --get LocalHostName): fill in
 checked_by = "rack1"
-checks = ["tcp:ms1:22", "http://100.120.134.59:8190/healthz"]   # the hub coming back counts
+checks = ["tcp:ms1:22", "http://100.64.0.1:8190/healthz"]   # the hub coming back counts
 depends_on = []
 back_within_s = 5400        # 90 min, not [rules] back_within_s (45 min): the console install can download and
                             # prepare for longer than 45 min before it restarts, and a healthy ms1 must not go
@@ -122,7 +122,7 @@ restart_with_apply = true  # the simulation and a plain dry run only: there ms1'
                             # the agent asks in a Help, the person installs and restarts at the console, and the
                             # agent lists again and posts back. Rehearse that with `relay agent --dry-person-step`.
 
-# rack1 pulls vps1's LCP Sync backup every night; neither may be down then.
+# rack1 pulls vps1's backup every night; neither may be down then.
 [[job]]
 name = "backup-pull"
 runs_on = "rack1"

@@ -54,7 +54,7 @@ Result of 25 December 2026, with the rules as they are now: about 1,897,000 reco
 553 invented debates with about 15,900 answers. Of 20 faults planted in the debate, all were noticed but one that changes no result (which of two
 plans with the same votes comes first: neither can win).
 
-A real patch day (25 December 2026): four agents debated on j8 how one server should update and restart while a file-sharing service in daily use runs on it,
+A real patch day (25 December 2026): four agents debated on j8 how one server should update and restart while a real file-sharing service runs on it,
 and carried out the plan with `relay serve --j8`. The service moved to another server, the first one updated, restarted and was checked from outside, and the
 service came home: 989 read-only requests to the router's address, none failed; 585 of 585 files the same afterwards. New requests waited 1.8 and 2.5 seconds at the two
 switches. The update was one small package, prepared for the test. The router, the movers and the agents are Python.
