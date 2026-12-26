@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:  # Python 3.11+
     import tomllib as _toml
@@ -49,6 +50,15 @@ class Machine:
     # T5: the host name the agent runs on (socket.gethostname(), short and case-insensitive). The --for-real
     # preflight (and --preflight-only) refuses with exit 4 on another host; None: not checked, with a warning.
     hostname: Optional[str] = None
+    # false: a helper. It takes no slot and is never changed; it checks other machines and may host services.
+    patched: bool = True
+    # Moving services for real (relay/mover.py). What runs them here: "podman", "docker" or (tests) "process".
+    runtime: str = ""
+    address: str = ""  # where this machine's services listen, and where the router reaches them ("": its name)
+    ssh: str = ""  # how the other machines reach it to copy a service from it ("": its name; "local": same host)
+    services_dir: str = "~/relay-services"
+    port_offset: int = 0  # added to the services' ports here, where another program holds them
+    start: str = ""  # "HH:MM" UTC: the plan the person approved fixes this machine's start ("": its agent may name one)
 
 
 @dataclass
@@ -84,6 +94,8 @@ class Rules:
     # Options mode only: when the last note closes that window, proposals open this long after it, so every agent
     # has read the closing note before a propose is taken (an answer decided before it is refused, not accepted).
     notes_grace_s: int = 5
+    # The plan the agents debated and agreed on (relay/carry.py writes it): every agent is shown it while it is carried out.
+    agreed_plan: str = ""
 
     @property
     def placement_data(self) -> bool:
@@ -127,6 +139,45 @@ class Service:
     depends_on: List[str] = field(default_factory=list)
     # It should run on the same machine as the services it depends on (apart, its users lose some service).
     colocate: bool = False
+    # Moving it for real: users reach it at `listen` (the router's address), its copies answer on `port`.
+    listen: str = ""
+    port: int = 0
+    health: str = "/health"  # answers 2xx when the service works; JSON fields show up as evidence in checks
+    image: str = ""
+    command: List[str] = field(default_factory=list)
+    container_port: int = 0  # 0: the same as port
+    data_dir: str = ""  # the one folder its data lives in, inside the container
+    program: bool = False  # its code is in the service's `program` folder, mounted read-only at /app
+    memory_mb: int = 0
+    load_per_100: float = 0.0  # cpu units per 100 requests a minute, if known (agents weigh it)
+    move_to: str = ""  # where the agreed plan sends it in its home's slot: a machine, or "down" ("": the host decides)
+
+
+@dataclass
+class Condition:
+    """Something the person confirms before a machine may start its slot. The channel asks right after the approval and
+    refuses the machine's going_down until every one of them is confirmed; "skip" leaves the machine out for today."""
+
+    before: str
+    text: str
+
+
+@dataclass
+class RouterCfg:
+    """relay router: forwards the services' requests and carries out checked moves (relay/router.py)."""
+
+    listen: str = ""  # where movers and `relay router --status` reach it
+    state: str = "~/.local/state/relay/router.json"
+    prepare_s: int = 1800  # the copy made while the old one still serves
+    quiet_s: int = 10  # before it holds requests it waits this long for a moment with none under way
+    drain_s: int = 10  # requests under way get this long to finish
+    step_s: int = 20  # stopping, the last copy and starting: each at most this long
+    hold_s: int = 60  # a request waits at most this long during a switch
+    stop_s: int = 5  # a service gets this long to stop by itself
+    upstream_s: int = 30
+    connect_s: int = 5  # a copy that refuses connections is tried again this long
+    max_request_mb: int = 32  # the largest request body it takes (each one waits in memory during a switch)
+    upstream_max: int = 64  # requests a service gets at once; the others wait here (hundreds may be let go together)
 
 
 @dataclass
@@ -177,6 +228,8 @@ class Config:
     rules: Rules = field(default_factory=Rules)
     jobs: List[Job] = field(default_factory=list)
     services: List[Service] = field(default_factory=list)
+    conditions: List[Condition] = field(default_factory=list)
+    router: RouterCfg = field(default_factory=RouterCfg)
     model: ModelCfg = field(default_factory=ModelCfg)
     labmon: LabMonCfg = field(default_factory=LabMonCfg)
     hub: HubCfg = field(default_factory=HubCfg)
@@ -185,6 +238,25 @@ class Config:
     @property
     def names(self) -> List[str]:
         return [m.name for m in self.machines]
+
+    def service_addr(self, service: str, machine: str) -> Tuple[str, int]:
+        """Where a copy of the service answers on that machine."""
+        m = self.machine(machine)
+        return m.address or machine, next(s.port for s in self.services if s.name == service) + m.port_offset
+
+    @property
+    def slotted(self) -> List[str]:
+        """The machines that take a slot: all but the helpers (patched = false)."""
+        return [m.name for m in self.machines if m.patched]
+
+    @property
+    def helpers(self) -> List[str]:
+        return [m.name for m in self.machines if not m.patched]
+
+    @property
+    def real_services(self) -> bool:
+        """The services can be moved for real: a router, and an address for every movable service."""
+        return bool(self.router.listen and self.services) and all(s.listen for s in self.services if s.movable)
 
     def machine(self, name: str) -> Machine:
         for m in self.machines:
@@ -225,7 +297,7 @@ def _take(section: Dict[str, Any], cls: Any, where: str) -> Any:
 
 
 def from_dict(raw: Dict[str, Any]) -> Config:
-    allowed = {"machine", "rules", "model", "labmon", "hub", "console", "job", "service"}
+    allowed = {"machine", "rules", "model", "labmon", "hub", "console", "job", "service", "router", "condition"}
     extra = sorted(set(raw) - allowed)
     if extra:
         raise ConfigError("unknown sections: " + ", ".join(extra))
@@ -239,11 +311,16 @@ def from_dict(raw: Dict[str, Any]) -> Config:
     services_raw = raw.get("service") or []
     if not isinstance(services_raw, list):
         raise ConfigError("[[service]] must be a list of tables")
+    conditions_raw = raw.get("condition") or []
+    if not isinstance(conditions_raw, list):
+        raise ConfigError("[[condition]] must be a list of tables")
     cfg = Config(
         machines=machines,
         rules=_take(raw.get("rules", {}), Rules, "rules"),
         jobs=[_take(j, Job, "job") for j in jobs_raw],
         services=[_take(s, Service, "service") for s in services_raw],
+        conditions=[_take(c, Condition, "condition") for c in conditions_raw],
+        router=_take(raw.get("router", {}), RouterCfg, "router"),
         model=_take(raw.get("model", {}), ModelCfg, "model"),
         labmon=_take(raw.get("labmon", {}), LabMonCfg, "labmon"),
         hub=_take(raw.get("hub", {}), HubCfg, "hub"),
@@ -287,6 +364,25 @@ def validate(cfg: Config) -> None:
         if m.hostname is not None and (not isinstance(m.hostname, str) or not m.hostname.strip()
                                        or any(c.isspace() for c in m.hostname)):
             raise ConfigError(f"{m.name}: hostname must be a host name (no spaces), or left out")
+    if not cfg.slotted:
+        raise ConfigError("every machine has patched = false: nothing to do")
+    for m in cfg.machines:
+        if not isinstance(m.patched, bool):
+            raise ConfigError(f"{m.name}: patched must be true or false")
+        if m.runtime not in ("", "podman", "docker", "process"):
+            raise ConfigError(f"{m.name}: runtime must be podman or docker")
+        if not m.patched and (m.name in cfg.rules.last_slots or m.name in cfg.rules.pin_starts or m.start):
+            raise ConfigError(f"{m.name}: a helper (patched = false) has no slot to fix")
+        if m.start and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", m.start):
+            raise ConfigError(f"{m.name}: start must be HH:MM (UTC)")
+        if m.start and cfg.rules.service_guidance == "options":
+            raise ConfigError(f"{m.name}: start needs [rules] service_guidance \"guided\"")
+    for c in cfg.conditions:
+        if c.before not in cfg.slotted:
+            raise ConfigError(f"condition: {c.before!r} takes no slot in this run")
+        if not isinstance(c.text, str) or not 1 <= len(c.text.strip()) <= 500:
+            raise ConfigError(f"condition before {c.before}: text must have 1 to 500 characters")
+    _validate_moves(cfg)
     snames = [s.name for s in cfg.services]
     if len(set(snames)) != len(snames):
         raise ConfigError("service names must be unique")
@@ -295,6 +391,8 @@ def validate(cfg: Config) -> None:
             raise ConfigError(f"bad service name {s.name!r}")
         if s.home not in names:
             raise ConfigError(f"service {s.name}: home {s.home!r} is not a machine")
+        if s.move_to and (s.move_to not in names + ["down"] or s.move_to == s.home or not s.movable):
+            raise ConfigError(f"service {s.name}: move_to must be \"down\" or another machine than its home, for a movable service")
         if not isinstance(s.movable, bool):
             raise ConfigError(f"service {s.name}: movable must be true or false")
         if not isinstance(s.size, int) or isinstance(s.size, bool) or s.size < 1:
@@ -320,6 +418,8 @@ def validate(cfg: Config) -> None:
     for k in ("overdue_wait_s", "notes_within_s"):
         if getattr(r, k) < 5:
             raise ConfigError(f"[rules] {k} must be at least 5 seconds")
+    if not isinstance(r.agreed_plan, str) or len(r.agreed_plan) > 20000:
+        raise ConfigError("[rules] agreed_plan must be text of at most 20000 characters")
     if not 1 <= r.notes_grace_s <= 300:
         raise ConfigError("[rules] notes_grace_s must be 1 to 300 seconds")
     for k, lo, hi in (("check_retries", 0, 5), ("check_retry_s", 5, 300)):
@@ -371,6 +471,54 @@ def validate(cfg: Config) -> None:
             raise ConfigError("[model] budget_usd (USD per run, more than 0, at most 1000) is required with Claude")
         if mc.name not in PRICES:
             raise ConfigError(f"[model] name: relay knows the prices of {', '.join(sorted(PRICES))}")
+
+
+def _validate_moves(cfg: Config) -> None:
+    """The settings that moving services for real needs. They end up in commands: only plain values."""
+    if not cfg.router.listen:
+        if any(s.listen for s in cfg.services):
+            raise ConfigError("a service with listen needs [router] listen")
+        return
+    word = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@%+=-]*")
+    addrs = [cfg.router.listen] + [s.listen for s in cfg.services if s.listen]
+    for a in addrs:
+        host, _, port = a.rpartition(":")
+        if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ConfigError(f"{a!r} must be HOST:PORT")
+    if len(set(addrs)) != len(addrs):
+        raise ConfigError("[router] listen and the services' listen must differ")
+    for k in ("prepare_s", "quiet_s", "drain_s", "step_s", "hold_s", "stop_s", "upstream_s", "connect_s", "upstream_max", "max_request_mb"):
+        v = getattr(cfg.router, k)
+        if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 86400:
+            raise ConfigError(f"[router] {k} must be a whole number, at least 1")
+    for m in cfg.machines:
+        for k in ("address", "ssh", "services_dir"):
+            v = getattr(m, k)
+            if v and not re.fullmatch(r"[~/A-Za-z0-9][A-Za-z0-9_./:@-]*", v):
+                raise ConfigError(f"{m.name}: {k} must be a plain name or path")
+        if not isinstance(m.port_offset, int) or isinstance(m.port_offset, bool) or not 0 <= m.port_offset <= 20000:
+            raise ConfigError(f"{m.name}: port_offset must be 0 to 20000")
+        if m.capacity and not m.runtime:
+            raise ConfigError(f"{m.name}: a machine that hosts services needs a runtime (podman or docker)")
+    ports: Dict[int, str] = {}
+    for s in cfg.services:
+        if not s.listen:
+            continue
+        if not isinstance(s.port, int) or not 1 <= s.port <= 65535 or s.port in ports:
+            raise ConfigError(f"service {s.name}: port must be a free port of its own")
+        ports[s.port] = s.name
+        if not s.health.startswith("/") or not word.fullmatch(s.health[1:] or "x"):
+            raise ConfigError(f"service {s.name}: health must be a path such as /health")
+        if s.image and not word.fullmatch(s.image):
+            raise ConfigError(f"service {s.name}: image must be an image name")
+        if not s.image and any(m.runtime in ("podman", "docker") for m in cfg.machines if m.capacity):
+            raise ConfigError(f"service {s.name}: image is missing")
+        if s.data_dir and not re.fullmatch(r"/[A-Za-z0-9_./-]+", s.data_dir):
+            raise ConfigError(f"service {s.name}: data_dir must be a folder inside the container")
+        if not isinstance(s.command, list) or any(not isinstance(x, str) for x in s.command):
+            raise ConfigError(f"service {s.name}: command must be a list of words")
+        if not cfg.machine(s.home).runtime:
+            raise ConfigError(f"service {s.name}: its home {s.home} has no runtime")
 
 
 def _no_service_cycle(services: List[Service]) -> None:

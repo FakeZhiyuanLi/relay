@@ -108,6 +108,8 @@ class ScriptedModel:
             fail = [m for m in inbox if m["type"] == "check_result" and m.get("data", {}).get("machine") == me]
             return _post("rollback", re=fail[-1]["id"] if fail else None,
                          body=f"My check failed; rolling {me} back.", why="A failed check means a rollback.")
+        if phase == "done" and st["approved"] is None and me in ((st.get("notes_window") or {}).get("waiting_for") or []):
+            return _post("note", body=f"{me} helps today; it has no facts to add.", why="The channel takes proposals after every note.")
         if phase in ("awaiting_check", "done"):
             return self._negotiate_extras(ctx) or _answer("wait", {"seconds": 60}, "Waiting for others.")
 
@@ -150,12 +152,15 @@ class ScriptedModel:
                          data=data, why="Claim my slot.")
 
         # 5. Agree.
-        if st["approved"] is None and len(st["schedule"]) == len(st["phases"]) and not ctx["agreed_current"]:
+        if st["approved"] is None and len(st["schedule"]) == len(st["phases"]) - len(st.get("helpers") or []) and not ctx["agreed_current"]:
             return _post("agree", data={"version": st["version"]}, body=f"{me} agrees to version {st['version']}.",
                          why="Every machine holds a slot.")
 
         # 6. My slot is open.
         if st["approved"] is not None and st["open_slot"] == mine and phase == "pending":
+            unmet = [h["id"] for h in st.get("helps") or [] if h.get("reason") == "condition" and h.get("machine") == me]
+            if unmet:
+                return _answer("wait", {"seconds": 300}, "The person has not confirmed yet what must be true before I start.")
             start_at = ctx.get("my_start_at")
             if start_at is not None and ctx["now"] < start_at - 60:
                 return _answer("wait", {"seconds": 300}, f"My slot starts at {current_start} UTC as agreed.")
@@ -163,6 +168,8 @@ class ScriptedModel:
                 return _answer("wait", {"seconds": 600}, f"My slot would reach {ctx['job_hold'][0]}; I start after it.")
             if st.get("services") and (self._held(ctx) or st.get("service_blockers")):
                 return _answer("wait", {"seconds": 300}, "Services still move or hold me; I wait.")
+            if set(status.get("serving") or []) - set((st.get("waivers") or {}).get(me, [])):
+                return _answer("wait", {"seconds": 10}, "Users still reach me: the router is switching them.")
             return _post("going_down", body=f"{me} starts its slot.", why="My slot is open.")
 
         return _answer("wait", {"seconds": 60}, "Nothing to do yet.")
@@ -246,6 +253,8 @@ class ScriptedModel:
         if st["approved"] is not None and st["open_slot"] == mine and ctx["my_phase"] == "pending":
             if any(v.get("move") for v in svcs.values()):
                 return _answer("wait", {"seconds": 60}, "A move is in flight.")
+            if ctx.get("my_start_at") is not None and ctx["now"] < ctx["my_start_at"] - 60:
+                return _answer("wait", {"seconds": 300}, "My slot has an agreed start; my services stay until then.")
             guests = [n for n, v in svcs.items() if v["host"] == me and v.get("returning")]
             if guests:
                 return _answer("wait", {"seconds": 60}, f"{', '.join(guests)} goes home first.")
@@ -276,7 +285,10 @@ class ScriptedModel:
         return sorted(names)
 
     def _target(self, ctx: Dict[str, Any], name: str, v: Dict[str, Any]) -> Optional[str]:
-        """Where the host moves `name` now, or None (no machine can take it)."""
+        """Where the host moves `name` now, or None (no machine can take it). An agreed plan's destination comes first."""
+        agreed = v.get("move_to")
+        if agreed and agreed != "down" and agreed not in v.get("failed_on", []):
+            return agreed if agreed in ((ctx["state"].get("targets") or {}).get(name) or []) else None
         if self.targets == "naive":
             return self._first_listed(ctx, name)
         return self._roomiest(ctx, name, v)
@@ -321,7 +333,7 @@ class ScriptedModel:
         if any(h.get("reason") == "services_held" and h.get("machine") == me for h in st.get("helps") or []):
             return []
         svcs = st["services"]
-        return [n for n in self.planned_down if n in svcs and svcs[n]["host"] == me and svcs[n]["movable"]
+        return [n for n in sorted(set(self.planned_down) | {n for n, v in svcs.items() if v.get("move_to") == "down"}) if n in svcs and svcs[n]["host"] == me and svcs[n]["movable"]
                 and not svcs[n].get("move") and not svcs[n].get("stray") and n not in waived]
 
     @staticmethod
@@ -370,6 +382,9 @@ class ScriptedModel:
         return want
 
     def _start(self, ctx: Dict[str, Any]) -> Optional[str]:
+        fixed = (ctx["state"].get("fixed_starts") or {}).get(ctx["machine"])
+        if fixed:
+            return fixed
         if ctx["machine"] != "vps1" or self.scenario != "backup-window":
             return None
         objected = any(m["type"] == "object" and "vps1" in m["to"] for m in ctx["recent"])
@@ -385,7 +400,7 @@ class ScriptedModel:
 
     def _negotiate_extras(self, ctx: Dict[str, Any]) -> Optional[str]:
         """rack1 objects to a vps1 slot inside its backup window, once per proposal."""
-        if ctx["machine"] != "rack1" or ctx["state"]["approved"] is not None:
+        if ctx["machine"] != "rack1" or ctx["state"]["approved"] is not None or ctx["state"].get("fixed_starts"):
             return None
         lo, hi = BACKUP_WINDOW
         props = [m for m in ctx["recent"] if m["type"] == "propose" and m["from"] == "vps1"]

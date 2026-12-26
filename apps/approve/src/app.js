@@ -4,7 +4,7 @@ import * as api from './api.js'
 const REFRESH_MS = 1500
 const YES_AFTER_MS = 600 // so that the second half of a double click never says yes
 const byId = id => document.getElementById(id)
-const DECISIONS = { wait: 'Wait longer', skip: 'Skip for today', down: 'Let its services go down' }
+const DECISIONS = { wait: 'Wait longer', skip: 'Skip for today', down: 'Let its services go down', confirmed: 'Confirmed' }
 
 let view = null
 let drawnPlan = ''

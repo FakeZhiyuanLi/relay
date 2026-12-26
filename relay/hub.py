@@ -22,8 +22,7 @@ from .channel import Channel, ChannelClosed
 from .claude import Claude, ClaudeError, Spend, record_fields
 from .config import Config, ModelCfg
 from .protocol import APP, PERSON, InvalidMessage, maybe_int, public_view, visible_to
-from .rules import AWAITING_CHECK, DECISION_HELPS, DOWN, FAILED
-from .services import SERVICE_HELPS
+from .rules import AWAITING_CHECK, DECISION_HELPS, DOWN, FAILED, help_decisions
 from .store import Store
 
 MAX_BODY = 64 * 1024
@@ -570,7 +569,7 @@ class _Handler(BaseHTTPRequestHandler):
             st["down_spans"] = self.hub.down_spans()
             for h in st.get("helps") or []:
                 if h.get("reason") in DECISION_HELPS:  # what `relay answer --decision` takes for this help
-                    h["decisions"] = list(SERVICE_HELPS.get(h["reason"], ("wait", "skip")))
+                    h["decisions"] = list(help_decisions(h["reason"]))
             if who in (PERSON, "console", APP):
                 from .report import machine_results
 

@@ -371,8 +371,8 @@ def _check_data(mtype: str, data: Dict[str, Any], machine_count: int, machines: 
                 raise InvalidMessage('a help with data.reason "services_held" needs data.services, a list of the '
                                      "distinct services to let go down")
     elif mtype == "answer":
-        if data.get("decision") not in (None, "wait", "skip", "down"):
-            raise InvalidMessage('data.decision must be "wait", "skip" or "down"')
+        if data.get("decision") not in (None, "wait", "skip", "down", "confirmed"):
+            raise InvalidMessage('data.decision must be "wait", "skip", "down" or "confirmed"')
         if data.get("allow_reboot") is not None and not isinstance(data["allow_reboot"], bool):
             raise InvalidMessage("data.allow_reboot must be true or false")
     elif mtype in ("move_service", "move_back", "service_moved"):

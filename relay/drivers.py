@@ -35,7 +35,7 @@ PRIV = ["sudo", "-n", PRIV_PATH]
 # The relay-priv this code was written for: the installed /usr/local/sbin/relay-priv must have this sha256 for a
 # --for-real start. It is sha256(tools/relay-priv) of the same revision (a test asserts that they match), so a
 # deployed copy of the relay/ package alone, without tools/, still checks the installed file.
-RELAY_PRIV_SHA256 = "d1a123f7adf54e237e5afaf0c863f7c35af1162e46f574594337f3950a19ba07"
+RELAY_PRIV_SHA256 = "383694186edb7e7d85076e408b9a1d6912086a9b9ca3ae85c69a1a51b5e76fa9"
 # The checkout's own copy (only the test that keeps RELAY_PRIV_SHA256 current reads it).
 CHECKOUT_PRIV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "relay-priv")
 REBOOT_GRACE_S = 120.0  # how long a scheduled reboot may take to stop the agent
@@ -43,6 +43,7 @@ LIST_REUSE_S = 300.0  # a same-boot listing this young is reused instead of runn
 GUESTS_CACHE_S = 60.0  # how long a guest probe is reused (counted from the end of the probe)
 GUESTS_PROBE_BUDGET_S = 30.0  # the slow guest listings stop after this long; what they did not check is guests_unknown
 GUESTS_COUNT_TIMEOUT_S = 5.0  # each cheap process count (pgrep), outside the listings' budget: it always runs
+MAX_FAILED = 30  # failed services named in a status or a record
 MAX_GUESTS = 20
 # A failing outside check is tried this many more times, this many seconds apart, before it counts as failed
 # (rules.check_retries / rules.check_retry_s override them).
@@ -53,6 +54,9 @@ ATTEMPTS_SEP = "; earlier: "
 # rules.check_within_s, so the agent still has the rest to post its check_result before that deadline.
 CHECK_TIME_SHARE = 0.5
 CHECK_MIN_ATTEMPT_S = 1.0  # an attempt is not started with less time than this left
+PLANNING_KEEP_S = 300.0  # how long a machine's measured planning facts stand
+SERVICES_TIMEOUT_S = 15.0  # one systemctl question
+STARTING_MAX_S = 300.0  # how long after a boot the agent waits for systemd to finish starting services
 CHECK_TIMEOUT_S = 10.0  # one network attempt (tcp, http, https)
 CHECK_CMD_TIMEOUT_S = 300.0  # one cmd: attempt
 PREFLIGHT_TRIES = 3
@@ -263,6 +267,27 @@ def probe_guests(manager: str, budget: float = GUESTS_PROBE_BUDGET_S) -> Dict[st
     return {"guests": guests[:MAX_GUESTS], "guests_unknown": unknown}
 
 
+def failed_services() -> Optional[List[str]]:
+    """The systemd units that are failed now, the system's and this account's ("user:" before the name), names
+    only. None when systemd did not answer for either: unknown, never "none failed"."""
+    out: List[str] = []
+    for prefix, argv in (("", ["systemctl"]), ("user:", ["systemctl", "--user"])):
+        p = _try_run(argv + ["--failed", "--no-legend", "--plain", "--no-pager"], SERVICES_TIMEOUT_S)
+        if p.returncode != 0:
+            return None
+        out += [prefix + line.split()[0][:100] for line in p.stdout.splitlines() if line.split()]
+    return sorted(set(out))
+
+
+def still_starting() -> bool:
+    """systemd has not finished starting this boot's services (asked only in the first STARTING_MAX_S)."""
+    booted = boot_time()
+    if booted is None or time.time() - booted > STARTING_MAX_S:
+        return False
+    p = _try_run(["systemctl", "is-system-running"], SERVICES_TIMEOUT_S)
+    return p.stdout.strip() in ("initializing", "starting")
+
+
 def _int_or_none(v: Any) -> Optional[int]:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
@@ -347,6 +372,8 @@ class RealDriver:
         self.manager = detect_manager()
         self._cache: Dict[str, Any] = {}
         self._dry_state: Dict[str, Any] = _fresh_dry_state()
+        # Moves this machine's services (relay/mover.py), also in a dry run: dry is about packages and reboots.
+        self.mover: Optional[Any] = None
 
     # ---- own machine
 
@@ -401,7 +428,67 @@ class RealDriver:
         if cached and not fresh and time.time() - cached[0] < GUESTS_CACHE_S:
             return cached[1]
         out = probe_guests(self.manager)
+        out["guests"] = self._without_services(out["guests"])
         self._cache["guests"] = (time.time(), out)  # stamped when the probe ended: a slow probe is still reused
+        return out
+
+    def _without_services(self, guests: List[str]) -> List[str]:
+        """The guest counts without the movable services' own containers: those move away before the machine goes
+        down, so they need nobody's leave. Only counts are known, so what is left over still blocks."""
+        tool = getattr(getattr(self.mover, "rt", None), "tool", None)
+        if tool is None or not guests:
+            return guests
+        try:
+            own = len(self.mover.rt.running())
+        except Exception:
+            return guests
+        out = []
+        for g in guests:
+            head, _, n = g.partition(" containers: ")
+            if head == tool and n.isdigit():
+                if int(n) - own <= 0:
+                    continue
+                g = f"{head} containers: {int(n) - own}"
+            out.append(g)
+        return out
+
+    def start_service(self, service: str) -> Dict[str, Any]:
+        if self.mover is None:
+            return {"ok": False, "error": f"{self.machine} cannot run services"}
+        return self.mover.start_copy(service)
+
+    def _planning(self) -> Dict[str, Any]:
+        """What this machine can offer and what its services need, measured now, in the units the agents compare
+        (options mode): cpu, own load, runtimes, free memory; for its own services the requests a minute. Kept for
+        PLANNING_KEEP_S: a load that moves a little every second would ask the model again at every step, and agents
+        would post corrections to each other all day (a real run: 123 calls, four corrections from one helper)."""
+        kept = self._cache.get("planning")
+        if kept and time.time() - kept[0] < PLANNING_KEEP_S:
+            return dict(kept[1])
+        out = self._measure()
+        self._cache["planning"] = (time.time(), out)
+        return dict(out)
+
+    def _measure(self) -> Dict[str, Any]:
+        now = time.strftime("%H:%M", time.gmtime())
+        out: Dict[str, Any] = {"cpu": os.cpu_count() or 1, "measured_at": now}
+        try:
+            out["own_load"] = [[now, round(os.getloadavg()[1], 2)]]
+            with open("/proc/meminfo") as f:
+                free = next(line for line in f if line.startswith("MemAvailable"))
+            out["mem_free_mb"] = int(free.split()[1]) // 1024
+        except (OSError, StopIteration, ValueError):
+            pass
+        if self.mover.me.runtime:
+            out["runtimes"] = [self.mover.me.runtime]
+        try:
+            where = self.mover.where()
+        except Exception:
+            where = {}
+        svcs = {s.name: {"users": [[now, round(where[s.name]["requests_per_min"])]], "load_per_100": s.load_per_100}
+                for s in self.cfg.services if s.home == self.machine and s.name in where}
+        if svcs:
+            out["services"] = svcs
         return out
 
     def list_updates(self) -> Dict[str, Any]:
@@ -411,12 +498,13 @@ class RealDriver:
             out = self._priv("list", 1800)
             if not out.get("ok"):
                 return self._native_list(str(out.get("error") or "relay-priv list failed"))
-            guests = [str(g) for g in (out.get("running_guests") or [])][:MAX_GUESTS]
+            guests = self._without_services([str(g) for g in (out.get("running_guests") or [])])[:MAX_GUESTS]
             return self._store_list({
                 "count": out.get("count", 0), "packages": out.get("packages", [])[:20],
                 "reboot_required": bool(out.get("reboot_required")), "manager": out.get("manager"),
                 "held_back": out.get("relay_holds", []), "running_guests": guests, "guests": list(guests),
-                "restart_expected": True, "priv_ok": True, "listed_at": time.time(), "boot": boot_time()})
+                "restart_expected": True, "priv_ok": True, "listed_at": time.time(), "boot": boot_time(),
+                **self._failed("failed_services")})
         last = self._cache.get("last_list")
         if last and not last.get("list_error") and last.get("boot") == boot_time() \
                 and time.time() - float(last.get("listed_at") or 0) < LIST_REUSE_S:
@@ -526,7 +614,8 @@ class RealDriver:
                     "reboot_required": ds["reboot_pending"], **({"would_restart": True} if restart else {})}
         if self.manager == "macos":
             return {"ok": False, "person_step": True, "error": PERSON_STEP}
-        return self._change("apply")
+        before = self._failed("failed_services_before")  # what the agent compares with after the reboot
+        return {**self._change("apply"), **before}
 
     # The agent passes the person's allowance and the schedule version to reboot (for the dry note).
     reboot_takes_allowance = True
@@ -546,6 +635,12 @@ class RealDriver:
             return out  # no wait_down_s: nothing goes down, the agent keeps running
         if self.manager == "macos":
             return {"ok": False, "person_step": True, "error": PERSON_STEP}
+        if self.mover is not None and self.mover.rt is not None:
+            # Whatever still runs here goes down with the machine because the person said so (the agent's gate): stop
+            # it properly instead of letting the reboot cut it off.
+            for name in self.mover.rt.running():
+                if name in self.mover.services:
+                    self.mover.do("stop", name)
         out = self._priv("reboot", 300)
         if out.get("error") == "guests_running":
             guests = out.get("guests") if isinstance(out.get("guests"), list) else []
@@ -649,8 +744,22 @@ class RealDriver:
                             "tools/relay-priv")
         return out
 
+    def _failed(self, key: str) -> Dict[str, Any]:
+        """{key: the failed services}, or nothing when systemd did not answer. Only for a real run on Linux."""
+        failed = failed_services() if self._privileged() else None
+        return {} if failed is None else {key: failed[:MAX_FAILED]}
+
     def _status_extras(self, res: Dict[str, Any]) -> Dict[str, Any]:
-        """booted_at, the person step and the guests, beside any status."""
+        """booted_at, the person step, the guests and the failed services, beside any status."""
+        if self._privileged():
+            failed = self._failed("failed_services")
+            res.update(failed or {"failed_services_unknown": True})
+            if still_starting():
+                res["starting"] = True
+        if self.mover is not None:
+            res.update(self.mover.serving())
+            if self.cfg.rules.placement_data:
+                res["planning"] = self._planning()
         booted = boot_time()
         if booted is not None:
             res["booted_at"] = booted
@@ -731,13 +840,17 @@ class RealDriver:
         """The clock the check rounds are timed by (tests replace it)."""
         return time.monotonic()
 
-    def check(self, target: str) -> Dict[str, Any]:
-        """Run the target's configured checks from this machine. Evidence is structured, never content.
+    def check(self, target: str, service: Optional[str] = None) -> Dict[str, Any]:
+        """A service's copy on the target (its health page, from this machine), or, with no service: run the target's configured checks from this machine. Evidence is structured, never content.
 
         T6, in rounds: every check runs once; then, up to rules.check_retries times, check_retry_s later, only the
         checks still failing run again. The whole request takes at most CHECK_TIME_SHARE of rules.check_within_s
         (each attempt's timeout is cut to the time left, and no pause starts that would not leave time for an
         attempt), so the check_result can still be posted in time. A check's evidence names every attempt."""
+        if service is not None:
+            if self.mover is None:
+                return {"pass": False, "evidence": {service: "this run moves no services"}}
+            return self.mover.check(target, service)
         checks = list(self.cfg.machine(target).checks)
         rules = getattr(self.cfg, "rules", None)
         retries = max(0, int(getattr(rules, "check_retries", CHECK_RETRIES)))

@@ -428,6 +428,7 @@ class Agent:
             "your_slot_blocked_by_lost": self._blocked_by(ctx),
             "you_rolled_back": self.machine in st.get("rolled_back", []),
             "skipped": st.get("skipped", []),
+            **({"helpers": st["helpers"]} if st.get("helpers") else {}),
             "lost": st.get("lost", []),
             "overdue": sorted(st.get("overdue", {})),
             "you_agreed_current_version": ctx["agreed_current"],
@@ -458,6 +459,12 @@ class Agent:
             if v["host"] == me or v.get("stray") == me or (mv and me in (mv["to"], mv["from"])):
                 out.append(name)
         return out
+
+    def _traffic_here(self, st: Dict[str, Any]) -> List[str]:
+        """Real moves: services whose users still reach this machine (the router's word), except those the person let
+        go down with it. The channel's host changes when the copy passes its check, the traffic a moment later."""
+        waived = (st.get("waivers") or {}).get(self.machine, [])
+        return [n for n in (self._last_status or {}).get("serving") or [] if n not in waived]
 
     def _held_listed(self, st: Dict[str, Any]) -> List[str]:
         """The services held, as the view lists them: by name, or in options mode in the seeded rotation (a set:
@@ -514,6 +521,10 @@ class Agent:
                 steps.append((f"{name} runs on {v['host']} for now: take it back with move_back after YOUR machine's "
                               "own check passes (your_phase done); nothing to do now", False))
         if self._slot_is_mine(ctx):
+            traffic = self._traffic_here(st)
+            if traffic and not self._services_held(st):
+                steps.append((f"{', '.join(traffic)} moved, but its users still come to {me}: the router is switching "
+                              "them; wait", False))
             blockers = st.get("service_blockers") or []
             # Your open planned down: the person decides about the services it names; moving them would undo it.
             asked = {n: h["id"] for h in st.get("helps") or [] if h.get("planned") and h.get("machine") == me
@@ -678,7 +689,8 @@ class Agent:
             return False
         if self._blocked_by(ctx):
             return False
-        if not ignore_services and self.cfg.services and (self._services_held(st) or st.get("service_blockers")):
+        if not ignore_services and self.cfg.services and (self._services_held(st) or st.get("service_blockers")
+                                                          or self._traffic_here(st)):
             return False
         return ignore_job or not ctx.get("job_hold")
 
@@ -750,9 +762,33 @@ class Agent:
                          "refused. Post help with the refusal's text (only the person's allowance lifts the block: "
                          f"relay answer HELP_ID --allow-reboot) and wait for the answer; {how}. If reboot answers "
                          "guests_running, post help naming the guests it lists (an allowance covers one reboot).")
+            if not self._dry:
+                lines.append("back is refused while a service is failed that was not before your change: post help "
+                             "naming it and ask whether to keep the updates or roll back (post rollback, then run it).")
             lines.append("If apply_updates failed after changing the machine (changed true, partly applied), do not "
                          "post back: post rollback and run it (step 6), or post help if you cannot.")
         return "".join("\n   " + x for x in lines)
+
+    def _helpers_note(self) -> str:
+        if not self.cfg.helpers:
+            return ""
+        return (f"\n   ({', '.join(self.cfg.helpers)}: a helper, not patched in this run. It takes no slot: do not wait for one; its "
+                "phase is done from\n   the start. It checks and may host services.)")
+
+    def _slot_steps(self) -> str:
+        """Steps 1 to 4: this machine's own patch. A helper (patched = false) has none."""
+        if not self.me.patched:
+            return (f"1-4. {self.machine} is a helper in this run: it is not patched, so it takes no slot. Do not post a survey, "
+                    "propose, agree or\n   going_down; your_phase is done from the start. Your part is the checks you are asked "
+                    "for, and hosting services\n   that others move to you (see Services)." + self._notes_first_step())
+        return f"""1. Post a survey of your machine (list_updates first). The runtime fills the survey's numbers (updates, reboot,
+   guests, errors) from your list_updates; do not write guests or allow_reboot.
+2. Claim a slot with propose (data.slot 1-{len(self.cfg.slotted)}, {self._claim_extras()}).
+   Only an accepted propose holds a slot; a survey does not.{self._notes_first_step()}
+   Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
+3. When every machine holds a slot, agree to the current schedule version (data.version).{self._helpers_note()}
+4. After the person approves, when your_slot_is_open: post going_down. Then, while your_phase is down:
+   {self._apply_step()}{self._down_lines()}"""
 
     def _services_lines(self) -> str:
         if not self.cfg.services:
@@ -868,17 +904,29 @@ your slot takes.""")
         """What ends a wait besides news and its seconds: in guided mode also the slot's agreed start."""
         return "" if self._options else "when your slot's agreed start comes, "
 
+    def _plan_text(self) -> str:
+        """The plan the agents debated and the person approves, while it is carried out."""
+        plan = self.cfg.rules.agreed_plan
+        if not plan:
+            return ""
+        return ("\n\nThe plan that all machines' agents debated and agreed on, which this run carries out:\n" + plan + "\nFollow it: its order also counts within "
+                "a step (which service leaves first). The channel's rules and service_todo decide what you may do and when; where the plan asks for "
+                "something you have no action for, do not wait for it and do not claim it was done: the person's side sees to it.")
+
     def _fixed_line(self) -> str:
         """Slots the person fixed before the day (a rule the channel enforces); the reason is not given."""
-        fixed = {m: len(self.cfg.names) - len(self.cfg.rules.last_slots) + 1 + i for i, m in enumerate(self.cfg.rules.last_slots)}
+        fixed = {m: len(self.cfg.slotted) - len(self.cfg.rules.last_slots) + 1 + i for i, m in enumerate(self.cfg.rules.last_slots)}
         if not fixed:
             return ""
-        free = len(self.cfg.names) - len(fixed)
+        free = len(self.cfg.slotted) - len(fixed)
         held = ("it holds it" if len(fixed) == 1 else "each holds its slot") + " only once its own propose is accepted"
         return ("\nThe person fixed these slots before the day: " + ", ".join(f"{m} slot {x}" for m, x in fixed.items())
                 + f" ({held})"
                 + (f". {self.machine} claims slot {fixed[self.machine]}." if self.machine in fixed
-                   else f". The other machines claim slots 1-{free}."))
+                   else f". The other machines claim slots 1-{free}.")
+                + (f" The agreed plan starts {self.machine} at {self.me.start} UTC: propose with data.start \"{self.me.start}\"." if self.me.start else "")
+                + (f" The person must confirm {n} condition{'s' if n > 1 else ''} before {self.machine} may start (the channel asks them): while help_open lists "
+                   "such a question, wait; do not ask yourself." if (n := sum(c.before == self.machine for c in self.cfg.conditions)) else ""))
 
     def _jobs_line(self) -> str:
         """The scheduled jobs this machine must stay up for (a rule the channel enforces)."""
@@ -1041,14 +1089,7 @@ machines that depend on {self.machine}: {', '.join(deps) or 'none'}. "Depends on
 at the same time (the channel enforces it); it says nothing about which goes first.
 
 Goal: every machine gets its updates, one slot at a time, and every check passes.{self._dry_line()}
-1. Post a survey of your machine (list_updates first). The runtime fills the survey's numbers (updates, reboot,
-   guests, errors) from your list_updates; do not write guests or allow_reboot.
-2. Claim a slot with propose (data.slot 1-{len(self.cfg.names)}, {self._claim_extras()}).
-   Only an accepted propose holds a slot; a survey does not.{self._notes_first_step()}
-   Object (with data.rule or data.evidence, and re) when a proposal breaks a rule or a time window.
-3. When every machine holds a slot, agree to the current schedule version (data.version).
-4. After the person approves, when your_slot_is_open: post going_down. Then, while your_phase is down:
-   {self._apply_step()}{self._down_lines()}
+{self._slot_steps()}
 5. When the channel sends you a check_request, check that machine from outside and post check_result
    with data.machine and re the request (the channel fills data.pass and data.evidence from your check).
    A check_request to you is always yours to answer, also when it names you in place of a lost checker,
@@ -1084,7 +1125,7 @@ to agree post agree, to object post object, to move your slot propose with data.
 facts: args {{"machine": name}}: what LabMon shows for any machine (status, services, pending updates).
 check: args {{"target": machine}}. wait: args {{"seconds": n}}: you are asked again as soon as anything you can
 see changes, {self._start_wake()}or after n seconds ({int(WAIT_MIN_S)} to {int(WAIT_MAX_S)}).
-Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.services or t not in SERVICE_TYPES)} (help goes to the person when you are stuck).{self._services_lines()}"""
+Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.services or t not in SERVICE_TYPES)} (help goes to the person when you are stuck).{self._services_lines()}{self._plan_text()}"""
         view = {"now_utc": time.strftime("%H:%M", time.gmtime(ctx["now"])), **self.view(ctx)}
         records = self._records_view(ctx)
         recent = [_short(m) for m in ctx["recent"]]
@@ -1390,6 +1431,18 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         st = self._last_status or {}
         guests = self._guests_block(state)
         m = self.machine
+        if self.cfg.services and what == "going_down":
+            if st.get("router_error"):
+                raise ActionError(f"going_down refused: {st['router_error']}, so nobody can say whether {m} still serves "
+                                  "users. Wait 30 seconds; if it lasts, post help to the person")
+            traffic = self._traffic_here(state)
+            if traffic:
+                failed = st.get("switch_failed") or {}
+                why = "; ".join(f"{n}: {failed[n]}" for n in traffic if n in failed)
+                raise ActionError(
+                    f"going_down refused: the users of {', '.join(traffic)} still reach {m}. "
+                    + (f"The router gave up switching them ({why[:300]}): post help to the person with this and wait for "
+                       "the answer" if why else "The router is switching them: wait 10 seconds, then look again"))
         if guests:
             if self._person_answer_id(0) is not None and self._relisted_after_answer() is False:
                 # round3#1: relay-priv's guest list of this boot outlives the person's answer (the driver keeps it),
@@ -1474,6 +1527,67 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         outcome = st.get("change_outcome")
         return failed or (st.get("change") == "applied" and isinstance(outcome, str) and outcome not in ("", "ok"))
 
+    def _failed_before(self) -> Optional[List[str]]:
+        """The services that were already failed before this machine's change: as its newest apply recorded them just
+        before it ran, else as the run's first list_updates did (the survey's). A list made after the change never
+        counts, also not after a rollback opened a new span. None: not known."""
+        def named(rec: Dict[str, Any], action: str, key: str) -> Optional[List[str]]:
+            res = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+            v = res.get(key) if rec.get("action") == action else None
+            return [str(x) for x in v] if isinstance(v, list) else None
+
+        recs = self._own_records()
+        found = [named(r, "apply_updates", "failed_services_before") for r in reversed(recs)]
+        found += [named(r, "list_updates", "failed_services") for r in recs]
+        return next((v for v in found if v is not None), None)
+
+    def _new_failures(self, state: Dict[str, Any]) -> List[str]:
+        """Services failed now that were not failed before this machine's change. With nothing known from before,
+        every failed one counts: the person decides, not a guess."""
+        now = (self._last_status or {}).get("failed_services")
+        start = self._span_start(state)
+        if not isinstance(now, list) or not now or start is None:
+            return []
+        before = self._failed_before() or []
+        return sorted({str(x) for x in now} - set(before))
+
+    def _failures_answered(self, start_id: int, failed: List[str]) -> bool:
+        """The person answered a help of this span that named all of these services (data.failed_services is filled
+        by the runtime). An answer to a help about something else does not count."""
+        asked = {m["id"] for m in self.inbox
+                 if m.get("type") == "help" and m.get("from") == self.machine and m["id"] >= start_id
+                 and set(failed) <= {str(x) for x in ((m.get("data") or {}).get("failed_services") or [])}}
+        return any(m.get("type") == "answer" and m.get("from") == "person" and m.get("re") in asked for m in self.inbox)
+
+    def _services_gate(self, state: Dict[str, Any]) -> None:
+        """back waits until the boot is over, and for the person when a service that worked before the change is
+        failed after it: the outside checks see only the ports and pages they are given."""
+        st = self._last_status or {}
+        if st.get("starting"):
+            raise ActionError(f"{self.machine} is still starting its services: wait 15 seconds, then post back")
+        failed = self._new_failures(state)
+        start = self._span_start(state)
+        if failed and start is not None and not self._failures_answered(start["id"], failed):
+            raise ActionError(
+                f"services on {self.machine} are failed that were not before your change: {', '.join(failed[:8])}. Do not "
+                "post back yet: post help to the person naming them and asking whether to keep the updates or roll "
+                "back, and wait for the answer. Keep: post back. Roll back: post rollback, then run rollback")
+
+    def _help_failures(self, raw: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+        """A help posted while new failures hold back `back` names them, whatever the model wrote: in
+        data.failed_services (the gate looks for the answer to such a help) and first in the body."""
+        if not self._in_down_span(state) or (self._last_status or {}).get("reboot_required"):
+            return raw
+        failed = self._new_failures(state)
+        data = dict(raw.get("data")) if isinstance(raw.get("data"), dict) else {}
+        said = data.pop("failed_services", None)
+        if not failed:
+            return raw if said is None else {**raw, "data": {**data, "reported": {"failed_services": said}}}
+        data["failed_services"] = failed
+        body = (f"[relay records: failed on {self.machine} since its change, not before: {', '.join(failed[:8])}. "
+                f"Answer whether to keep the updates or roll back.] {str(raw.get('body') or '').strip()}")
+        return {**raw, "data": data, "body": _clip_bytes(body, BODY_KEEP)}
+
     def _back_gate(self, state: Dict[str, Any]) -> None:
         """back while down. Reads only what the model saw this turn (no driver call: decide() reads nothing new).
 
@@ -1522,6 +1636,7 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
             if not (self.me.restart_with_apply and (res.get("restarts") or res.get("would_restart"))):
                 raise ActionError("your machine still needs a reboot (your_machine_now.reboot_required is true): "
                                   "reboot first, then post back")
+        self._services_gate(state)
 
     def _back_facts(self, raw: Dict[str, Any], state: Dict[str, Any], act: Dict[str, Any]) -> Dict[str, Any]:
         """back reports what the agent's own records show for this span, not the model's account: the data is
@@ -1567,6 +1682,10 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
             facts["new"] = ares["new"]
         if isinstance(ares.get("held"), list):
             facts["held"] = len(ares["held"])
+            named = [{"name": str(h.get("name"))[:80], "reason": str(h.get("reason") or "")[:80]}
+                     for h in ares["held"] if isinstance(h, dict) and h.get("name")][:10]
+            if named:
+                facts["held_packages"] = named
         elif _count(ares.get("held")) is not None:
             facts["held"] = ares["held"]
         if apply is not None and not apply.get("ok") and not person:
@@ -1601,6 +1720,11 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
                                               else (lres.get("error") or "list_updates failed"))
             if lerr:
                 facts["list_error"] = str(lerr)[:200]
+        failed = self._new_failures(state)
+        if failed:  # let through by the person's answer
+            facts["failed_services"] = failed
+        elif st.get("failed_services_unknown"):
+            facts["failed_services_unknown"] = True
         if dry:
             facts["status_simulated"] = True
         all_lists = [r for r in self._own_records() if r.get("action") == "list_updates" and r.get("ok", True)]
@@ -1642,6 +1766,12 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
         what = _back_what(change, facts, ares, rbres, dry, restarted, rebooted)
         if facts.get("list_error"):
             what += f"; its newest list failed ({facts['list_error'][:80]})"
+        if facts.get("held_packages"):
+            what += f"; left out: {', '.join(h['name'] for h in facts['held_packages'][:6])}"
+        if failed:
+            what += f"; failed since the change, kept by the person: {', '.join(failed[:6])}"
+        elif facts.get("failed_services_unknown"):
+            what += "; its services could not be checked"
         if dry:
             prefix = f"[dry run: nothing installed] [relay records: {me} down {when}, back after {dur}; {what}]"
         else:
@@ -1692,7 +1822,7 @@ Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.servic
             if raw.get("type") == "going_down":
                 self._change_gate("going_down", state)
             if raw.get("type") == "help":
-                raw = self._help_guests(raw, state)
+                raw = self._help_failures(self._help_guests(raw, state), state)
             if raw.get("type") == "back" and self._in_down_span(state):
                 self._back_gate(state)
                 raw = self._back_facts(raw, state, act)
@@ -2262,5 +2392,8 @@ def _trim(result: Dict[str, Any], limit: int = 2000) -> Dict[str, Any]:
     if len(text) <= limit:
         return result
     out = {k: v for k, v in result.items() if not isinstance(v, (list, dict))}
+    # What the back gate compares and the back message names must survive a long package list.
+    out.update({k: result[k] for k in ("failed_services", "failed_services_before", "held") if k in result
+                and len(json.dumps(result[k], default=str)) <= limit})
     out["truncated"] = True
     return out

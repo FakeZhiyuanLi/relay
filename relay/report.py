@@ -407,7 +407,7 @@ def collect(cfg: Config, store: Store, run: str, mode: Optional[str] = None) -> 
     verdicts = [m for m in msgs if m["type"] == "check_result" and m["id"] not in answered_overdue]
     run_over = bool(st.stopped) or all(st.phase[n] in ("done", "skipped") for n in cfg.names)
     machines = []
-    for mc in cfg.machines:
+    for mc in (m for m in cfg.machines if m.patched):  # a helper has no slot and no updates to report
         name = mc.name
         downs = [m for m in msgs if m["type"] == "going_down" and m["from"] == name]
         checks = [m for m in verdicts if m["data"].get("machine") == name]
@@ -640,6 +640,8 @@ def collect(cfg: Config, store: Store, run: str, mode: Optional[str] = None) -> 
         "closed_by_person": [m["name"] for m in machines if m["rollback_state"] == "closed_by_person"],
         "allow_file_left": [m["name"] for m in machines if m["allow_file_left"]],
         "close_failed": [m["name"] for m in machines if m["close_error"]],
+        "failed_services": {n: [str(x) for x in b[-1]["data"]["failed_services"]][:30] for n, b in backs.items()
+                            if b and isinstance(b[-1]["data"].get("failed_services"), list) and b[-1]["data"]["failed_services"]},
         "races": races,
         "back_spans": back_span,
         "conflicts": sorted(conflicts, key=lambda c: c["at"]),
@@ -702,6 +704,9 @@ def render(cfg: Config, store: Store, run: str, reasoning: str = "summary", mode
                         + ([f"relay-priv done refused on {', '.join(d['close_failed'])}"] if d["close_failed"] else [])))
           + '. As root there, relay-priv status shows the change; roll it back or close it before the next patch '
           'day.</p>')
+    if d["failed_services"]:
+        w('<p role=note class=banner>SERVICES FAILED SINCE THE UPDATE, KEPT BY YOUR ANSWER: '
+          + e("; ".join(f"{n}: {', '.join(v)}" for n, v in d["failed_services"].items())) + '</p>')
     if d["allow_file_left"]:
         w(f'<p role=note class=banner>REMOVE AN UNUSED ALLOW-REBOOT FILE on {e(", ".join(d["allow_file_left"]))}: '
           'you allowed the reboot with guests running, and no reboot found guests running, so relay-priv did not use '
@@ -829,6 +834,8 @@ def summary_line(d: Dict[str, Any]) -> str:
         head += f"; rollback not possible on {', '.join(d['rollback_impossible'])}"
     if d.get("closed_by_person"):
         head += f"; rollback failed and the person finished it on {', '.join(d['closed_by_person'])}"
+    if d.get("failed_services"):
+        head += "; services failed since the update on " + ", ".join(d["failed_services"])
     if d.get("allow_file_left"):
         head += f"; remove an unused allow-reboot file on {', '.join(d['allow_file_left'])} ({REMOVE_ALLOW_FILE})"
     return (f"{head} in {_dur(d['seconds'])}; "

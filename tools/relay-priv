@@ -53,11 +53,14 @@ STAGE_FRESH_S = 6 * 3600  # a staged plan older than this is planned again
 IGNORED_FIELDS = ("Status", "Conffiles", "Config-Version", "Priority", "Section", "Task")
 HOLD_S = 16 * 3600  # a rollback's holds keep its updates out for the rest of that patch day
 REBOOT_COOLDOWN_S = 600
+UNSIGNED = "the new version fails its signature or digest check"
 LAUNCHPAD = "https://launchpad.net/ubuntu/+archive/primary/+files/"
 LAUNCHPAD_HOSTS = ("launchpad.net", "launchpadlibrarian.net")
 KOJI = "https://kojipkgs.fedoraproject.org/packages/"
 KOJI_HOSTS = ("kojipkgs.fedoraproject.org",)
 MAX_DOWNLOAD = 2 * 1024 ** 3  # one package
+MAX_UNSIGNED = 3  # up to this many package names that fail their signature check are left out and the rest is
+                  # planned again; more of them means a bad mirror or a missing key, and nothing is applied
 APT_OPTS = ["-y", "-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
             "-o", "DPkg::Lock::Timeout=600"]
 # Rollback installs only the staged files: no repo is read (a broken network must not stop it), and apt reads
@@ -881,12 +884,32 @@ class Dnf:
         if os.path.lexists(new):
             shutil.rmtree(new)
         r = self.h.run(["dnf5", "-y", "-q", "upgrade", "--store=" + new] + self._opts(txn), None)
+        if r.rc == 0 and not os.path.exists(new) and "Nothing to do" in r.out + r.err:
+            return {"rpms": []}  # up to date, or everything pending is left out: dnf5 stores no transaction then
         if r.rc != 0 or not os.path.exists(os.path.join(new, "transaction.json")):
             raise Fail("plan_failed", rc=r.rc)
         with open(os.path.join(new, "transaction.json")) as f:
             return json.load(f)
 
     def plan(self, txn) -> None:
+        """The stored transaction, without the packages that fail their signature or digest check: each is held
+        for this change (never installed) and the rest is planned again. More than MAX_UNSIGNED of them, or
+        every package of the plan, refuses the whole change instead."""
+        while True:
+            bad = self._plan_once(txn)
+            if not bad:
+                return
+            names = sorted({nevra_name(n) for n in bad})
+            left_out = {x["name"] for x in txn["held"] if x["reason"] == UNSIGNED}
+            if len(bad) == len(txn["new_files"]) or len(left_out | set(names)) > MAX_UNSIGNED \
+                    or set(names) & set(txn.get("excludes", [])):
+                raise Fail("unsigned_or_corrupt", packages=bad[:30],
+                           detail="packages the update would install fail their signature or digest check")
+            self.h.log("left out, signature or digest check failed: " + ", ".join(bad))
+            txn["held"] += [{"name": n, "reason": UNSIGNED} for n in names]
+            txn["excludes"] = sorted({x["name"] for x in txn["held"]})
+
+    def _plan_once(self, txn) -> list:
         stored = self._store(txn)
         plan = {"upgrade": {}, "install": {}, "remove": {}}
         replaced, new_files = {}, {}
@@ -914,12 +937,13 @@ class Dnf:
             for o in olds:
                 plan["remove"][o] = {"old": o, "kernel": nevra_name(o) in KERNEL_RPM}
         txn["plan"] = plan
-        txn["new_files"] = self._check_new(txn, new_files)
+        txn["new_files"], bad = self._check_new(txn, new_files)
+        return bad
 
-    def _check_new(self, txn, new_files) -> dict:
+    def _check_new(self, txn, new_files) -> tuple:
         """The packages the replay will install: signed and intact when their repo asks for signatures
         (dnf5 skips that check for a stored transaction), intact otherwise. Their sha256 is kept for the
-        check just before the replay."""
+        check just before the replay. Second: the packages that failed."""
         base = os.path.join(txn_dir(self.h, txn), "new")
         gpg = self.h.repo_configs()
         out, bad = {}, []
@@ -931,10 +955,7 @@ class Dnf:
             if self.h.run(argv, 300).rc != 0:
                 bad.append(nevra)
             out[nevra] = {"file": path, "sha256": sha256_file(path)}
-        if bad:
-            raise Fail("unsigned_or_corrupt", packages=bad[:30],
-                       detail="a package the update would install fails its signature or digest check")
-        return out
+        return out, bad
 
     def stage(self, txn, state) -> None:
         old = os.path.join(txn_dir(self.h, txn), "old")
@@ -1237,7 +1258,7 @@ def _ensure_staged(host: Host, state: State, mgr) -> dict:
     state.set_state("staged")
     if txn["held"] and not txn["plan"]["upgrade"] and not txn["plan"]["install"] and not txn["plan"]["remove"]:
         raise Fail("rollback_not_ready", held=txn["held"][:50],
-                   detail="no pending update could be staged for a rollback: nothing was applied")
+                   detail="every pending update was left out (held says why): nothing was applied")
     return txn
 
 

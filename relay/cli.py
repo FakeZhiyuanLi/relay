@@ -17,8 +17,7 @@ from .channel import Channel, ConfigMismatch, new_run_name
 from .client import HubClient, HubError
 from .config import ConfigError, expand, load
 from .hub import Hub, Tokens
-from .rules import ALLOW_FILE, DECISION_HELPS, allow_file_text, guests_text as rules_guests_text
-from .services import SERVICE_HELPS
+from .rules import ALLOW_FILE, DECISION_HELPS, allow_file_text, guests_text as rules_guests_text, help_decisions
 from .store import Store
 
 
@@ -146,7 +145,7 @@ def cmd_tokens(args: argparse.Namespace) -> int:
 def decision_choices(reason: str) -> str:
     """The decisions a help of this reason takes, as relay answer --decision lists them (down only for services
     that hold a machine up)."""
-    return "|".join(SERVICE_HELPS.get(reason, ("wait", "skip")))
+    return "|".join(help_decisions(reason))
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -479,10 +478,10 @@ def cmd_agent(args: argparse.Namespace) -> int:
     if args.machine not in cfg.names:
         print(f"relay: {args.machine} is not a machine in the config", file=sys.stderr)
         return 2
-    if cfg.services:
-        # The real driver cannot start a service copy or check one; an agent asked to would crash mid-run.
-        print("relay: [[service]] entries are for the simulation only; the real driver cannot move services",
-              file=sys.stderr)
+    if cfg.services and not cfg.real_services:
+        # Without a router the real driver cannot move a service; an agent asked to would fail mid-run.
+        print("relay: these [[service]] entries are for the simulation only: moving services for real needs [router] listen "
+              "and a listen address for each service", file=sys.stderr)
         return 2
     # Flags added later are read with getattr: callers (and tests) may build the Namespace without them.
     for_real = bool(getattr(args, "for_real", False))
@@ -491,6 +490,9 @@ def cmd_agent(args: argparse.Namespace) -> int:
     token_file = getattr(args, "token_file", None)
     if not token_file and not preflight_only:
         print("relay: --token-file is required (only --preflight-only runs without it)", file=sys.stderr)
+        return 2
+    if for_real and not cfg.machine(args.machine).patched:
+        print(f"relay: {args.machine} is a helper (patched = false): start its agent without --for-real", file=sys.stderr)
         return 2
     if person_step:
         why = _dry_person_step_error("" if for_real else drivers.detect_manager(), for_real)
@@ -523,6 +525,13 @@ def cmd_agent(args: argparse.Namespace) -> int:
     client = HubClient(args.hub or f"http://{host}:{port}", token, timeout=90)
     model = ScriptedModel(args.scripted) if args.scripted else HubModel(client)
     mode = "FOR REAL" if for_real else ("dry run, person step" if person_step else "dry run")
+    if cfg.real_services:
+        from .mover import Mover
+
+        driver.mover = Mover(args.machine, cfg, token, router_url=getattr(args, "router", None),
+                             say=lambda s: _say(f"relay {s}", sys.stdout))
+        driver.mover.start()
+        mode += "; services move for real" if not for_real else ""
     agent = None
     errors = 0
     while True:
@@ -535,7 +544,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             if conflict:  # T2: before this agent acts on the run (even its closing relay-priv done)
                 _say(f"relay agent {args.machine}: {conflict}")
                 return EXIT_MODE
-            if st["stopped"] or all(p in ("done", "skipped") for p in st["phases"].values()):
+            if st["stopped"] or (all(p in ("done", "skipped") for p in st["phases"].values()) and services_home(st, driver)):
                 agent._close_if_done(st)  # this machine's change, if its check passed last
                 _say(f"relay agent {args.machine}: run {'stopped' if st['stopped'] else 'finished'}", sys.stdout)
                 return 0
@@ -550,6 +559,59 @@ def cmd_agent(args: argparse.Namespace) -> int:
             errors += 1
             _say(f"relay agent {args.machine}: {e}; retrying")
             _time.sleep(min(60, 2 ** min(errors, 6)))
+
+
+def services_home(st: Dict[str, Any], driver: Any) -> bool:
+    """Every service is where the channel wants it for good, and its users too (the router gave up counts: the person
+    was told). Until then every agent stays: it copies, checks and stops for the others."""
+    if not st.get("services"):
+        return True
+    if not st.get("services_settled", True):
+        return False
+    if getattr(driver, "mover", None) is None:
+        return True
+    try:
+        where = driver.mover.where()
+    except (OSError, ValueError, KeyError):
+        return False
+    # Against the channel's own word, not the router's idea of it: the router reads the channel once a second, and in
+    # that second it still calls the old place right. Agents that left then took their movers with them.
+    return all(v.get("gave_up") or (v["live"] == st["services"][n]["host"] and not v["switching"])
+               for n, v in where.items() if n in st["services"])
+
+
+def cmd_router(args: argparse.Namespace) -> int:
+    """Forward the services' requests and carry out checked moves, until stopped; or show where every service is."""
+    import urllib.request
+
+    from .router import Router
+
+    cfg = load(args.config)
+    if not cfg.real_services:
+        print("relay: the config has no [router] listen, or a service without listen", file=sys.stderr)
+        return 2
+    raw = _tokens_raw(cfg.hub.tokens)
+    if args.status:
+        req = urllib.request.Request(f"http://{cfg.router.listen}/services", headers={"Authorization": "Bearer " + raw["person"]})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            print(json.dumps(json.loads(r.read()), indent=2))
+        return 0
+    tokens = Tokens(raw["agents"], raw["person"], raw.get("console", ""), raw.get("app", ""))
+    host, port = _split_listen(cfg.hub.listen)
+    hub = HubClient(args.hub or f"http://{host}:{port}", raw["person"], timeout=5)
+    router = Router(cfg, tokens.who, hub.state, say=lambda s: _say(f"{time.strftime('%H:%M:%SZ', time.gmtime())} {s}", sys.stdout))
+    router.serve()
+    for s in cfg.services:
+        if s.listen:
+            _say(f"relay router: {s.name} at http://{s.listen}, live on {router.live[s.name].live}", sys.stdout)
+    signal.signal(signal.SIGTERM, lambda *_: router.stop.set())
+    try:
+        while not router.stop.wait(1.0):
+            pass
+    except KeyboardInterrupt:
+        pass
+    router.close()
+    return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -567,6 +629,111 @@ def cmd_report(args: argparse.Namespace) -> int:
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(page)
     print(f"wrote {args.out} for run {run}")
+    return 0
+
+
+def cmd_debate(args: argparse.Namespace) -> int:
+    """One agent for each machine debates how an upgrade should go (relay/debate.py). Nothing is changed on any machine."""
+    import time as _time
+
+    from .debate import Debate, Refused
+    from .debate_page import page
+
+    if args.what in ("serve", "join"):
+        return _debate_live(args)
+    path = expand(args.db)
+    if args.what != "open" and not os.path.exists(path):
+        raise FileNotFoundError(f"no debate at {path}")
+    store = Store(path)
+    if args.what == "open":
+        with open(expand(args.file), encoding="utf-8") as f:
+            q = json.load(f)
+        d = Debate.open(store, args.run or _time.strftime("debate-%Y%m%dT%H%M%SZ", _time.gmtime()), q["question"], q["machines"], q.get("public", ""),
+                        q.get("max_rounds", 3))
+        print(d.run)
+        return 0
+    d = Debate(store, args.run or store.latest_run() or "")
+    if args.what == "page":
+        with open(expand(args.file or "debate.html"), "w", encoding="utf-8") as f:
+            f.write(page(d))
+        return 0
+    if args.what == "carry":
+        from .carry import carry
+
+        with open(expand(args.config), encoding="utf-8") as f:
+            base = f.read()
+        text, told = carry(d, base, args.plan, args.utc_offset)
+        with open(expand(args.file or "relay-plan.toml"), "x", encoding="utf-8") as f:
+            f.write(text)
+        print("\n".join(told))
+        return 0
+    if args.what == "status":
+        print(json.dumps({"run": d.run, "phase": d.phase, "round": d.round, "waiting_for": d.must_speak(), "plans": d.live(), "outcome": d.outcome}))
+        return 0
+    who = args.file or ""
+    if who not in d.machines:
+        raise ValueError(f"name the machine you speak for: {', '.join(d.names)}")
+    if args.what == "say":
+        try:
+            d.say(who, sys.stdin.read())
+        except Refused as e:
+            print(f"NOT ACCEPTED: {e}. Answer the same question again with `say`.")
+            return 0
+    end = _time.monotonic() + args.wait
+    while True:  # what I am asked next, once everybody has spoken
+        d.load()
+        if d.outcome is not None:
+            print(f"END. {d.log[-1]['body']} The debate is over.")
+            return 0
+        text = d.ask(who, d.seen_by(who))
+        if text:
+            print(text)
+            return 0
+        if _time.monotonic() > end:
+            print("THE OTHERS ARE STILL SPEAKING. Run `next` again.")
+            return 0
+        _time.sleep(0.3)
+
+
+def _debate_live(args: argparse.Namespace) -> int:
+    """`relay debate serve`: the hub of a debate; `relay debate join MACHINE`: that machine's agent, run on the machine itself."""
+    import time as _time
+
+    from .debate_live import DebateHub, GaveUp, take_part
+    from .llm import HubModel
+
+    cfg = load(args.config)
+    if args.what == "join":
+        from .local_facts import measure
+
+        if args.file not in cfg.names or not args.token_file:
+            raise ValueError(f"name the machine this runs on ({', '.join(cfg.names)}) and give --token-file")
+        wrong, _ = host_check(cfg, args.file)
+        if wrong:
+            raise ValueError(wrong)  # its facts would be another machine's
+        with open(expand(args.token_file), encoding="utf-8") as f:
+            token = f.read().strip()
+        host, port = _split_listen(cfg.hub.listen)
+        client = HubClient(args.hub or f"http://{host}:{port}", token, timeout=90)
+        try:
+            print(f"relay debate {args.file}: {take_part(client, HubModel(client), measure(), lambda s: _say(f'relay debate {args.file}: {s}', sys.stdout))}", flush=True)
+        except GaveUp as e:
+            print(f"relay debate {args.file}: gave up: {e}", file=sys.stderr, flush=True)
+            return 1
+        return 0
+    with open(expand(args.file), encoding="utf-8") as f:
+        question = json.load(f)
+    store = Store(args.db)
+    run = args.run or _time.strftime("debate-%Y%m%dT%H%M%SZ", _time.gmtime())
+    hub = DebateHub(cfg, store, run, Tokens.load(cfg.hub.tokens), question)
+    bound = hub.serve(*_split_listen(cfg.hub.listen))
+    print(f"relay {__version__}: debate {run} on http://{bound[0]}:{bound[1]}, model {cfg.model.name}, budget ${cfg.model.budget_usd:.2f}", flush=True)
+    done = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    signal.signal(signal.SIGINT, lambda *_: done.set())
+    done.wait()
+    hub.shutdown()
+    store.close()
     return 0
 
 
@@ -720,8 +887,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     s = sub.add_parser("answer", help="answer a help message")
     s.add_argument("help_id", type=int)
     s.add_argument("text", nargs="?", help=f'the answer (with --allow-reboot it may be left out: "{ANSWER_ALLOW_TEXT}")')
-    s.add_argument("--decision", choices=["wait", "skip", "down"],
-                   help="for a machine that is late or did not act in time: wait longer, or skip it for today; for "
+    s.add_argument("--decision", choices=["wait", "skip", "down", "confirmed"],
+                   help="for a condition before a machine's start: confirmed, or skip the machine today; for a machine that is late or did not act in time: wait longer, or skip it for today; for "
                         "a machine's services that hold it up in its slot (services_held, also the machine's own "
                         "planned down): down lets them go down with it")
     s.add_argument("--allow-reboot", action="store_true",
@@ -792,6 +959,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--wait", type=float, default=25.0, help="longest wait for a new message, in seconds")
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(func=cmd_agent)
+
+    s = sub.add_parser("router", help="forward the services' requests to the live copies and carry out checked moves")
+    s.add_argument("--status", action="store_true", help="show where every service is, from the running router")
+    s.set_defaults(func=cmd_router)
+
+    s = sub.add_parser("debate", help="one agent for each machine debates how an upgrade should go; changes nothing")
+    s.add_argument("what", choices=["open", "next", "say", "status", "page", "carry", "serve", "join"])
+    s.add_argument("file", nargs="?", help="open: the question (JSON); next and say: the machine that speaks; page: the file to write; carry: the run's config to write; serve: the "
+                   "question (JSON), for agents that run on their own machines; join: the machine this runs on")
+    s.add_argument("--token-file", help="join: the file with this machine's token")
+    s.add_argument("--plan", metavar="MACHINE", help="carry: whose plan the person chose, when the agents did not agree")
+    s.add_argument("--utc-offset", type=float, metavar="HOURS", help="carry: the time zone of the plan's times (default: this machine's)")
+    s.add_argument("--db", default="~/.local/state/relay/debates.sqlite3")
+    s.add_argument("--run", help="the debate (default: the latest)")
+    s.add_argument("--wait", type=float, default=540.0, help="next and say: how long to wait for the others, in seconds")
+    s.set_defaults(func=cmd_debate)
 
     s = sub.add_parser("report", help="write a run's report page")
     s.add_argument("--run", help="run name (default: the latest)")
