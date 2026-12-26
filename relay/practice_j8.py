@@ -32,6 +32,7 @@ def config_data(cfg: Config) -> Dict[str, Any]:
     """The checked config as plain data, every default filled in (hubs/j8/js/config.js)."""
     return {"machines": [dataclasses.asdict(m) for m in cfg.machines], "rules": dataclasses.asdict(cfg.rules),
             "jobs": [dataclasses.asdict(j) for j in cfg.jobs], "services": [dataclasses.asdict(s) for s in cfg.services],
+            "conditions": [dataclasses.asdict(c) for c in cfg.conditions],
             "reasoning": cfg.console.reasoning}
 
 

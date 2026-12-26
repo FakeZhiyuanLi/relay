@@ -22,7 +22,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "tests")]
 
 from relay import channel as channel_module  # noqa: E402
 from relay.channel import Channel, ChannelClosed  # noqa: E402
-from relay.config import Config, Job, Machine, Rules, Service  # noqa: E402
+from relay.config import Condition, Config, Job, Machine, Rules, Service  # noqa: E402
 from relay.protocol import InvalidMessage  # noqa: E402
 from relay.rules import snapshot  # noqa: E402
 from relay.store import Store  # noqa: E402
@@ -49,12 +49,13 @@ def config_data(cfg):
     """What js/config.js takes."""
     return {"machines": [dataclasses.asdict(m) for m in cfg.machines], "rules": dataclasses.asdict(cfg.rules),
             "jobs": [dataclasses.asdict(j) for j in cfg.jobs], "services": [dataclasses.asdict(s) for s in cfg.services],
+            "conditions": [dataclasses.asdict(c) for c in cfg.conditions],
             "reasoning": cfg.console.reasoning}
 
 
 def config_from(d):
     return Config(machines=[Machine(**m) for m in d["machines"]], rules=Rules(**d["rules"]), jobs=[Job(**j) for j in d["jobs"]],
-                  services=[Service(**s) for s in d["services"]])
+                  services=[Service(**s) for s in d["services"]], conditions=[Condition(**c) for c in d["conditions"]])
 
 
 def call(ch, op):

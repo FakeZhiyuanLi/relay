@@ -8,9 +8,12 @@ export class Config {
     this.rules = { ...raw.rules, placement_data: raw.rules.service_guidance === 'options' };
     this.jobs = raw.jobs.map((j) => ({ ...j, machines: [j.runs_on, ...j.needs.filter((n) => n !== j.runs_on)] }));
     this.services = raw.services;
+    this.conditions = raw.conditions ?? [];
     this.reasoning = raw.reasoning; // [console] reasoning
     this.names = this.machines.map((m) => m.name);
     this.by_name = new Map(this.machines.map((m) => [m.name, m]));
+    this.slotted = this.machines.filter((m) => m.patched).map((m) => m.name); // those that take a slot: all but the helpers
+    this.helpers = this.machines.filter((m) => !m.patched).map((m) => m.name);
   }
 
   machine(name) {

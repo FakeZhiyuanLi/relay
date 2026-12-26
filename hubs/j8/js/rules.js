@@ -7,7 +7,7 @@
 // `ServiceRules` as soon as this module runs.
 import {
   truthy, is_dict, is_str, is_int, is_num, get, has, mget, sorted, min_by, len, head, split_ws, str, deepcopy, equal,
-  obj, floordiv, mod, int, pad2, utc,
+  obj, floordiv, mod, int, pad2, utc, strip,
 } from './py.js';
 import { AGENT_TYPES, ALL, CHANNEL, PERSON, PERSON_TYPES, InvalidMessage, has_evidence, maybe_int, utc_iso } from './protocol.js';
 import {
@@ -139,7 +139,9 @@ export function apply_opened_change(rec) {
 }
 
 // Helps whose answer must carry a decision the channel acts on.
-export const DECISION_HELPS = ['overdue', 'timeout', 'no_checker', ...Object.keys(SERVICE_HELPS)];
+export const DECISION_HELPS = ['overdue', 'timeout', 'no_checker', 'condition', ...Object.keys(SERVICE_HELPS)];
+/** The decisions the person can give to a help of this reason. */
+export const help_decisions = (reason) => (reason === 'condition' ? ['confirmed', 'skip'] : get(SERVICE_HELPS, reason, ['wait', 'skip']));
 export const DECISIONS = ['wait', 'skip', 'down'];
 export const MAX_REASKS = 3; // overdue checks the channel asks for after a skip while down before it leaves it to the person
 
@@ -309,7 +311,8 @@ export class State {
     this.approve_requested = null;
     this.approved = null;
     this.approved_ts = null;
-    this.phase = each(() => PENDING);
+    // A helper (patched = false) takes no slot: it is done from the start.
+    this.phase = new Map(names.map((m) => [m, cfg.machine(m).patched ? PENDING : DONE]));
     this.down_reason = each(() => null);
     this.check_attempts = each(() => 0);
     this.failed_checks = each(() => 0);
@@ -716,6 +719,7 @@ export class Referee extends ServiceRules {
       lines.push(text);
       prev = m;
     }
+    for (const c of this.cfg.conditions) lines.push(`Before ${c.before} starts you will be asked to confirm: ${_short(strip(c.text), 300)}`);
     const prod = Array.from(rows).filter(([, r]) => r.production).map(([m]) => m);
     if (prod.length) {
       lines.push('Production: ' + prod.map((m) => {
@@ -955,7 +959,7 @@ export class Referee extends ServiceRules {
       return new Refusal('cite', "data.allow_reboot answers a help from a machine's agent: it allows that machine's "
         + 'reboot while containers or VMs run', msg.re);
     }
-    const allowed = get(SERVICE_HELPS, reason, ['wait', 'skip']);
+    const allowed = help_decisions(reason);
     if (DECISION_HELPS.includes(reason) && !allowed.includes(get(msg.data, 'decision'))) {
       return new Refusal('cite', 'this help needs a decision: data.decision ' + allowed.map((d) => `"${d}"`).join(' or '), msg.re);
     }
@@ -969,7 +973,7 @@ export class Referee extends ServiceRules {
   /** Slots the person fixed in the config (`last_slots`): a Map machine -> slot, the last slots in order. */
   fixed_slots() {
     const fixed = this.cfg.rules.last_slots;
-    const first = this.names.length - fixed.length + 1;
+    const first = this.cfg.slotted.length - fixed.length + 1;
     return new Map(fixed.map((m, i) => [m, first + i]));
   }
 
@@ -1009,6 +1013,10 @@ export class Referee extends ServiceRules {
     }
     const slot = msg.data.slot;
     const me = msg.from;
+    if (!this.cfg.slotted.includes(me)) {
+      return new Refusal('owner_only', `${me} is a helper: it is not patched in this run and takes no slot`, msg.re);
+    }
+    if (slot > this.cfg.slotted.length) return new Refusal('cite', `this run has slots 1 to ${this.cfg.slotted.length}`, msg.re);
     const fixed = this.fixed_slots();
     if (truthy(fixed)) {
       if (fixed.has(me) && slot !== fixed.get(me)) {
@@ -1018,6 +1026,10 @@ export class Referee extends ServiceRules {
       if (!fixed.has(me) && owner !== undefined) {
         return new Refusal('fixed_slot', `the person fixed slot ${slot} for ${owner[0]}`, msg.re);
       }
+    }
+    const start = this.cfg.machine(me).start;
+    if (start && get(msg.data, 'start') !== start) {
+      return new Refusal('fixed_start', `the agreed plan starts ${me} at ${start} UTC: propose with data.start "${start}"`, msg.re);
     }
     const holder = mget(s.leases, slot);
     if (holder !== null && holder !== me) {
@@ -1107,6 +1119,11 @@ export class Referee extends ServiceRules {
       return new Refusal('checker_first',
         `slot ${my_slot} opens after ${waiting.join(', ')} pass${waiting.length === 1 ? 'es' : ''} its check`, msg.re);
     }
+    const unmet = this.unconfirmed(m);
+    if (unmet.length) {
+      return new Refusal('condition', `the person has not confirmed what must be true before ${m} starts: `
+        + unmet.map(([i]) => _short(this.cfg.conditions[i].text, 120)).join('; '), unmet[0][1]);
+    }
     const start = this.start_at(m);
     const now = this._now;
     if (start !== null && now !== null && now < start - START_GRACE_S) {
@@ -1129,6 +1146,13 @@ export class Referee extends ServiceRules {
       }
     }
     return this._check_services_down(m, msg.re) || this._one_down(m, msg.re);
+  }
+
+  /** The conditions before m's slot that the person has not confirmed yet: [index in the config, help id]. */
+  unconfirmed(m) {
+    const helps = this.state.open_helps;
+    return this.cfg.conditions.map((c, i) => [i, c.before === m ? mget(helps, pair('condition', `${m}:condition-${i}`)) : null])
+      .filter(([, h]) => h !== null);
   }
 
   /** back: the machine is down, or was skipped while down. */
@@ -1524,6 +1548,10 @@ export class Referee extends ServiceRules {
       }
       s.phase.set(m, SKIPPED);
       s.skip_id.set(m, msg.id);
+      for (const [i, h] of this.unconfirmed(m)) { // nothing left to confirm
+        s.open_helps.delete(pair('condition', `${m}:condition-${i}`));
+        s.moot_helps.set(h, `${m} is skipped today`);
+      }
       s.overdue.delete(m);
       // An open overdue check of a machine skipped while down stays open: it can still show the machine is lost.
       this._close_requests(m, (r) => !(was_down && r.kind === 'overdue'));
@@ -1557,6 +1585,7 @@ export class Referee extends ServiceRules {
     }
     if (kind === 'failed') return p === FAILED;
     if (kind === 'check') return p === AWAITING_CHECK;
+    if (get(info, 'reason') === 'condition') return p === PENDING;
     return truthy(this._help_current_service(info));
   }
 
@@ -1733,6 +1762,14 @@ export class Referee extends ServiceRules {
         `${m} is back. Check it from outside and post check_result with evidence.`));
     }
     if (mtype === 'timeout') out.push(...this._react_timeout(msg));
+    if (mtype === 'approved') { // asked at once, so there is time to make them true
+      this.cfg.conditions.forEach((c, i) => out.push(draft('help', [PERSON, c.before], {
+        re: msg.id,
+        body: `Before ${c.before} starts: ${strip(c.text)} Answer with data.decision "confirmed" once this is so, or "skip" `
+          + `to leave ${c.before} out today. ${c.before} does not start before.`,
+        data: { reason: 'condition', machine: c.before, kind: `condition-${i}` },
+      })));
+    }
     if (truthy(s.svc)) out.push(...this._react_service(msg, out.some((d) => d.type === 'help')));
     if (mtype === 'answer') {
       const info = mget(s.helps, msg.re) || {};
@@ -1754,10 +1791,10 @@ export class Referee extends ServiceRules {
       }
     }
     if (mtype === 'agree' && s.approved === null && s.approve_requested !== s.version) {
-      if (s.leases.size === this.names.length && this.names.every((m) => mget(s.agreed, m) === s.version)) {
+      if (s.leases.size === this.cfg.slotted.length && this.cfg.slotted.every((m) => mget(s.agreed, m) === s.version)) {
         const warnings = this.warnings();
         const [lines, brief] = this.approval_brief();
-        let body = [`All ${this.names.length} agents agreed on schedule version ${s.version}.`, ...lines,
+        let body = [`All ${this.cfg.slotted.length} agents agreed on schedule version ${s.version}.`, ...lines,
           ...(warnings.length ? [`Note: ${warnings.join('; ')}.`] : [])].join('\n');
         if (len(body) > BRIEF_MAX) {
           body = head(body, BRIEF_MAX - 60) + '... (the rest is in data.machines and data.warnings)';
@@ -2005,6 +2042,9 @@ export class Referee extends ServiceRules {
         .map((e) => ({ for: e.key[0], kind: e.key[1], from: sorted(e.waiting), types: [...e.types], deadline: e.deadline })),
       stopped: s.stopped,
     };
+    const starts = this.cfg.machines.filter((m) => m.start).map((m) => [m.name, m.start]);
+    if (starts.length) out.fixed_starts = obj(starts);
+    if (this.cfg.helpers.length) out.helpers = [...this.cfg.helpers];
     if (options) {
       // Who has not posted a note yet, and when proposals open at the latest (null once open).
       const nw = this.notes_window(now);
@@ -2015,6 +2055,7 @@ export class Referee extends ServiceRules {
       out.service_checks = sorted(s.service_checks, ([rid]) => rid).filter(([, r]) => r.open)
         .map(([rid, r]) => ({ id: rid, machine: r.machine, service: r.service, checker: r.checker }));
       out.room = obj(this.names.filter((m) => this.capacity(m) > 0).map((m) => [m, Math.max(0, this.push_room(m))]));
+      out.services_settled = this.services_settled();
       out.moves_closed = this.moves_closed();
       out.targets = obj(Array.from(s.svc).filter(([, v]) => v.movable).map(([n]) => [n, this.move_targets(n)]));
       out.waivers = obj(Array.from(s.waivers, ([m, v]) => [m, [...v]]));

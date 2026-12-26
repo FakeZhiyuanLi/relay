@@ -128,12 +128,19 @@ export class ServiceRules {
     const v = this.state.svc.get(name);
     if (!v.movable) return [];
     const out = [];
+    const agreed = this.agreed_move(name);
+    if (agreed === 'down' && v.host === v.home) return []; // the agreed plan lets it go down with its home: the channel asks the person
     for (const t of this.names) {
       if (t === v.host) continue;
-      const probe = { from: v.host, type: 'move_service', re: null, data: { service: name, to: t } };
+      const probe = { from: v.host, type: 'move_service', re: null, data: { service: name, to: t }, probe: true };
       if (this._check_move_service(probe) === null) out.push(t);
     }
     return out;
+  }
+
+  /** Where the agreed plan sends the service in its home's slot: a machine, "down", or "" when the host decides. */
+  agreed_move(name) {
+    return this.cfg.services.find((x) => x.name === name)?.move_to ?? '';
   }
 
   /** The ids of the open moves. */
@@ -276,6 +283,7 @@ export class ServiceRules {
     if (sc.kind) out.kind = sc.kind;
     if (truthy(sc.depends_on)) out.depends_on = [...sc.depends_on];
     if (sc.colocate) out.colocate = true;
+    if (sc.move_to) out.move_to = sc.move_to;
     return out;
   }
 
@@ -340,8 +348,18 @@ export class ServiceRules {
       return new Refusal('move_early', `${me} moves services out when its own slot opens (open slot `
         + `${str(this.open_slot())}, yours ${str(mine)}); a guest goes home once its home is done`, msg.re);
     }
+    const start = this.start_at(me), now = this._now;
+    if (mget(s.phase, me) === 'pending' && !going_home && !msg.probe && start !== null && now !== null && now < start - START_GRACE_S) {
+      // Its agreed start counts for the whole slot, so also for the moves that come before going_down.
+      return new Refusal('move_early', `${me}'s slot starts at ${_hhmm(start)} UTC as agreed: its services leave from then on, `
+        + `not before; it is ${_hhmm(now)} UTC`, msg.re);
+    }
     const why = this._target_problem(name, to);
     if (why) return new Refusal('move_target', why, msg.re);
+    const agreed = this.agreed_move(name);
+    if (agreed && !['down', to].includes(agreed) && to !== v.home && ![...v.failed_on, ...v.declined].includes(agreed)) {
+      return new Refusal('move_target', `the agreed plan sends ${name} to ${agreed}`, msg.re);
+    }
     if (v.failed_on.includes(to)) {
       return new Refusal('move_failed', `${name} failed its check on ${to} today; choose another machine`, msg.re);
     }

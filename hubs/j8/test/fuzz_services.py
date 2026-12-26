@@ -24,6 +24,8 @@ class ServiceDay(fuzz.Day):
                 s.depends_on = [r.choice([x.name for x in svc if x is not s])]
         self.cfg = Config(machines=ms, services=svc, rules=Rules(message_budget=400, service_guidance=r.choice(["guided", "options"]), notes_grace_s=0,
                           one_machine_down=r.random() < .8, checker_must_pass=r.random() < .85, slot_within_s=r.choice([600, 1800]), check_within_s=r.choice([300, 900])))
+        if r.random() < .5:
+            fuzz.agreed(r, self.cfg)
         self.fit = r.choice([.8, .93, .98])
         self.t = 1_800_000_000.0 + r.randint(0, 86400) + .25
         self.store = Store(":memory:")
@@ -41,10 +43,11 @@ class ServiceDay(fuzz.Day):
         self.post(names[0], type="note", to=["all"])
         for n in names[1:]:
             self.post(n, type="note", to=["all"])
-        for i, n in enumerate(r.sample(names, len(names))):
+        for i, n in enumerate(r.sample(self.cfg.slotted, len(self.cfg.slotted))):
+            fixed = self.cfg.machine(n).start
             h = int(self.t // 3600 % 24)
-            self.post(n, type="propose", to=["all"], data={"slot": i + 1, **({"start": "%02d:%02d" % ((h + r.randint(0, 2)) % 24, r.randint(0, 59))} if self.cfg.rules.service_guidance == "guided" and r.random() < .5 else {})})
-        for n in names:
+            self.post(n, type="propose", to=["all"], data={"slot": i + 1, **({"start": fixed} if fixed else {"start": "%02d:%02d" % ((h + r.randint(0, 2)) % 24, r.randint(0, 59))} if self.cfg.rules.service_guidance == "guided" and r.random() < .5 else {})})
+        for n in self.cfg.slotted:
             self.post(n, type="agree", to=["all"], data={"version": self.ch.referee.state.version})
         self.t += 3
         self.ch.tick()
@@ -87,7 +90,7 @@ class ServiceDay(fuzz.Day):
                 o += [(v["home"], "move_back", {"service": n}, None)] * (4 if n in ref.returning() else 1)
                 o += [(v["host"], r.choice(["move_service", "move_back"]), {"service": n, "to": v["home"]}, None)]
         for h in s.open_helps.values():
-            o += [("person", "answer", {"decision": r.choice(["wait", "wait", "skip", "down"])}, h)] * 2
+            o += [("person", "answer", {"decision": r.choice(["wait", "wait", "skip", "down", "confirmed", "confirmed"])}, h)] * 2
         if r.random() < .1:
             w = r.choice(names + ([s.leases[slot]] * 4 if slot is not None else []))
             o = [(w, "help", {"reason": "services_held", "services": r.sample([*s.svc, "ghost"], r.choice([1, 1, 2]) if len(s.svc) > 1 else 1)}, None),

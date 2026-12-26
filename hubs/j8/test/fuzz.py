@@ -16,12 +16,28 @@ import sys
 import record
 
 from relay.channel import Channel  # noqa: E402  (record.py put the repository on the path)
-from relay.config import from_dict, loads  # noqa: E402,F401
+from relay.config import Condition, loads  # noqa: E402
 from relay.protocol import AGENT_TYPES, ALL_TYPES, InvalidMessage  # noqa: E402
 from relay.simrun import SCENARIOS, scenario_config_text  # noqa: E402
 from relay.store import Store  # noqa: E402
 
 TEXTS = ["", "ok", "please wait", "Übergrößen €\u2028 \U0001f600", "x" * 200, "tab\tand\nline", 'quote " and \' and \\']
+
+
+
+def agreed(r, cfg):
+    """Sometimes what an agreed plan adds to a day: helpers, conditions, fixed starts and targets."""
+    for m in cfg.machines[2:]:
+        m.patched = r.random() < 0.8
+    for m in cfg.machines:
+        if m.patched and r.random() < 0.3:
+            m.start = f"{r.randint(0, 23):02d}:{r.randint(0, 59):02d}"
+    cfg.rules.pin_starts = [m for m in cfg.rules.pin_starts if cfg.machine(m).patched]
+    cfg.rules.last_slots = [m for m in cfg.rules.last_slots if cfg.machine(m).patched]
+    cfg.conditions = [Condition(before=r.choice(cfg.slotted), text=r.choice([" The backup is done. ", "Übung?", "x" * 400])) for _ in range(r.choice([0, 1, 1, 2, 3]))]
+    for s in cfg.services:
+        if s.movable and r.random() < 0.5:
+            s.move_to = r.choice(["down"] + [n for n in cfg.names if n != s.home])
 
 
 class Day:
@@ -39,6 +55,8 @@ class Day:
             rules.checker_must_pass = rng.random() < 0.8
             rules.pin_starts = rng.sample(self.cfg.names, rng.randint(0, 2))
             rules.last_slots = rng.sample(self.cfg.names, rng.randint(0, 2))
+        if rng.random() < 0.5:
+            agreed(rng, self.cfg)
         self.fit = rng.choice([0.6, 0.85, 0.97])  # how often somebody does what fits the moment
         self.t = 1_800_000_000.0 + rng.randint(0, 86400) + rng.choice([0, 0.25, 0.5])
         self.store = Store(":memory:")
@@ -62,7 +80,9 @@ class Day:
             free = [n for n in free if n not in fixed.values()]
             slot = fixed.get(who) or (r.choice(free) if free else 1)
             d = {"slot": slot if r.random() < self.fit else r.randint(0, len(names) + 1)}
-            if r.random() < 0.15:
+            if self.cfg.machine(who).start and r.random() < 0.9:
+                d["start"] = self.cfg.machine(who).start
+            elif r.random() < 0.15:
                 d["start"] = f"{r.randint(0, 23):02d}:{r.randint(0, 59):02d}"
             if r.random() < 0.4:
                 d["minutes"] = r.randint(1, 60)
@@ -98,7 +118,7 @@ class Day:
             d = r.choice([{}, {"reason": "guests", "guests": ["web"]}, {"reason": "services_held", "services": (self.ch.referee.held(who) if s.svc else []) or [r.choice(services)]},
                           {"reason": "overdue"}])
         elif mtype == "answer":
-            d = r.choice([{}, {"decision": "wait"}, {"decision": "skip"}, {"decision": "skip"}, {"decision": "down"}, {"allow_reboot": True}])
+            d = r.choice([{}, {"decision": "wait"}, {"decision": "skip"}, {"decision": "skip"}, {"decision": "down"}, {"decision": "confirmed"}, {"decision": "confirmed"}, {"allow_reboot": True}])
         elif mtype in ("move_service", "move_back", "service_moved"):
             d = {"service": r.choice(services)}
             mine = self.ch.referee.held(who) if s.svc else []
@@ -130,10 +150,10 @@ class Day:
             slot = self.ch.referee.open_slot()
             options = []
             if s.approved is None:
-                missing = [n for n in names if n not in s.claims]
+                missing = [n for n in self.cfg.slotted if n not in s.claims]
                 options += [(m, "propose", None) for m in missing] * 2 + [(r.choice(names), r.choice(["propose", "note", "note", "survey", "object"]), None)]
                 if not missing:
-                    options += [(n, "agree", None) for n in names if s.agreed.get(n) != s.version] * 3
+                    options += [(n, "agree", None) for n in self.cfg.slotted if s.agreed.get(n) != s.version] * 3
                 if s.approve_requested:
                     options += [("person", "approved", None)] * 3
             if slot is not None:

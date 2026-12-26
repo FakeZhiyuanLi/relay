@@ -389,8 +389,8 @@ function _check_data(mtype, data, machine_count, machines = [], placement_data =
       }
     }
   } else if (mtype === 'answer') {
-    if (![null, 'wait', 'skip', 'down'].includes(get(data, 'decision'))) {
-      throw new InvalidMessage('data.decision must be "wait", "skip" or "down"');
+    if (![null, 'wait', 'skip', 'down', 'confirmed'].includes(get(data, 'decision'))) {
+      throw new InvalidMessage('data.decision must be "wait", "skip", "down" or "confirmed"');
     }
     if (get(data, 'allow_reboot') !== null && typeof data.allow_reboot !== 'boolean') {
       throw new InvalidMessage('data.allow_reboot must be true or false');

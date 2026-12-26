@@ -5,8 +5,7 @@
 // scripted agents, ticks. Only the practice day has its token (made for each day, never written to a file).
 import { ChannelClosed } from './channel.js';
 import { InvalidMessage, maybe_int, public_view } from './protocol.js';
-import { DECISION_HELPS, snapshot } from './rules.js';
-import { SERVICE_HELPS } from './services.js';
+import { DECISION_HELPS, help_decisions, snapshot } from './rules.js';
 import { machine_results } from './results.js';
 import { dumps, get, has, is_dict, loads, obj, strip, truthy } from './py.js';
 
@@ -131,7 +130,7 @@ export class Server {
     st.model_waiting = 0; // no model on a practice day
     st.down_spans = this.channel.down_spans();
     for (const h of st.helps) {
-      if (DECISION_HELPS.includes(h.reason)) h.decisions = get(SERVICE_HELPS, h.reason, ['wait', 'skip']);
+      if (DECISION_HELPS.includes(h.reason)) h.decisions = [...help_decisions(h.reason)];
     }
     if (['person', 'console', 'app'].includes(who)) st.results = machine_results(this.channel.store, this.channel.run, st);
     return st;
