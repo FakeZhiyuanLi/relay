@@ -11,6 +11,7 @@ export class ModelQueue {
     Object.assign(this, { cfg, store, run, ask, now, mono });
     this.spent = store.model_cost_usd(run); // a hub that serves the run again keeps what it has spent
     this.line = []; // calls that wait for a place: {priority, n, until, go}
+    this.unpriced = 0; // calls answered by a model without a known price
     this.count = 0;
     this.active = 0;
     this.busy = new Set(); // agents with a call queued or running
@@ -23,6 +24,11 @@ export class ModelQueue {
   get budget_spent() {
     return `this run's model budget ($${this.cfg.budget_usd.toFixed(2)}) is spent; the person can raise `
       + '[model] budget_usd and restart the hub (what the run has spent is kept)';
+  }
+
+  /** For the person's view of the state. */
+  view() {
+    return { model: this.cfg.name, spent_usd: Number(this.spent.toFixed(4)), budget_usd: this.cfg.budget_usd, unpriced_calls: this.unpriced };
   }
 
   /** One agent's call: a promise of [HTTP status, answer]. */
@@ -61,6 +67,7 @@ export class ModelQueue {
       const r = text === null ? { error: 'the model helper has ended' } : loads(text);
       const ended = this.now();
       this.spent += get(r, 'cost', 0); // a refusal or a cut-off answer is billed too
+      if (get(r, 'unpriced')) this.unpriced++;
       const book = get(r, 'record') || {};
       if (get(r, 'error') !== null) {
         this.store.model_call_update(id, { ended, status: 'error', error: Array.from(r.error).slice(0, 300).join(''), ...book });

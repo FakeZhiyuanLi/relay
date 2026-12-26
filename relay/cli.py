@@ -53,6 +53,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         config_text = f.read()
     store = Store(args.db or cfg.hub.db)
     run = pick_run(store, args.run, args.new_run)
+    if args.j8:
+        return _serve_j8(args, cfg, config_text, store, run)
     channel = Channel(cfg, store, run, config_text=config_text)
     hub = Hub(cfg, channel, Tokens.load(cfg.hub.tokens))
     host, port = _split_listen(args.listen or cfg.hub.listen)
@@ -69,6 +71,35 @@ def cmd_serve(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, lambda *_: done.set())
     done.wait()
     hub.shutdown()  # closes the channel first: a post in progress finishes, new ones get 503
+    store.close()
+    return 0
+
+
+def _stop_signals() -> List[int]:
+    """A list that is empty until SIGTERM or SIGINT comes. Not an Event: a loop that waits on one again and again holds its lock for
+    a moment each time, and a handler that calls set() in just that moment waits for the lock for ever."""
+    done: List[int] = []
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda n, _: done.append(n))
+    return done
+
+
+def _serve_j8(args: argparse.Namespace, cfg: Any, config_text: str, store: Store, run: str) -> int:
+    from .hub_j8 import J8Hub
+
+    Tokens.load(cfg.hub.tokens)  # the same checks as for the Python hub
+    hub = J8Hub(cfg, store, run, _tokens_raw(cfg.hub.tokens), config_text, expand(args.config))
+    done = _stop_signals()
+    bound = hub.serve(*_split_listen(args.listen or cfg.hub.listen))
+    print(f"relay {__version__}: run {run} on http://{bound[0]}:{bound[1]} (the hub on j8; {hub.replayed} messages replayed)", flush=True)
+    print(f"relay: model {cfg.model.name} through the Anthropic API, effort {cfg.model.effort}, budget ${cfg.model.budget_usd:.2f} for this run, "
+          f"${store.model_cost_usd(run):.2f} spent so far", flush=True)
+    if hub.resumed is not None:
+        print(f"relay: resumed run {run} (message {hub.resumed['id']}): {hub.resumed['body']}", flush=True)
+    while not done:
+        time.sleep(0.5)
+        hub.check()  # an error, and the end, when the program has ended by itself
+    hub.shutdown()
     store.close()
     return 0
 
@@ -735,10 +766,9 @@ def _debate_live(args: argparse.Namespace) -> int:
         hub = DebateHub(cfg, store, run, tokens, question)
     bound = hub.serve(*_split_listen(cfg.hub.listen))
     print(f"relay {__version__}: debate {run} on http://{bound[0]}:{bound[1]}{' (the hub on j8)' if args.j8 else ''}, model {cfg.model.name}, budget ${cfg.model.budget_usd:.2f}", flush=True)
-    done = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: done.set())
-    signal.signal(signal.SIGINT, lambda *_: done.set())
-    while not done.wait(1.0):
+    done = _stop_signals()
+    while not done:
+        _time.sleep(0.5)
         if args.j8:
             hub.check()
     hub.shutdown()
@@ -873,6 +903,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--new-run", action="store_true", help="start a new run (default: resume the latest run)")
     s.add_argument("--listen", help="host:port (default: [hub] listen)")
     s.add_argument("--db", help="SQLite file (default: [hub] db)")
+    s.add_argument("--j8", action="store_true", help="run the hub on j8 (hubs/j8; build it first)")
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("tokens", help="create the tokens file, or add the approval app's token to an older one")

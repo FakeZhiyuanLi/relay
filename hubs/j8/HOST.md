@@ -16,6 +16,8 @@ rusqlite 0.37 bundled; no other crates). It is a trial for practice days. The mo
   (wait_ms may be 0, or -1 for no limit). Requests wait in arrival order. One call at a time is enough.
 - `reply(id, status, headers_json, body)`: answers request `id`. headers_json is a JSON object of strings. The host adds
   Content-Length and `Connection`, and the reason phrase. A second reply, or one to a client that left, does nothing.
+- `stream(id, status, headers_json)`: answers request `id` with a body that follows piece by piece and ends with the connection. `push(id, text)` →
+  boolean: the next piece; false when the reader is gone (noticed at a write) or 256 pieces behind.
 - `now()` → number: Unix seconds, with fractions. `mono()` → number: monotonic milliseconds.
 - `same(a, b)` → boolean: compares two strings' UTF-8 bytes in time that depends only on the length of b.
 - `sql_open(path)`: opens (creates) the SQLite database, one per process (a second call replaces it); ":memory:" works.

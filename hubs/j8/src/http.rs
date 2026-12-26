@@ -209,9 +209,16 @@ impl Reply {
         Self { status, headers: vec![("Content-Type".to_owned(), "application/json; charset=utf-8".to_owned())], body }
     }
 
-    /// The bytes to send. A header that could break the head (a name that is no token, a value with CR, LF or NUL) is
+    /// The head of an answer whose body follows piece by piece and ends with the connection.
+    pub fn stream_head(&self) -> Vec<u8> {
+        let mut out = self.start();
+        out.push_str("Connection: close\r\n\r\n");
+        out.into_bytes()
+    }
+
+    /// The status line and the headers. A header that could break the head (a name that is no token, a value with CR, LF or NUL) is
     /// left out, and so is one that is the host's business: the length, the encoding and the end of the connection.
-    pub fn to_bytes(&self, to_head: bool, close: bool) -> Vec<u8> {
+    fn start(&self) -> String {
         let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
         for (name, value) in &self.headers {
             let ours = ["content-length", "transfer-encoding", "connection"].iter().any(|n| name.eq_ignore_ascii_case(n));
@@ -219,6 +226,12 @@ impl Reply {
                 _ = write!(out, "{name}: {value}\r\n");
             }
         }
+        out
+    }
+
+    /// The bytes to send.
+    pub fn to_bytes(&self, to_head: bool, close: bool) -> Vec<u8> {
+        let mut out = self.start();
         // 204 and 304 never have a body, so a client does not read one.
         let bodyless = matches!(self.status, 204 | 304);
         if !bodyless {

@@ -1,5 +1,5 @@
-// The hub's HTTP API, as relay/hub.py answers it: messages, state, approve, answer and actions. Not here, because the
-// trial is for practice days: the model queue, LabMon facts, the console and report pages, the event stream.
+// The hub's HTTP API, as relay/hub.py answers it: messages, state, approve, answer and actions. What only a real day needs is in
+// live_server.js: the model queue, LabMon facts, the console and report pages, the event stream.
 //
 // `POST /practice` replaces what the simulation does to a hub in its own process: it sets the clock, posts for the
 // scripted agents, ticks. Only the practice day has its token (made for each day, never written to a file).
@@ -10,7 +10,7 @@ import { machine_results } from './results.js';
 import { dumps, get, has, is_dict, loads, obj, strip, truthy } from './py.js';
 
 const MAX_WAIT_S = 30.0;
-const DRIVER = 'practice day';
+export const DRIVER = 'practice day';
 
 export class Server {
   /** `open(op)` makes a channel for the op "open" (replays only; else null). */
@@ -167,14 +167,17 @@ export class Server {
         return this.send(req, 200, this.channel.log_action(who, payload));
       }
       if (path === '/model') {
-        return this.channel.cfg.names.includes(who) ? this.send(req, 501, { error: 'the trial hub on j8 has no model' })
-          : this.send(req, 403, { error: 'only agents call the model' });
+        return this.channel.cfg.names.includes(who) ? this.model(req, who, payload) : this.send(req, 403, { error: 'only agents call the model' });
       }
     } catch (e) {
       if (e instanceof InvalidMessage) return this.send(req, 400, { error: e.message });
       throw e;
     }
     return this.send(req, 404, { error: 'not found' });
+  }
+
+  model(req) {
+    return this.send(req, 501, { error: 'a practice day has no model' });
   }
 
   post_message(req, who, payload) {

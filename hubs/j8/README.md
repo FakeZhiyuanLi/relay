@@ -4,7 +4,10 @@ relay's message board and its debate in JavaScript, run by 0x00 Community's Java
 
 - **Debates:** `relay debate serve QUESTION --j8` holds a live debate with real agents. The log, the debate's rules, the model queue and its
   budget run on j8. Nothing else changes: the agents, `relay debate page` and `relay debate carry` are the same.
-- **Patch days:** practice days only. A real day runs on the Python hub (`relay serve`), which is unchanged.
+- **Patch days:** `relay serve --j8` serves a real day: the log, the referee, the clock with its timeouts, the resuming after a restart, the model
+  queue and its budget, the event stream. It has not carried a real update yet. The Python hub (`relay serve`) is unchanged and the default, and
+  either can go on with a run the other began.
+- **Practice days:** `relay practice --j8-hub`.
 
 The agents on the machines stay in Python.
 
@@ -23,6 +26,8 @@ with the [approval app](../../apps/README.md#on-j8).
 | `js/` | The hub: the referee's rules (`rules.js`, `services.js`), the message checks (`protocol.js`), the log (`store.js`, `channel.js`) and the HTTP API (`server.js`). A port of the Python files with the same names, function by function. `PORT.md` has the conventions |
 | `src/` | `relay-hub-j8`, a small Rust program: it embeds j8 and gives the JavaScript what an engine does not have, namely an HTTP server, SQLite, the clock and a safe comparison of tokens. `HOST.md` specifies it |
 | `js/debate.js`, `js/debate_server.js`, `js/models.js` | The debate (a port of `relay/debate.py`), its HTTP side (`relay/debate_live.py`) and the model queue with the budget (`ModelQueue` in `relay/hub.py`) |
+| `js/live_server.js` | What only a real day needs: the clock's ticks, priorities in the model queue, the facts, the console, the report, the event stream |
+| `../../relay/hub_j8.py`, `../../relay/hub_helper.py` | Starts the program for a real day; the helper that calls Claude, reads LabMon and draws the report for it |
 | `../../relay/debate_j8.py`, `../../relay/model_helper.py` | Starts the program for a debate; the helper that calls Claude for it, with Anthropic's own library. The sign-in stays in the helper: the JavaScript sees questions, answers and prices |
 | `../../relay/practice_j8.py` | The simulation's side: it starts the program and drives it over HTTP |
 | `test/` | The comparison with the Python hub |
@@ -40,6 +45,8 @@ that input does, so it cannot outlive the practice day.
   referee's whole state after it: from relay's own test suite, and from invented days in which everybody acts at random.
 - `test/fuzz_debate.py`: holds invented debates on both hubs at once. Both must take or refuse every answer with the same words, ask every
   machine the same thing after each, and end with the same log. `tests/test_debate_j8.py` has the live debate's own tests, on j8.
+- `tests/test_live_j8.py`: the Python hub's own tests over HTTP, on j8; whole days in which agent programs move a running service; a killed
+  hub, a long absence, and a run that both hubs serve in turn.
 - `test/replay.py`: gives the same calls to the hub on j8 and compares every answer. `test/replay.mjs` does it in Node.js,
   without the Rust program. `test/protocol_diff.py` compares the message checks alone.
 
@@ -57,8 +64,8 @@ number (`1e999`) that ended the hub; those cases are fixed and part of the tests
 
 ## What it does not have
 
-On a patch day: the model queue (debates have it), LabMon's facts, the console page, the report page and the event stream. A practice day needs none
-of them; a real day would.
+Another model than Claude (`provider = "anthropic"`), and settings that change while it runs. LabMon's facts, the report's page and the calls to
+Claude come from its helper, in Python.
 
 macOS's firewall holds connections from other machines until its owner allows the program (`relay-hub-j8`), and may ask again after a new build.
 

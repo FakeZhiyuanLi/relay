@@ -53,7 +53,8 @@ class J8Process:
         self._process.stdin.flush()
         line = self._process.stdout.readline()  # it exits, and the pipe ends, when it cannot start
         try:
-            self.port = int(json.loads(line)["port"])
+            self.said = json.loads(line)  # more than the port on a real day (relay/hub_j8.py)
+            self.port = int(self.said["port"])
         except (ValueError, KeyError, TypeError):
             self.stop()
             raise OSError(f"the j8 hub did not start: {line.strip() or 'see its error above'}") from None
@@ -87,6 +88,14 @@ class J8Process:
         """Raises when the program has ended by itself."""
         if self._process.poll() is not None:
             raise OSError("the hub on j8 has ended")
+
+    def close(self) -> None:
+        """End the hub after a last heartbeat, as Hub.shutdown does."""
+        try:
+            self.call({"op": "close", "now": time.time()})
+        except (OSError, http.client.HTTPException, RuntimeError):
+            pass  # it is gone already
+        self.stop()
 
     def stop(self) -> None:
         if self._http is not None:

@@ -89,6 +89,14 @@ impl RelayHost {
         thrown(a, server::reply(id, status, headers_json, body))
     }
 
+    fn stream(a: &mut Scope<'_, '_>, id: f64, status: f64, headers_json: &str) -> Result<(), Error> {
+        thrown(a, server::stream(id, status, headers_json))
+    }
+
+    fn push(id: f64, text: String) -> bool {
+        server::push(id, text)
+    }
+
     fn now() -> f64 {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
     }

@@ -18,7 +18,7 @@ const rows = (query, ...params) => JSON.parse(sql(query, JSON.stringify(params))
 
 // The module and top-level await, also in an import.
 eq(late, 'late');
-eq(Object.keys(all).sort(), ['default', 'exit', 'helper', 'listen', 'mono', 'next', 'now', 'print', 'reply', 'same', 'sql', 'sql_open', 'sql_script', 'startup', 'warn']);
+eq(Object.keys(all).sort(), ['default', 'exit', 'helper', 'listen', 'mono', 'next', 'now', 'print', 'push', 'reply', 'same', 'sql', 'sql_open', 'sql_script', 'startup', 'stream', 'warn']);
 eq(host.sql_open === sql_open, true);
 print('ok module');
 

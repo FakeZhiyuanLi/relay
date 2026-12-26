@@ -9,7 +9,7 @@ use std::io::{BufReader, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -21,6 +21,16 @@ const MAX_CONNECTIONS: usize = 64;
 /// For each read from a connection and each write to it. Waiting for JavaScript's reply has no limit.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Pieces of a stream that wait for a slow reader; with more than this the reader counts as gone.
+const MAX_PIECES: usize = 256;
+
+/// What a connection gets for its request.
+enum Answer {
+    Whole(Reply),
+    /// The head, and where the pieces of the body come from. The end of the pieces ends the connection.
+    Stream(Reply, Receiver<String>),
+}
+
 #[derive(Default)]
 struct Queue {
     last_request: u64,
@@ -28,7 +38,9 @@ struct Queue {
     /// Requests nobody has taken yet, as JSON, in arrival order.
     waiting: VecDeque<String>,
     /// Where the reply to each unanswered request goes.
-    unanswered: HashMap<u64, Sender<Reply>>,
+    unanswered: HashMap<u64, Sender<Answer>>,
+    /// The open streams.
+    streams: HashMap<u64, SyncSender<String>>,
     /// The `Next` futures that found no request: when each gives up, and how to wake it.
     sleepers: HashMap<u64, (Option<Instant>, Waker)>,
 }
@@ -98,23 +110,54 @@ pub fn start_clock() {
 
 /// `reply(id, status, headers_json, body)`. An id that is not (or no longer) waiting is ignored.
 pub fn reply(id: f64, status: f64, headers_json: &str, body: String) -> Result<(), String> {
+    let (id, reply) = make(id, status, headers_json, body)?;
+    let sender = queue().unanswered.remove(&id);
+    if let Some(sender) = sender {
+        let _ = sender.send(Answer::Whole(reply));
+    }
+    Ok(())
+}
+
+/// `stream(id, status, headers_json)`: the answer's body follows with `push`.
+pub fn stream(id: f64, status: f64, headers_json: &str) -> Result<(), String> {
+    let (id, head) = make(id, status, headers_json, String::new())?;
+    let (pieces, receiver) = mpsc::sync_channel(MAX_PIECES);
+    let mut q = queue();
+    if let Some(sender) = q.unanswered.remove(&id)
+        && sender.send(Answer::Stream(head, receiver)).is_ok()
+    {
+        q.streams.insert(id, pieces);
+    }
+    Ok(())
+}
+
+/// `push(id, text)`: the stream's next piece; false when there is no such stream (any more).
+pub fn push(id: f64, text: String) -> bool {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a wrong id finds nothing")]
+    let id = id as u64;
+    let mut q = queue();
+    let sent = q.streams.get(&id).is_some_and(|s| s.try_send(text).is_ok());
+    if !sent {
+        q.streams.remove(&id);
+    }
+    sent
+}
+
+/// The request's number and the answer from what JavaScript gave, checked.
+fn make(id: f64, status: f64, headers_json: &str, body: String) -> Result<(u64, Reply), String> {
     if status.fract() != 0.0 || !(200.0..=599.0).contains(&status) {
         return Err(format!("{status} is not a status from 200 to 599"));
     }
     let headers = json::strings(headers_json).map_err(|e| format!("the headers are not a JSON object of strings: {e}"))?;
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a status is checked above; a wrong id finds nothing")]
     let (id, status) = (id as u64, status as u16);
-    let sender = queue().unanswered.remove(&id);
-    if let Some(sender) = sender {
-        let _ = sender.send(Reply { status, headers, body });
-    }
-    Ok(())
+    Ok((id, Reply { status, headers, body }))
 }
 
 // ---------------------------------------------------------------- the connections' side
 
 /// Puts a request in the queue and waits for its reply.
-fn ask(request: &Request) -> Option<Reply> {
+fn ask(request: &Request) -> Option<Answer> {
     let (sender, receiver) = mpsc::channel();
     let sleepers = {
         let mut q = queue();
@@ -194,7 +237,18 @@ fn serve(stream: &TcpStream) -> std::io::Result<()> {
                 return hang_up(stream);
             }
         };
-        let Some(reply) = ask(&request) else { return Ok(()) };
+        let reply = match ask(&request) {
+            None => return Ok(()),
+            Some(Answer::Whole(reply)) => reply,
+            Some(Answer::Stream(head, pieces)) => {
+                out.write_all(&head.stream_head())?;
+                // An error means that the reader is gone: `pieces` is dropped, and the next push says so.
+                for piece in pieces {
+                    out.write_all(piece.as_bytes())?;
+                }
+                return hang_up(stream);
+            }
+        };
         out.write_all(&reply.to_bytes(request.method == "HEAD", request.close))?;
         if request.close {
             return hang_up(stream);
