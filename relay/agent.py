@@ -904,6 +904,15 @@ your slot takes.""")
         """What ends a wait besides news and its seconds: in guided mode also the slot's agreed start."""
         return "" if self._options else "when your slot's agreed start comes, "
 
+    def _plan_text(self) -> str:
+        """The plan the agents debated and the person approves, while it is carried out."""
+        plan = self.cfg.rules.agreed_plan
+        if not plan:
+            return ""
+        return ("\n\nThe plan that all machines' agents debated and agreed on, which this run carries out:\n" + plan + "\nFollow it: its order also counts within "
+                "a step (which service leaves first). The channel's rules and service_todo decide what you may do and when; where the plan asks for "
+                "something you have no action for, do not wait for it and do not claim it was done: the person's side sees to it.")
+
     def _fixed_line(self) -> str:
         """Slots the person fixed before the day (a rule the channel enforces); the reason is not given."""
         fixed = {m: len(self.cfg.slotted) - len(self.cfg.rules.last_slots) + 1 + i for i, m in enumerate(self.cfg.rules.last_slots)}
@@ -1116,7 +1125,7 @@ to agree post agree, to object post object, to move your slot propose with data.
 facts: args {{"machine": name}}: what LabMon shows for any machine (status, services, pending updates).
 check: args {{"target": machine}}. wait: args {{"seconds": n}}: you are asked again as soon as anything you can
 see changes, {self._start_wake()}or after n seconds ({int(WAIT_MIN_S)} to {int(WAIT_MAX_S)}).
-Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.services or t not in SERVICE_TYPES)} (help goes to the person when you are stuck).{self._services_lines()}"""
+Message types you may send: {', '.join(t for t in AGENT_TYPES if self.cfg.services or t not in SERVICE_TYPES)} (help goes to the person when you are stuck).{self._services_lines()}{self._plan_text()}"""
         view = {"now_utc": time.strftime("%H:%M", time.gmtime(ctx["now"])), **self.view(ctx)}
         records = self._records_view(ctx)
         recent = [_short(m) for m in ctx["recent"]]

@@ -54,6 +54,8 @@ class PatchDay(unittest.TestCase):
         self.assertIn(f"- {NOTE}", told)
         cfg = loads(text)
         self.assertEqual((cfg.slotted, cfg.rules.last_slots, [cfg.machine(m).start for m in cfg.slotted]), (["rack1", "vps1"], ["rack1", "vps1"], ["06:00", "07:00"]))
+        self.assertIn("1. rack1: update and restart, tonight 22:00. w", cfg.rules.agreed_plan)
+        self.assertIn(NOTE, cfg.rules.agreed_plan)
         res, log = day(text)
         self.assertEqual(res.outcome, "done", res.stop_reason)
         self.assertEqual([m["from"] for m in log if m["type"] == "going_down"], ["rack1", "vps1"])

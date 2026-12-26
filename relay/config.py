@@ -94,6 +94,8 @@ class Rules:
     # Options mode only: when the last note closes that window, proposals open this long after it, so every agent
     # has read the closing note before a propose is taken (an answer decided before it is refused, not accepted).
     notes_grace_s: int = 5
+    # The plan the agents debated and agreed on (relay/carry.py writes it): every agent is shown it while it is carried out.
+    agreed_plan: str = ""
 
     @property
     def placement_data(self) -> bool:
@@ -416,6 +418,8 @@ def validate(cfg: Config) -> None:
     for k in ("overdue_wait_s", "notes_within_s"):
         if getattr(r, k) < 5:
             raise ConfigError(f"[rules] {k} must be at least 5 seconds")
+    if not isinstance(r.agreed_plan, str) or len(r.agreed_plan) > 20000:
+        raise ConfigError("[rules] agreed_plan must be text of at most 20000 characters")
     if not 1 <= r.notes_grace_s <= 300:
         raise ConfigError("[rules] notes_grace_s must be 1 to 300 seconds")
     for k, lo, hi in (("check_retries", 0, 5), ("check_retry_s", 5, 300)):

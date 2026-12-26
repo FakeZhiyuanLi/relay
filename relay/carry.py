@@ -15,7 +15,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import _loads, loads
-from .debate import CLOCK, Debate, guard_line
+from .debate import CLOCK, Debate, guard_line, plan_lines
 
 LATER = re.compile(r"\b(tomorrow|next|mon|tues|wednes|thurs|fri|satur|sun)(day)?\b|\b(january|february|march|april|may|june|july|august|september|october|"
                    r"november|december)\b", re.I)
@@ -86,6 +86,7 @@ def carry(d: Debate, base: str, chosen: Optional[str] = None, utc_offset: Option
     rules = raw.setdefault("rules", {})
     rules.update(last_slots=order, service_guidance="guided")
     rules["pin_starts"] = []
+    rules["agreed_plan"] = "\n".join(x.strip() for x in plan_lines(plan))
     raw["condition"] = conditions
     if conditions:
         told.append("The hub asks you to confirm, right after your approval, and holds the machine until you do:")
