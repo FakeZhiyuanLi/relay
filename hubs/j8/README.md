@@ -54,6 +54,10 @@ Result of 25 December 2026, with the rules as they are now: about 1,897,000 reco
 553 invented debates with about 15,900 answers. Of 20 faults planted in the debate, all were noticed but one that changes no result (which of two
 plans with the same votes comes first: neither can win).
 
+A dry patch day (25 December 2026) with `relay serve --j8`: four agents on their own servers, with Claude and LabMon, and nothing installed. They agreed, one server
+waited for the owner's confirmation and its agreed start, and each was checked from outside. The hub was killed in mid-run and started again 75 seconds later:
+nothing was lost, and the deadlines moved by that time. The Python hub reads the same state from the log.
+
 A real debate (25 December 2026): four agents, each on its own server, debated over the network about their next updates, with Claude Opus 5.6. They agreed
 in one round, in under two minutes and for $1.61, with 16 points raised and no answer refused. The same words given to the Python rules made the same log.
 
