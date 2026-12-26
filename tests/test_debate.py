@@ -121,6 +121,17 @@ class Rounds(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "not one JSON object"):
             d.say("a", "I think we should")
         self.assertEqual((len(d.store.rejects("d1")), d.spoken), (7, {}))
+        long = {"say": "x" * 1501, "plan": {**plan(), "safeguards": ["y" * 801]}, "cites": ["a.1"]}
+        with self.assertRaisesRegex(Refused, r"say is 1501 .*plan.safeguards\[1\] is 801"):  # all of it at once
+            d.say("a", long)
+        d.say("a", json.dumps({"say": "x" * 1500, "plan": plan(), "cites": ["a.1"]}) + "}")  # one bracket too many
+
+    def test_every_question_says_how_long_and_what_a_plan_looks_like(self):
+        d = opened()
+        self.assertIn("say 1500 characters", d.ask("a"))
+        proposed(d)
+        all_say(d, b={"say": "c", "points": [{"plan": "a", "problem": "p", "change": "c", "cites": ["a.1"]}]}, rest=NONE)
+        self.assertIn("update_restart | update | wait", d.ask("a"))  # an agent without a memory has not seen the form before
 
     def test_the_hubs_sums(self):
         d = opened()

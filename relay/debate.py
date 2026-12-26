@@ -33,19 +33,22 @@ HUB = "channel"
 PHASES = ("facts", "propose", "challenge", "answer", "vote")
 DO = ("update_restart", "update", "wait")
 CLOCK = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
-SAY, POINT, MAX_FACTS, MAX_POINTS = 700, 400, 12, 4
+SAY, POINT, WHEN, MAX_FACTS, MAX_POINTS, MAX_GUARDS = 1500, 800, 200, 12, 4, 10
 MOVED_MINUTES = 0.1  # what a moved service's users wait in all: two switches of a few seconds, as measured
 
+PLAN = ('{"steps": [{"machine": "name", "do": "update_restart | update | wait", "when": "e.g. tonight 23:00 PST; a clock time unless it waits", "services": '
+        '{"service name": "down | up | to:machine"}, "why": "one or two sentences"}], "safeguards": [{"before": "the machine that must not start until the owner has '
+        'confirmed this, or null", "what": "what to check or prepare"}]}')
+LIMITS = (f"Lengths, at most: say {SAY} characters; when {WHEN}; every other text {POINT}; {MAX_FACTS} facts; {MAX_POINTS} points; {MAX_GUARDS} safeguards. "
+          "A plan has exactly one step for every machine, in the order they are handled.")
 FORMS = {
-    "facts": '{"say": "what matters most about your machine for this upgrade", "facts": ["one checkable fact each, at most 12", "..."]}',
-    "propose": '{"say": "why this plan", "plan": {"steps": [{"machine": "name", "do": "update_restart | update | wait", "when": "e.g. tonight '
-               '23:00 PST; a clock time unless it waits", "services": {"service name": "down | up | to:machine"}, "why": "one sentence"}], "safeguards": [{"before": '
-               '"the machine that must not start until the owner has confirmed this, or null", "what": "what to check or prepare"}, "at most 6"]}, "cites": ["fact ids it rests on"]}',
+    "facts": '{"say": "what matters most about your machine for this upgrade", "facts": ["one checkable fact each", "..."]}',
+    "propose": '{"say": "why this plan", "plan": ' + PLAN + ', "cites": ["fact ids it rests on"]}',
     "challenge": '{"say": "your view of the plans as a whole", "points": [{"plan": "whose plan", "problem": "what goes wrong", "change": "what '
                  'would fix it", "cites": ["fact ids"]}]}',
     "answer": '{"say": "what you changed, or why not", "answers": [{"to": "point id", "accept": true, "because": "one or two sentences"}], '
-              '"plan": {the whole revised plan} or null, "withdraw_for": "whose plan you now support instead of your own" or null}',
-    "vote": '{"say": "why", "vote": "whose plan", "block": null or {"plan": "whose", "because": "what it breaks on your machine", "cites": '
+              '"plan": null, or your whole revised plan: ' + PLAN + ', "withdraw_for": null, or whose plan you now support instead of your own}',
+    "vote": '{"say": "why", "vote": "whose plan", "block": null, or {"plan": "whose", "because": "what it breaks on your machine", "cites": '
             '["a fact id of your own machine"]}}',
 }
 
@@ -175,6 +178,16 @@ class Debate:
 
     # ---------------------------------------------------------------- speaking
 
+    @staticmethod
+    def too_long(a: Any, at: str = "") -> List[str]:
+        """Every text in an answer that is over its limit, so an agent can mend them all in one go."""
+        if isinstance(a, dict):
+            return [x for k, v in a.items() for x in Debate.too_long(v, f"{at}.{k}" if at else str(k))]
+        if isinstance(a, list):
+            return [x for i, v in enumerate(a, 1) for x in Debate.too_long(v, f"{at}[{i}]")]
+        limit = SAY if at == "say" else WHEN if at.endswith(".when") else POINT
+        return [f"{at} is {len(a)} characters long; at most {limit}"] if isinstance(a, str) and len(a) > limit else []
+
     def say(self, who: str, answer: Any) -> Dict[str, Any]:
         """Take an agent's word for this phase. Raises Refused, with nothing logged but the refusal."""
         if who not in self.machines:
@@ -186,13 +199,16 @@ class Debate:
                 self.load()
                 if who not in self.must_speak():
                     raise Refused("it is not your turn to speak: you have spoken in this phase, or the debate is over")
+                long = self.too_long(answer)
+                if long:
+                    raise Refused("; ".join(long[:12]))
                 body, data = getattr(self, "_take_" + self.phase)(who, answer)
                 msg = self._log(who, self.phase, body, data)
                 self.load()
                 if not self.must_speak():
                     self._next_phase()
         except Refused as e:
-            self.store.reject(self.run, utc_iso(self.clock()), who, str(e)[:300], json.dumps(answer, default=str)[:1500])
+            self.store.reject(self.run, utc_iso(self.clock()), who, str(e)[:500], json.dumps(answer, default=str)[:1500])
             self.load()
             raise
         return msg
@@ -299,11 +315,11 @@ class Debate:
                 raise Refused(f"{m} restarts, so say what happens to each of its services: {', '.join(sorted(set(mine) - set(fate)))} missing")
             if do != "wait" and not CLOCK.search(str(s.get("when", ""))):
                 raise Refused(f"{m}: when must name a clock time, for example \"tonight 23:00 PST\"")
-            out.append({"machine": m, "do": do, "when": _text(s.get("when", ""), f"{m}: when", 80, empty=do == "wait"),
+            out.append({"machine": m, "do": do, "when": _text(s.get("when") or "", f"{m}: when", WHEN, empty=do == "wait"),
                         "services": {n: fate[n] for n in mine if n in fate}, "why": _text(s.get("why"), f"{m}: why", POINT)})
         guards = plan.get("safeguards") or []
-        if not isinstance(guards, list) or len(guards) > 6:
-            raise Refused("plan.safeguards must be a list of at most 6 texts")
+        if not isinstance(guards, list) or len(guards) > MAX_GUARDS:
+            raise Refused(f"plan.safeguards must be a list of at most {MAX_GUARDS}")
         return {"steps": out, "safeguards": [self._safeguard(g, [s["machine"] for s in out if s["do"] != "wait"]) for g in guards]}
 
     @staticmethod
@@ -412,7 +428,7 @@ class Debate:
         if self.phase == "answer":
             mine = self.open_points(who)
             task += "\nPoints against your plan: " + ("; ".join(p["id"] for p in mine) if mine else "none; answers is an empty list")
-        parts.append(task + f"\nAnswer with exactly one JSON object: {FORMS[self.phase]}")
+        parts.append(task + f"\nAnswer with exactly one JSON object: {FORMS[self.phase]}\n{LIMITS}")
         return "\n\n".join(parts)
 
     @staticmethod
@@ -466,7 +482,9 @@ def _json(text: str) -> Dict[str, Any]:
     if t.startswith("```"):
         t = t.split("\n", 1)[-1].rsplit("```", 1)[0]
     try:
-        out = json.loads(t)
+        out, end = json.JSONDecoder().raw_decode(t)
+        if t[end:].strip(" \n\t}]"):  # a closing bracket too many does no harm; more words would be lost
+            raise ValueError("there is more text after it")
     except ValueError as e:
         raise Refused(f"the answer is not one JSON object: {e}") from None
     if not isinstance(out, dict):

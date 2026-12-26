@@ -23,7 +23,7 @@ from .protocol import InvalidMessage
 from .store import Store
 
 MAX_BODY = 512 * 1024  # a model call carries the whole debate
-TRIES = 4  # answers the hub refused, or model calls that failed, in a row
+TRIES = 6  # answers the hub refused, or model calls that failed, in a row
 
 
 class DebateHub:
