@@ -57,7 +57,7 @@ def carry(d: Debate, base: str, chosen: Optional[str] = None, utc_offset: Option
                         f"- {m}: NOT carried out. relay restarts a machine after every update, and the plan says it must not restart. "
                         f"Update it by hand ({s['when']}).")
             continue
-        if LATER.search(s["when"]):
+        if LATER.search(s["when"]) and not re.search(r"\b(today|tonight|this (afternoon|evening))\b", s["when"], re.I):
             raise ValueError(f"{m} starts \"{s['when']}\": relay carries out one evening at a time (12 hours from the approval)")
         start = utc_of(s["when"], utc_offset)
         minutes = int(start[:2]) * 60 + int(start[3:])

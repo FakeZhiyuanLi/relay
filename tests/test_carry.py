@@ -161,6 +161,10 @@ class Refusals(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot move it"):
             carry(debate(steps("rack1", services={"rack1": {"portal": "to:rack2"}}), machines=moves), DEFAULT_CONFIG, utc_offset=16)
 
+    def test_a_date_beside_today_is_today(self):
+        d = debate(steps("rack1", when={"rack1": "today, Friday 25 December, 22:00 PST"}))
+        self.assertEqual(loads(carry(d, DEFAULT_CONFIG, utc_offset=-8)[0]).machine("rack1").start, "06:00")
+
     def test_without_agreement_the_person_chooses(self):
         d = debate(steps("rack1"), agree=False)
         self.assertFalse(d.outcome["agreed"])
