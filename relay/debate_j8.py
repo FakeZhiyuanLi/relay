@@ -15,7 +15,7 @@ from .config import Config
 from .debate_live import MAX_BODY
 from .practice_j8 import PROGRAM, J8Process
 
-_ENV = ("HOME", "PATH", "TMPDIR", "USER", "XDG_CONFIG_HOME")  # and what the model helper's sign-in may need
+_ENV = ("HOME", "PATH", "TMPDIR", "USER", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME")  # and what the helper needs to sign in and to reach LabMon over ssh
 
 
 def helper_env() -> Dict[str, str]:
