@@ -109,8 +109,8 @@ def cmd_practice(args: argparse.Namespace) -> int:
 
     host, port = _split_listen(args.listen)
     stopped = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-    signal.signal(signal.SIGINT, lambda *_: stopped.set())
+    for s in (signal.SIGTERM, signal.SIGINT):  # set() from a thread: the main one may hold the event's lock just then (_stop_signals)
+        signal.signal(s, lambda *_: threading.Thread(target=stopped.set, daemon=True).start())
     try:
         practice(expand(args.dir), args.scenario, f"{host}:{port}", pace_s=args.pace, stopped=stopped,
                  page_origin=args.page_origin, j8_hub=args.j8_hub and expand(args.j8_hub))
