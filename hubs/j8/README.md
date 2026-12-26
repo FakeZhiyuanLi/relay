@@ -47,6 +47,9 @@ Result of 25 December 2026, with the rules as they are now: about 1,897,000 reco
 553 invented debates with about 15,900 answers. Of 20 faults planted in the debate, all were noticed but one that changes no result (which of two
 plans with the same votes comes first: neither can win).
 
+A real debate (25 December 2026): four agents, each on its own server, debated over the network about their next updates, with Claude Opus 5.6. They agreed
+in one round, in under two minutes and for $1.61, with 16 points raised and no answer refused. The same words given to the Python rules made the same log.
+
 First result (24 December 2026, j8 0.7.1, Apple M-series Mac): about 1,207,000 recorded calls gave the same answer and the same state on
 j8, and all 18 scenarios gave the same log on both hubs. To see whether the comparison notices mistakes, small faults were planted in
 the JavaScript, one at a time: 55 of the last 60 were noticed. An independent review then found what recorded days could not show, such as a
